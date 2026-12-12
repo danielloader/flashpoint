@@ -1,6 +1,6 @@
-// Package config reads flashpoint.toml and fills in what it leaves out by
-// looking at the project: the Go main package, the Vite app and its package
-// manager.
+// Package config reads flashpoint.toml. flashpoint detects nothing: the file
+// says how to build and run the API, how to start the web dev server, which
+// files to watch and which ports to expect.
 package config
 
 import (
@@ -16,10 +16,10 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-// FileName is the optional config file at the project root.
+// FileName is the config file at the project root.
 const FileName = "flashpoint.toml"
 
-// File is flashpoint.toml. Every field is optional.
+// File is flashpoint.toml. [api] is required; [web] is optional.
 type File struct {
 	API   API   `toml:"api"`
 	Web   Web   `toml:"web"`
@@ -70,16 +70,23 @@ func ParseSize(v string) (int64, error) {
 	return n * mult, nil
 }
 
-// API configures the Go server.
+// API configures the backend server.
 type API struct {
-	// Main is the main package to build, e.g. "./cmd/server".
-	Main string `toml:"main"`
+	// Build is a shell command that builds the server, e.g.
+	// "go build -o $OUT ./cmd/server". It runs under sh -c in the project
+	// root with $OUT set to a path flashpoint chooses. Empty: no build step,
+	// so a change only restarts Run.
+	Build string `toml:"build"`
+	// Run is the shell command that starts the server, e.g. "$OUT -v". It
+	// runs under sh -c with $OUT set to the last good build. Required.
+	Run string `toml:"run"`
+	// Watch are the globs, relative to the project root, whose changes
+	// rebuild and restart the server, e.g. ["**/*.go", "go.mod"]. Required
+	// while file watching is on.
+	Watch []string `toml:"watch"`
 	// Port is the port your server listens on (flashpoint does not set it).
-	Port *int `toml:"port"`
-	// BuildFlags are passed to go build after flashpoint's own.
-	BuildFlags []string `toml:"build_flags"`
-	// Args are passed to the server.
-	Args []string          `toml:"args"`
+	// Required.
+	Port *int              `toml:"port"`
 	Env  map[string]string `toml:"env"`
 	// EnvFile are dotenv files, relative to the project root, loaded in
 	// order before Env. A change to one restarts the server.
@@ -91,23 +98,27 @@ type API struct {
 	StopTimeout  Duration `toml:"stop_timeout"`
 }
 
-// Web configures the Vite dev server.
+// Web configures the front end's dev server. Without a [web] table there is
+// none.
 type Web struct {
-	Enabled *bool  `toml:"enabled"`
-	Dir     string `toml:"dir"`
-	// Command replaces `<package manager> run dev`. It runs under sh -c.
+	Enabled *bool `toml:"enabled"`
+	// Dir is where Command runs, relative to the project root; default ".".
+	Dir string `toml:"dir"`
+	// Command starts the dev server, e.g. "pnpm run dev". It runs under
+	// sh -c. Required.
 	Command string `toml:"command"`
-	// Port is the port your dev server listens on (flashpoint does not set it).
+	// Port is the port your dev server listens on (flashpoint does not set
+	// it). Required.
 	Port *int              `toml:"port"`
 	Env  map[string]string `toml:"env"`
 }
 
-// Watch adds to and takes from the set of files that trigger a rebuild.
+// Watch tunes file watching; api.watch says what to watch.
 type Watch struct {
 	// Enabled = false turns file watching off: rebuilds happen only on
 	// SIGUSR1 or `flashpoint reload`.
-	Enabled  *bool    `toml:"enabled"`
-	Include  []string `toml:"include"`
+	Enabled *bool `toml:"enabled"`
+	// Exclude are globs never to rebuild for, even when api.watch matches.
 	Exclude  []string `toml:"exclude"`
 	Debounce Duration `toml:"debounce"`
 }
@@ -134,6 +145,11 @@ func Parse(b []byte) (File, error) {
 	if err := dec.Decode(&f); err != nil {
 		var sm *toml.StrictMissingError
 		if errors.As(err, &sm) {
+			for _, e := range sm.Errors {
+				if hint, ok := removed[strings.Join(e.Key(), ".")]; ok {
+					return f, fmt.Errorf("%s is no longer supported: %s", strings.Join(e.Key(), "."), hint)
+				}
+			}
 			return f, fmt.Errorf("unknown key: %s", sm.String())
 		}
 		var de *toml.DecodeError
@@ -146,37 +162,44 @@ func Parse(b []byte) (File, error) {
 	return f, nil
 }
 
+// removed are keys from before the config became explicit, with what to
+// write instead.
+var removed = map[string]string{
+	"api.main":        `build it with api.build, e.g. api.build = "go build -o $OUT ./cmd/server", and set api.run = "$OUT"`,
+	"api.build_flags": `put the flags in api.build, e.g. "go build -tags=dev -o $OUT ./cmd/server"`,
+	"api.args":        `put the arguments in api.run, e.g. "$OUT -v"`,
+	"watch.include":   `list every pattern that should rebuild the API in api.watch`,
+}
+
+// ErrNoConfig means no flashpoint.toml was found.
+var ErrNoConfig = errors.New("no " + FileName)
+
 // FindRoot returns the nearest directory at or above dir that holds
-// flashpoint.toml or go.mod.
+// flashpoint.toml.
 func FindRoot(dir string) (string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
 	for d := dir; ; d = filepath.Dir(d) {
-		for _, name := range []string{FileName, "go.mod"} {
-			if _, err := os.Stat(filepath.Join(d, name)); err == nil {
-				return d, nil
-			}
+		if _, err := os.Stat(filepath.Join(d, FileName)); err == nil {
+			return d, nil
 		}
 		if filepath.Dir(d) == d {
-			return "", fmt.Errorf("no go.mod or %s in %s or any parent directory", FileName, dir)
+			return "", fmt.Errorf("%w in %s or any parent directory\n  write one; the README's Configuration section has a complete example", ErrNoConfig, dir)
 		}
 	}
 }
 
-// Load reads root/flashpoint.toml, or returns the zero File if there is none.
-func Load(root string) (File, bool, error) {
+// Load reads root/flashpoint.toml.
+func Load(root string) (File, error) {
 	b, err := os.ReadFile(filepath.Join(root, FileName))
-	if errors.Is(err, os.ErrNotExist) {
-		return File{}, false, nil
-	}
 	if err != nil {
-		return File{}, false, err
+		return File{}, err
 	}
 	f, err := Parse(b)
 	if err != nil {
-		return f, true, fmt.Errorf("%s: %w", FileName, err)
+		return f, fmt.Errorf("%s: %w", FileName, err)
 	}
-	return f, true, nil
+	return f, nil
 }

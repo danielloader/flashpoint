@@ -37,8 +37,8 @@ type Options struct {
 	// stdout is a pipe.
 	Color bool
 	// Env is the environment the project runs in: the base for both
-	// children, for go build and go list, and what ${VAR} in the config
-	// expands against. nil means this process's own environment. A daemon
+	// children and the build command, and what ${VAR} in the config expands
+	// against. nil means this process's own environment. A daemon
 	// running several worktrees passes each one the environment of the
 	// shell that registered it.
 	Env []string
@@ -90,26 +90,23 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	defer ctlr.close()
 	var (
 		w      *watch.Watcher
-		set    *watch.Set
-		relist = func() error { return nil }
+		rescan = func() {}
 	)
 	if plan.Watch {
-		w, set, err = watch.New(watch.Options{
-			Root:       plan.Root,
-			Main:       plan.Main,
-			BuildFlags: plan.BuildFlags,
-			Include:    append(slices.Clone(plan.Include), envPatterns(plan)...),
-			Exclude:    append([]string{".flashpoint/**"}, plan.Exclude...),
-			Debounce:   plan.Debounce,
-			Env:        base,
-			OnError:    func(err error) { log.errorf(event.System, "watch: %v", err) },
+		var dirs int
+		w, dirs, err = watch.New(watch.Options{
+			Root:     plan.Root,
+			Include:  append(slices.Clone(plan.Include), envPatterns(plan)...),
+			Exclude:  append([]string{".flashpoint/**"}, plan.Exclude...),
+			Debounce: plan.Debounce,
+			OnError:  func(err error) { log.errorf(event.System, "watch: %v", err) },
 		})
 		if err != nil {
 			return err
 		}
 		defer w.Close()
-		relist = func() error { _, err := w.Relist(); return err }
-		log.infof(event.API, "watching %d packages of %s in %d directories", set.Packages, plan.Main, len(set.Dirs))
+		rescan = func() { w.Rescan() }
+		log.infof(event.API, "watching %s in %d directories", strings.Join(plan.Include, ", "), dirs)
 	}
 	log.update(func(s *event.Status) { s.Watching = plan.Watch })
 
@@ -121,7 +118,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	api := &apiServer{
 		plan:   plan,
 		log:    log,
-		bin:    filepath.Join(state, binName(plan)),
+		bin:    filepath.Join(state, "api"),
 		base:   base,
 		exited: make(chan *proc.Proc, 4),
 		tail:   &tail{},
@@ -141,8 +138,9 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	var web *webServer
 	if plan.Web != nil {
 		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, base, opts.Color), dials: &webDials}
-		if _, err := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); err != nil && plan.Web.PackageManager != "" {
-			log.errorf(event.Web, "no node_modules in %s; run %s install", rel(plan.Root, plan.Web.Dir), plan.Web.PackageManager)
+		_, pkg := os.Stat(filepath.Join(plan.Web.Dir, "package.json"))
+		if _, mods := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); pkg == nil && mods != nil {
+			log.errorf(event.Web, "no node_modules in %s; install its dependencies first", rel(plan.Root, plan.Web.Dir))
 		}
 		web.start(ctx)
 	}
@@ -208,7 +206,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			web.stop()
 		})
 	}
-	api.loop(ctx, q, relist)
+	api.loop(ctx, q, rescan)
 	wg.Wait()
 	log.update(func(s *event.Status) {
 		s.API, s.Serving = event.APIOffline, false
@@ -342,14 +340,6 @@ func envPatterns(plan *config.Plan) []string {
 		out = append(out, filepath.ToSlash(rel(plan.Root, name)))
 	}
 	return out
-}
-
-func binName(plan *config.Plan) string {
-	name := filepath.Base(filepath.Join(plan.Root, plan.Main))
-	if name == "." || name == "/" {
-		name = "server"
-	}
-	return name
 }
 
 func rel(root, p string) string {

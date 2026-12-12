@@ -1,0 +1,12 @@
+[api]
+# $OUT is a path flashpoint picks. Building there first keeps the running
+# server untouched until the new build succeeds.
+build = "go build -buildvcs=false -ldflags=-w -o $OUT ."
+run = "$OUT"
+watch = ["**/*.go", "go.mod", "go.sum"]
+port = 8080
+
+[web]
+dir = "web"
+command = "npm run dev"
+port = 5173

@@ -107,7 +107,8 @@ type apiServer struct {
 	started  bool
 
 	p      *proc.Proc
-	sum    [sha256.Size]byte
+	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
+	built  bool              // a build has succeeded, so a restart alone can run it
 	off    *offline
 	exited chan *proc.Proc
 	tail   *tail
@@ -116,7 +117,7 @@ type apiServer struct {
 	logs   map[string]string
 }
 
-func (a *apiServer) loop(ctx context.Context, q *queue, relist func() error) {
+func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -148,9 +149,7 @@ func (a *apiServer) loop(ctx context.Context, q *queue, relist func() error) {
 			res.Logs = a.logs
 			reply(t.waiters, res)
 			if ctx.Err() == nil {
-				if err := relist(); err != nil {
-					a.log.errorf(event.API, "go list: %v", err)
-				}
+				rescan()
 			}
 		case p := <-a.exited:
 			if p != a.p || p.Stopping() {
@@ -168,7 +167,7 @@ func (a *apiServer) loop(ctx context.Context, q *queue, relist func() error) {
 
 func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 	changed := a.reloadEnv()
-	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.sum != [sha256.Size]byte{}
+	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.built
 	for _, f := range t.files {
 		envOnly = envOnly && slices.Contains(a.envFiles, f)
 	}
@@ -185,6 +184,17 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 	if len(changed) > 0 {
 		a.log.infof(event.API, "environment changed (%s)", strings.Join(changed, ", "))
 		t.force = true
+	}
+	if a.plan.Build == "" {
+		// Nothing to build: every change is a restart.
+		switch {
+		case len(t.files) > 0:
+			a.log.infof(event.API, "%s changed; restarting", summarise(t.files))
+		case len(t.reasons) > 0:
+			a.log.infof(event.API, "reload requested (%s); restarting", strings.Join(uniq(t.reasons), ", "))
+		}
+		a.built = true
+		return a.restart(ctx, time.Now(), 0)
 	}
 
 	switch {
@@ -209,18 +219,27 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 		summary := a.buildFailed(out, tb)
 		return Result{State: "build_failed", BuildMs: tb.Milliseconds(), Detail: summary, Errors: lines(string(out)), took: tb}
 	}
-	sum, err := hashFile(a.bin)
-	if err != nil {
-		a.log.errorf(event.API, "%v", err)
-		return Result{State: "not_ready", Detail: err.Error()}
+	// A build that wrote a file at $OUT can be compared with the running
+	// one; a build that wrote something else always restarts.
+	var sum [sha256.Size]byte
+	if st, err := os.Stat(a.next()); err == nil && st.Mode().IsRegular() {
+		if sum, err = hashFile(a.next()); err != nil {
+			a.log.errorf(event.API, "%v", err)
+			return Result{State: "not_ready", Detail: err.Error()}
+		}
+		if sum == a.sum && a.p.Running() && !t.force {
+			os.Remove(a.next())
+			msg := fmt.Sprintf("no change (%s)", event.Seconds(tb))
+			a.log.infof(event.API, "%s", msg)
+			a.log.update(func(s *event.Status) { s.API, s.APIDetail, s.LastBuild = event.APIReady, "", tb })
+			return Result{OK: true, State: "no_change", BuildMs: tb.Milliseconds(), Detail: msg, took: tb}
+		}
+		if err := os.Rename(a.next(), a.bin); err != nil {
+			a.log.errorf(event.API, "%v", err)
+			return Result{State: "not_ready", Detail: err.Error()}
+		}
 	}
-	if sum == a.sum && a.p.Running() && !t.force {
-		msg := fmt.Sprintf("no change (%s)", event.Seconds(tb))
-		a.log.infof(event.API, "%s", msg)
-		a.log.update(func(s *event.Status) { s.API, s.APIDetail, s.LastBuild = event.APIReady, "", tb })
-		return Result{OK: true, State: "no_change", BuildMs: tb.Milliseconds(), Detail: msg, took: tb}
-	}
-	a.sum = sum
+	a.sum, a.built = sum, true
 	return a.restart(ctx, t0, tb)
 }
 
@@ -299,14 +318,16 @@ func uniq(s []string) []string {
 	return out
 }
 
+// next is where a build writes: $OUT for the build command. It becomes bin
+// only once the build succeeds, so a failed build leaves the running server's
+// file alone.
+func (a *apiServer) next() string { return a.bin + ".next" }
+
 func (a *apiServer) build(ctx context.Context) ([]byte, error) {
-	// Fast dev flags: no VCS stamp and no DWARF; neither fragments the build
-	// cache that go test shares. No -trimpath, so stack traces stay paths.
-	args := append([]string{"build", "-buildvcs=false", "-ldflags=-w"}, a.plan.BuildFlags...)
-	args = append(args, "-o", a.bin, a.plan.Main)
-	cmd := exec.CommandContext(ctx, "go", args...)
+	os.Remove(a.next())
+	cmd := exec.CommandContext(ctx, "sh", "-c", a.plan.Build)
 	cmd.Dir = a.plan.Root
-	cmd.Env = a.base // GOFLAGS, CGO_ENABLED, GOWORK and the like are the caller's
+	cmd.Env = append(slices.Clone(a.base), "OUT="+a.next())
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
@@ -391,11 +412,15 @@ func (a *apiServer) addr() string {
 }
 
 func (a *apiServer) startChild() error {
+	script := a.plan.Run
+	if len(a.plan.Args) > 0 {
+		script += ` "$@"`
+	}
 	spec := proc.Spec{
-		Path:       a.bin,
-		Args:       a.plan.Args,
+		Path:       "sh",
+		Args:       append([]string{"-c", script, "sh"}, a.plan.Args...),
 		Dir:        a.plan.Root,
-		Env:        a.env,
+		Env:        append(slices.Clone(a.env), "OUT="+a.bin),
 		StopSignal: a.plan.StopSignal,
 		Grace:      a.plan.StopTimeout,
 		Line: func(s string) {

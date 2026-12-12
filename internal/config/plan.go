@@ -10,18 +10,10 @@ import (
 	"time"
 )
 
-// Default ports, used when no flag, environment variable or config sets one.
-const (
-	DefaultAPIPort = 8080
-	DefaultWebPort = 5173
-)
-
 // Overrides are the command-line flags; the zero value overrides nothing.
 type Overrides struct {
-	Main    string
 	APIPort *int
 	WebPort *int
-	WebDir  string
 	NoWeb   bool
 	NoWatch bool
 	Args    []string
@@ -30,28 +22,30 @@ type Overrides struct {
 	LogTimes *bool
 }
 
-// Plan is everything flashpoint needs to run, resolved from flags, the
-// environment, flashpoint.toml and detection, in that order of precedence.
+// Plan is everything flashpoint needs to run, from flashpoint.toml and the
+// flags, which win.
 type Plan struct {
 	Root       string
-	ConfigFile string // empty when there is no flashpoint.toml
+	ConfigFile string
 
-	Main       string
-	BuildFlags []string
-	Args       []string
-	Env        []string
-	EnvFiles   []string // absolute
-	APIPort    int
+	// Build and Run are shell commands; Build may be empty.
+	Build string
+	Run   string
+	// Args follow "--" on the command line and are appended to Run.
+	Args     []string
+	Env      []string
+	EnvFiles []string // absolute
+	APIPort  int
 	// ReadyTimeout bounds the wait for a new server to accept on APIPort.
 	ReadyTimeout time.Duration
 	StopSignal   syscall.Signal
 	StopTimeout  time.Duration
 
-	Web *WebPlan // nil when there is no web app or it is disabled
+	Web *WebPlan // nil when there is no [web] table or it is disabled
 
 	Logs     LogPlan
-	Watch    bool // rebuild on file changes, not only on request
-	Include  []string
+	Watch    bool     // rebuild on file changes, not only on request
+	Include  []string // api.watch
 	Exclude  []string
 	Debounce time.Duration
 }
@@ -107,11 +101,10 @@ func resolveLogs(root string, f, o Logs, times *bool) LogPlan {
 
 // WebPlan is how to run the dev server.
 type WebPlan struct {
-	Dir            string
-	Argv           []string
-	PackageManager string
-	Port           int
-	Env            []string
+	Dir  string
+	Argv []string
+	Port int
+	Env  []string
 }
 
 // APIDisplayURL is the address shown to a person.
@@ -125,98 +118,106 @@ func (p *Plan) WebURL() string {
 	return fmt.Sprintf("http://localhost:%d", p.Web.Port)
 }
 
-// Resolve builds the Plan for the project at root.
+// Resolve builds the Plan for the project at root. It reports every missing
+// required key at once.
 func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	p := &Plan{
 		Root:         root,
-		Main:         first(o.Main, f.API.Main),
-		BuildFlags:   f.API.BuildFlags,
-		Args:         f.API.Args,
+		ConfigFile:   filepath.Join(root, FileName),
+		Build:        strings.TrimSpace(f.API.Build),
+		Run:          strings.TrimSpace(f.API.Run),
+		Args:         o.Args,
 		ReadyTimeout: or(f.API.ReadyTimeout.Duration, 15*time.Second),
 		Logs:         resolveLogs(root, f.Logs, o.Logs, o.LogTimes),
 		Watch:        !o.NoWatch && (f.Watch.Enabled == nil || *f.Watch.Enabled),
-		Include:      f.Watch.Include,
+		Include:      f.API.Watch,
 		Exclude:      f.Watch.Exclude,
 		Debounce:     or(f.Watch.Debounce.Duration, 150*time.Millisecond),
 		StopTimeout:  or(f.API.StopTimeout.Duration, 10*time.Second),
+		Env:          envList(f.API.Env),
 	}
-	if _, err := os.Stat(filepath.Join(root, FileName)); err == nil {
-		p.ConfigFile = filepath.Join(root, FileName)
+	var missing []string
+	if p.Run == "" {
+		missing = append(missing, `api.run, the command that starts the server (e.g. "$OUT")`)
 	}
-	if len(o.Args) > 0 {
-		p.Args = o.Args
+	if p.Watch && len(p.Include) == 0 {
+		missing = append(missing, `api.watch, the files that rebuild the server (e.g. ["**/*.go", "go.mod"]), or set watch.enabled = false`)
 	}
+	apiPort, ok := port(o.APIPort, f.API.Port)
+	if !ok {
+		missing = append(missing, "api.port, the port your server listens on (or --api-port)")
+	}
+
+	var web *Web
+	enabled := f.Web.Enabled == nil || *f.Web.Enabled
+	if !o.NoWeb && enabled && f.Web.configured() {
+		web = &f.Web
+		if strings.TrimSpace(web.Command) == "" {
+			missing = append(missing, `web.command, the command that starts the dev server (e.g. "pnpm run dev")`)
+		}
+		if _, ok := port(o.WebPort, web.Port); !ok {
+			missing = append(missing, "web.port, the port your dev server listens on (or --web-port)")
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("%s is missing:\n  %s", FileName, strings.Join(missing, "\n  "))
+	}
+
 	sig, err := ParseSignal(first(f.API.StopSignal, "SIGINT"))
 	if err != nil {
 		return nil, err
 	}
 	p.StopSignal = sig
-	if p.APIPort, err = port("API", o.APIPort, f.API.Port, DefaultAPIPort); err != nil {
+	if p.APIPort, err = checkPort("API", apiPort); err != nil {
 		return nil, err
 	}
-	p.Env = envList(f.API.Env)
 	for _, name := range f.API.EnvFile {
 		if !filepath.IsAbs(name) {
 			name = filepath.Join(root, name)
 		}
 		p.EnvFiles = append(p.EnvFiles, filepath.Clean(name))
 	}
-	if p.Main == "" {
-		if p.Main, err = DetectMain(root); err != nil {
-			return nil, err
-		}
+	if web == nil {
+		return p, nil
 	}
 
-	enabled := f.Web.Enabled == nil || *f.Web.Enabled
-	if o.NoWeb || !enabled {
-		return p, nil
+	dir := first(web.Dir, ".")
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(root, dir)
 	}
-	dir := first(o.WebDir, f.Web.Dir)
-	switch {
-	case dir != "":
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(root, dir)
-		}
-		if _, err := os.Stat(dir); err != nil {
-			return nil, fmt.Errorf("web dir: %w", err)
-		}
-	case f.Web.Command != "":
-		dir = root
-	default:
-		dir = DetectWebDir(root)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("web.dir %q is not a directory", web.Dir)
 	}
-	if dir == "" {
-		return p, nil
-	}
-	w := &WebPlan{Dir: filepath.Clean(dir), Env: envList(f.Web.Env)}
-	if w.Port, err = port("web", o.WebPort, f.Web.Port, DefaultWebPort); err != nil {
+	w := &WebPlan{Dir: filepath.Clean(dir), Env: envList(web.Env), Argv: []string{"sh", "-c", web.Command}}
+	n, _ := port(o.WebPort, web.Port)
+	if w.Port, err = checkPort("web", n); err != nil {
 		return nil, err
 	}
 	if w.Port == p.APIPort {
 		return nil, fmt.Errorf("the API and web ports are both %d", w.Port)
 	}
-	if f.Web.Command != "" {
-		w.Argv = []string{"sh", "-c", f.Web.Command}
-	} else {
-		w.PackageManager = PackageManager(w.Dir, root)
-		if w.Argv, err = WebCommand(w.Dir, w.PackageManager); err != nil {
-			return nil, err
-		}
-	}
 	p.Web = w
 	return p, nil
 }
 
-// port resolves the port the app says it listens on: the flag, then the
-// config file, then the default.
-func port(name string, flag, file *int, def int) (int, error) {
-	n := def
+// configured reports whether flashpoint.toml has a [web] table with anything
+// in it.
+func (w Web) configured() bool {
+	return w.Enabled != nil || w.Dir != "" || w.Command != "" || w.Port != nil || len(w.Env) > 0
+}
+
+// port is the flag's value, else the file's; ok is false when neither is set.
+func port(flag, file *int) (int, bool) {
 	switch {
 	case flag != nil:
-		n = *flag
+		return *flag, true
 	case file != nil:
-		n = *file
+		return *file, true
 	}
+	return 0, false
+}
+
+func checkPort(name string, n int) (int, error) {
 	if n < 1 || n > 65535 {
 		return 0, fmt.Errorf("%s port %d is out of range", name, n)
 	}

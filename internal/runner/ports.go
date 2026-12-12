@@ -27,7 +27,7 @@ func (e *PortError) Error() string {
 	if e.Name == "web" {
 		flag = "--web-port"
 	}
-	return msg + fmt.Sprintf("\n  stop it, or pick another port with %s (0 picks a free one)", flag)
+	return msg + fmt.Sprintf("\n  stop it, or move your app to another port and pass that with %s", flag)
 }
 
 // checkFree fails if anything answers on port or holds it. A bind alone is

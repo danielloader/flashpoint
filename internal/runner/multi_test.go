@@ -151,14 +151,14 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 			"main.go": greeter,
 			// The app maps the caller's APP_PORT onto its own PORT; flashpoint
 			// is told the port, as today.
-			"flashpoint.toml": fmt.Sprintf("[api]\nport = %d\nenv = { PORT = \"${APP_PORT}\" }\n\n[web]\nenabled = false\n\n[watch]\ndebounce = \"50ms\"\n", port),
+			"flashpoint.toml": fmt.Sprintf("[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = %d\nenv = { PORT = \"${APP_PORT}\" }\n\n[web]\nenabled = false\n\n[watch]\ndebounce = \"50ms\"\n", port),
 		}
 		for f, body := range files {
 			if err := os.WriteFile(filepath.Join(root, f), []byte(body), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		f, _, err := config.Load(root)
+		f, err := config.Load(root)
 		if err != nil {
 			t.Fatal(err)
 		}

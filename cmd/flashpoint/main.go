@@ -65,10 +65,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		noTUI    = fs.Bool("no-tui", false, "print labelled lines instead of the TUI (the default when not on a terminal or under CI)")
 		showVers = fs.Bool("version", false, "print the version and exit")
 	)
-	fs.StringVar(&o.Main, "main", "", "the main `package` to build, e.g. ./cmd/server")
-	fs.Func("api-port", "the `port` your Go server listens on (default 8080)", portFlag(&o.APIPort))
-	fs.Func("web-port", "the `port` your Vite dev server listens on (default 5173)", portFlag(&o.WebPort))
-	fs.StringVar(&o.WebDir, "web-dir", "", "the Vite app's `dir` (default: found by its vite.config)")
+	fs.Func("api-port", "the `port` your API server listens on (overrides api.port)", portFlag(&o.APIPort))
+	fs.Func("web-port", "the `port` your web dev server listens on (overrides web.port)", portFlag(&o.WebPort))
 	fs.BoolVar(&o.NoWeb, "no-web", false, "run the API only")
 	fs.StringVar(&o.Logs.Dir, "log-dir", "", "write api.log, web.log, flashpoint.log and all.log in `dir` (agents: .flashpoint/logs)")
 	fs.StringVar(&o.Logs.API, "log-api", "", "tee the API's output to `path`")
@@ -84,7 +82,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	})
 	watchFiles := fs.Bool("watch", true, "rebuild on file changes; with --watch=false, only on SIGUSR1 or `flashpoint reload`")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, `flashpoint: hot reload for a Go HTTP server and a Vite app.
+		fmt.Fprintf(stderr, `flashpoint: hot reload for an API server and a web dev server.
 
 Usage:
   flashpoint [flags] [-- server args]
@@ -96,7 +94,7 @@ Flags:
 `)
 		fs.PrintDefaults()
 		fmt.Fprintf(stderr, `
-Configuration lives in an optional %s at the project root.
+Configuration lives in %s at the project root.
 Docs: https://github.com/danielloader/flashpoint
 `, config.FileName)
 	}
@@ -137,13 +135,13 @@ Docs: https://github.com/danielloader/flashpoint
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
-	file, _, err := config.Load(root)
+	file, err := config.Load(root)
 	if err != nil {
 		return fail(stderr, exitUsage, err)
 	}
 	plan, err := config.Resolve(root, file, o)
 	if err != nil {
-		return fail(stderr, exitError, err)
+		return fail(stderr, exitUsage, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)

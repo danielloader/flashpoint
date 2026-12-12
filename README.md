@@ -1,6 +1,6 @@
 # flashpoint
 
-Hot reload for a **Go HTTP server with a Vite/React front end**: one command runs both, rebuilds the server when you save, and stops everything on one Ctrl-C.
+Hot reload for an **API server with a web dev server beside it**, such as a Go API with a Vite/React front end: one command runs both, rebuilds the server when you save, and stops everything on one Ctrl-C.
 
 ![flashpoint's TUI: tabs for API, Web and All logs, and a status bar with a failed build](docs/demo.png)
 
@@ -14,16 +14,24 @@ Hot reload for a **Go HTTP server with a Vite/React front end**: one command run
 
    Or use `go install github.com/danielloader/flashpoint/cmd/flashpoint@latest`. Binaries for macOS and Linux are on the [releases page](https://github.com/danielloader/flashpoint/releases).
 
-2. **Run `flashpoint` in your project.** It finds `go.mod`, your `main` package and your Vite app. Your app runs exactly as it does without flashpoint, with its own ports and its own Vite proxy config.
-
-3. **If your app doesn't use ports 8080 (Go) and 5173 (Vite)**, tell flashpoint which ports it does use, with `flashpoint --api-port 9000 --web-port 3000` or a `flashpoint.toml`:
+2. **Write a `flashpoint.toml`** at the project root. It says how to build and run your server, which files to watch, how to start the dev server, and which port each one listens on. flashpoint detects nothing, so the file is the whole story:
 
    ```toml
-   api.port = 9000
-   web.port = 3000
+   [api]
+   build = "go build -buildvcs=false -ldflags=-w -o $OUT ./cmd/server"
+   run = "$OUT"
+   watch = ["**/*.go", "go.mod", "go.sum"]
+   port = 8080
+
+   [web]
+   dir = "web"
+   command = "pnpm run dev"
+   port = 5173
    ```
 
-   flashpoint only watches these ports, to know when each server is up, to link to them and to wait for the API port before a restart. It never sets them.
+   `$OUT` is a path flashpoint chooses for the build output. Your app keeps its own config: flashpoint only watches the ports, to know when each server is up, to link to them and to wait for the API port before a restart. It never sets them.
+
+3. **Run `flashpoint`** in the project, or anywhere below it.
 
 ### What happens on save
 
@@ -31,21 +39,11 @@ flashpoint builds the new server in the background while the old one keeps answe
 
 **macOS tip:** macOS scans the first launch of each new binary, which takes about 0.3–1s and lands in that gap. To remove it, enable your terminal app under System Settings → Privacy & Security → Developer Tools (and your editor too, if you run flashpoint from its terminal). If Terminal isn't in that list, `sudo spctl developer-mode enable-terminal` adds it.
 
-[`examples/basic`](examples/basic) is a complete minimal project: a Go JSON API and a Vite React page. To try it, run `cd examples/basic/web && npm install && cd .. && flashpoint`.
-
-## What it detects
-
-| | how |
-|---|---|
-| project root | the nearest directory at or above the current one with `flashpoint.toml` or `go.mod` |
-| main package | the root package if it is `main`, otherwise the only `main` under `./cmd/...`, otherwise the only one in the module. If there are several, flashpoint lists them and asks for `--main`. |
-| Vite app | the first of `.`, `web/`, `frontend/`, `ui/` and `client/` with a `vite.config.*` |
-| package manager | `packageManager` in package.json, otherwise the nearest lockfile (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock(b)`, `package-lock.json`), otherwise npm |
-| dev command | `<pm> run dev`, unchanged; `web.command` replaces it |
+[`examples/basic`](examples/basic) is a complete minimal project: a Go JSON API, a Vite React page and the `flashpoint.toml` for them. To try it, run `cd examples/basic/web && npm install && cd .. && flashpoint`.
 
 ## Ports
 
-flashpoint needs to know the ports your Go server and Vite dev server listen on. They default to 8080 and 5173, and you can change them with `--api-port`/`--web-port` or with `api.port`/`web.port` in `flashpoint.toml`. flashpoint uses them to show the URLs, to tell when each server is ready (its port accepts connections), to wait for the API port to be free before starting a new build, and to serve the 503 page while no server is up. If a declared port never comes up, the status bar says so, for example "API not listening on :8080 (check --api-port)".
+flashpoint needs to know the ports your API server and web dev server listen on: `api.port` and `web.port` in `flashpoint.toml`, which `--api-port` and `--web-port` override. flashpoint uses them to show the URLs, to tell when each server is ready (its port accepts connections), to wait for the API port to be free before starting a new build, and to serve the 503 page while no server is up. If a declared port never comes up, the status bar says so, for example "API not listening on :8080 (check --api-port)".
 
 Choosing ports is your app's job. To run two checkouts side by side, configure each one to use different ports, then tell flashpoint: `flashpoint --api-port 8501 --web-port 5501`.
 
@@ -95,31 +93,32 @@ Colour is used only on a terminal, and `NO_COLOR` turns it off.
 
 ## Configuration
 
-Everything is optional. Put a `flashpoint.toml` at the project root, and unknown keys are rejected so a typo is caught.
+flashpoint reads `flashpoint.toml` at the project root, the nearest directory at or above the current one that has one. Without it, flashpoint exits and says so. Unknown keys are rejected so a typo is caught, and every missing required key is named at once.
 
 ```toml
-[api]
-main = "./cmd/server"        # main package to build
-port = 8080                  # the port your server listens on
-build_flags = ["-tags=dev"]  # added after flashpoint's own
-args = ["-v"]                # passed to the server (or: flashpoint -- -v)
+[api]                        # required
+build = "go build -tags=dev -buildvcs=false -ldflags=-w -o $OUT ./cmd/server"
+                             # optional; runs under sh -c in the project root
+run = "$OUT -v"              # required; runs under sh -c (args after -- are appended)
+watch = ["**/*.go", "go.mod", "go.sum", "config/**/*.yaml"]
+                             # required while watching; changes rebuild and restart
+port = 8080                  # required; the port your server listens on
 env = { LOG_LEVEL = "debug", DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}" }
 env_file = [".env", ".env.local"]  # loaded in order; a change restarts the server
 ready_timeout = "15s"        # then: "API not listening on :8080"
 stop_signal = "SIGINT"       # sent to stop the old server
 stop_timeout = "10s"         # then SIGKILL
 
-[web]
+[web]                        # optional; no [web], no dev server
 enabled = true
-dir = "frontend"
-command = "pnpm dev"         # replaces `<pm> run dev`; runs under sh -c
-port = 5173                  # the port your dev server listens on
+dir = "web"                  # where command runs; default "."
+command = "pnpm run dev"     # required; runs under sh -c
+port = 5173                  # required; the port your dev server listens on
 env = { VITE_FLAG = "1" }
 
 [watch]
-enabled = true                                      # false: rebuild only on request
-include = ["config/**/*.yaml", "migrations/*.sql"]  # extra files that rebuild the API
-exclude = ["internal/gen/**"]                       # never rebuild for these
+enabled = true               # false: rebuild only on request
+exclude = ["internal/gen/**", "**/*_test.go"]  # never rebuild for these
 debounce = "150ms"
 
 [logs]                       # paths are relative to the project root
@@ -133,13 +132,23 @@ truncate = false             # append, with a session header
 max_size = "10MB"            # then rotate to .1
 ```
 
+### Build and run
+
+`api.build` runs with `$OUT` set to a fresh path in flashpoint's cache directory. When it succeeds, that file becomes the one `api.run` sees as `$OUT`, so a failed build never touches the running server's binary. If the build writes a file at `$OUT`, flashpoint compares it with the running one and skips the restart when they are identical. A build that writes elsewhere still works, but it always restarts.
+
+Leave `api.build` out for a server with nothing to build, such as one run by an interpreter: a change to a watched file then only restarts `api.run`.
+
+`api.watch` patterns are relative to the project root. `*` matches within a path segment and `**` matches any number of segments. `node_modules` and directories starting with `.` are never watched. A directory created while flashpoint runs is picked up as soon as it appears.
+
+Older configs used `api.main`, `api.build_flags`, `api.args` and `watch.include`. flashpoint rejects them, and the error says what to write instead.
+
 ### Environment
 
 flashpoint passes its own environment through, plus `api.env` and `web.env` from the config. Values in those expand `$VAR`, `${VAR}` and `${VAR:-default}` against the environment flashpoint was started with (for `api.env`, after the env files below). That means `DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}"` is a default the caller can override, and `DEV_APP_URL = "http://localhost:${WEB_PORT:-5173}"` follows the caller's port. A plain value, with no `$`, always overrides the caller's. It sets no ports or URLs. The only variable it adds is `FORCE_COLOR=1` for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
 
 ### Env files
 
-`api.env_file` lists dotenv files, relative to the project root, that the Go server gets on top of flashpoint's environment, with later files winning and `api.env` applied last. A missing file is skipped. A value in an env file overrides the same variable in your shell, so editing the file always takes effect.
+`api.env_file` lists dotenv files, relative to the project root, that the API server gets on top of flashpoint's environment, with later files winning and `api.env` applied last. A missing file is skipped. A value in an env file overrides the same variable in your shell, so editing the file always takes effect.
 
 A running process's environment can't be changed from outside, so flashpoint restarts the server when an env file changes. It does not rebuild, because the binary is the same. The log names the variables that changed, never their values: `api ▸ .env changed (DATABASE_URL); restarting`. If no value changed (say, a comment edit), nothing restarts. If a file no longer parses, the error is logged and the server keeps its previous environment. `flashpoint reload` re-reads the files as well. The web dev server needs none of this: Vite loads and watches its own `.env` files.
 
@@ -148,10 +157,8 @@ A running process's environment can't be changed from outside, so flashpoint res
 ```
 flashpoint [flags] [-- server args]
   -C dir                 run in dir
-  --main pkg             main package to build
-  --api-port N           the port your Go server listens on (default 8080)
-  --web-port N           the port your Vite dev server listens on (default 5173)
-  --web-dir dir          the Vite app's directory
+  --api-port N           the port your API server listens on (overrides api.port)
+  --web-port N           the port your web dev server listens on (overrides web.port)
   --no-web               run the API only
   --no-tui               plain output
   --watch=false          rebuild only on SIGUSR1 or `flashpoint reload`
@@ -174,8 +181,8 @@ Arguments for your server go after `--`, as in `flashpoint -- -v`. Any other wor
 | code | meaning |
 |---|---|
 | 0 | stopped cleanly (`q`, Ctrl-C, SIGTERM or SIGHUP) |
-| 1 | could not start: no `go.mod`, no main package, a bad `package.json`, and similar |
-| 2 | bad flags or a bad `flashpoint.toml` |
+| 1 | could not start: no `flashpoint.toml`, and similar |
+| 2 | bad flags, or a `flashpoint.toml` that is invalid or incomplete |
 | 3 | a port is already in use |
 
 `flashpoint reload`, `flashpoint logs` and `flashpoint status` exit with 0 on success, 1 when the build failed or the API did not come up, 4 when no flashpoint is running for the project, and 124 when `--timeout` runs out.
@@ -252,9 +259,9 @@ If you'd rather not use a hook, end the agent's edit step with `flashpoint reloa
 The design comes from replacing air in a large Go + React project, with about 600 packages in the build graph and a 61 MB binary. There, every save cost 6–8 seconds and seconds of failed requests.
 
 - **Build first, then restart.** The old server keeps serving during `go build`. A failed build changes nothing. The restart itself is stop (SIGINT, then SIGKILL after `stop_timeout`), a bounded wait of up to 2s for the API port to be free, and start. The new server counts as ready once its port accepts a connection. While no server is running at all, for example after a failed first build or a crash, flashpoint answers on the port with a `503` that carries the compiler output, and it releases the port before the next start.
-- **Watch exactly what the build reads.** The watch set is `go list -deps` for the main package: the Go, cgo and `go:embed` files of your module's packages (and of workspace modules and local `replace`s), plus `go.mod`, `go.sum` and `go.work`. Tests, the module cache, `node_modules` and the front end are left out, with no globs to maintain. The list is refreshed after each build, and a trailing 150 ms debounce turns a burst of saves into one build.
-- **Skip restarts that change nothing.** If the new binary is byte-identical to the running one, nothing restarts. That covers same-content rewrites and comment edits outside the main package. An edit to the main package changes the binary's build ID, so it does restart.
-- **Fast dev build flags.** Builds use `-buildvcs=false -ldflags=-w`. A handler edit took 1.30s to produce a binary this way, against 1.79s with the defaults (median of 10 interleaved rounds). `-trimpath` is left out, so stack traces keep real paths.
+- **Watch what you list.** `api.watch` names the files that matter, and nothing else triggers a build. A trailing 150 ms debounce turns a burst of saves into one build.
+- **Skip restarts that change nothing.** If the build writes `$OUT` and the result is byte-identical to the running binary, nothing restarts. For Go, that covers same-content rewrites and comment edits outside the main package. An edit to the main package changes the binary's build ID, so it does restart.
+- **Fast dev build flags for Go.** The examples build with `-buildvcs=false -ldflags=-w`. A handler edit took 1.30s to produce a binary this way, against 1.79s with the defaults (median of 10 interleaved rounds). Leave `-trimpath` out, so stack traces keep real paths.
 - **Probing is cheap and bounded.** Readiness is one TCP connect per attempt, polling from 20 ms up to 250 ms, and every 2 s after `ready_timeout`. The web check backs off to 2 s and stops once Vite's port accepts. Nothing polls while idle. `GET /status` reports `probeDials`, and the tests assert that it stays at 0 over 10 idle seconds.
 - **Nothing is left behind.** Each child runs under a small shim in its own process group. When flashpoint exits, even by `kill -9`, the shim stops the whole group: npm, its shell and node. No orphan is left holding a port.
 
@@ -267,10 +274,10 @@ Each of these is a good tool. flashpoint is narrower: it covers only the Go API 
 | | flashpoint | [air](https://github.com/air-verse/air) | [wgo](https://github.com/bokwoon95/wgo) | [gow](https://github.com/mitranim/gow) | [watchexec](https://github.com/watchexec/watchexec) |
 |---|---|---|---|---|---|
 | language | Go | Go | Go | Go | Rust |
-| watch set | derived from `go list -deps` | extensions, dirs and regexes in `.air.toml` | `-file`/`-dir` regexes (`.go` by default for `wgo run`) | `-w` dirs and `-e` extensions (default `go,mod`) | paths, extensions and filters; honours `.gitignore` |
+| watch set | globs in `flashpoint.toml` | extensions, dirs and regexes in `.air.toml` | `-file`/`-dir` regexes (`.go` by default for `wgo run`) | `-w` dirs and `-e` extensions (default `go,mod`) | paths, extensions and filters; honours `.gitignore` |
 | change batching | trailing debounce, 150 ms | fixed `delay` after the first event, then a flush ([engine.go]) | trailing debounce, 300 ms | none found | `--debounce`, 50 ms |
 | old server during the build | keeps serving | keeps serving on macOS and Linux; stopped first on Windows ([engine.go]) | stopped, then rebuilt and rerun ([wgo_cmd.go]) | signalled, then `go run` again ([gow_cmd.go]) | not a build tool; `--restart` stops the command and runs it again |
-| skips a byte-identical binary | yes | no | no | no | n/a |
+| skips a byte-identical binary | yes, when the build writes `$OUT` | no | no | no | n/a |
 | runs Vite beside the API | yes, labelled, one Ctrl-C | no (`[[build.rules]]` run commands on change) | yes, `:: wgo …` runs parallel watchers | run several instances | one command per instance |
 | browser reload | no (Vite reloads the front end) | `[proxy]` injects a script into HTML responses | no | no | no |
 | children's process group | own group via a shim; cleaned up even if flashpoint is SIGKILLed | own group, signalled on stop ([util_linux.go]) | own group, SIGTERM on stop ([util_unix.go]) | finds descendants with `ps` instead of groups | group (or session on macOS) by default; `--stdin-quit` exits when stdin closes |
@@ -293,7 +300,7 @@ Choose air if you want one mature tool for any Go project with proxy-based live 
 - **Drain before exiting.** flashpoint stops the old server with SIGINT and waits for it. `http.Server.Serve` returns as soon as `Shutdown` begins, so a `main` that returns at that point cuts off requests still in flight. Wait for `Shutdown` to finish, as [`examples/basic`](examples/basic/main.go) does.
 - **State held in memory is lost on each restart**, like any restart-based reloader.
 - **There is a brief gap on each restart.** Requests during it are refused, and a browser or Vite's proxy may show an error. It's a dev server, so this is accepted.
-- **flashpoint needs `go` on `PATH`**, plus your package manager when there is a web app.
+- **Commands run under `sh -c`**, so flashpoint needs `sh`, plus whatever your build, run and web commands use.
 
 ## Releasing
 
