@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -175,10 +177,10 @@ var removed = map[string]string{
 var ErrNoConfig = errors.New("no " + FileName)
 
 // FindRoot returns the nearest directory at or above dir that holds
-// flashpoint.toml. The search stops at a git root (a directory with .git,
-// which a worktree also has), so a config above the repository is never
-// used: its commands would run as you. A config owned by another user is
-// refused for the same reason.
+// flashpoint.toml. flashpoint runs the commands in that file as you, so the
+// search stops at a git root (a directory with .git, which a worktree also
+// has), and a config that someone else could have put there is refused:
+// one owned by another user, or one in a directory anyone may write to.
 func FindRoot(dir string) (string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
@@ -186,9 +188,10 @@ func FindRoot(dir string) (string, error) {
 	}
 	for d := dir; ; d = filepath.Dir(d) {
 		name := filepath.Join(d, FileName)
-		if st, err := os.Stat(name); err == nil {
-			if !ownedByMe(st) {
-				return "", fmt.Errorf("%s belongs to another user; flashpoint runs the commands in it, so it only reads a config you own", name)
+		// Lstat: a symlink is judged by who made the link, not its target.
+		if st, err := os.Lstat(name); err == nil {
+			if err := trusted(name, st, d == dir); err != nil {
+				return "", err
 			}
 			return d, nil
 		}
@@ -199,9 +202,42 @@ func FindRoot(dir string) (string, error) {
 	}
 }
 
-// Load reads root/flashpoint.toml.
+// trusted refuses a config that someone other than you could have written.
+// here is true for a config in the directory flashpoint started in.
+func trusted(name string, st fs.FileInfo, here bool) error {
+	if !canCheckOwner {
+		if !here {
+			return fmt.Errorf("found %s above the current directory; on this platform flashpoint only uses a %s in the directory it starts in", name, FileName)
+		}
+		return nil
+	}
+	if !ownedByMe(st) {
+		return fmt.Errorf("%s belongs to another user; flashpoint runs the commands in it, so it only reads a config you own", name)
+	}
+	if dir, err := os.Stat(filepath.Dir(name)); err == nil && dir.Mode().Perm()&0o002 != 0 && dir.Mode()&fs.ModeSticky == 0 {
+		return fmt.Errorf("%s is in a directory anyone can write to, so anyone could have replaced it; move the project", name)
+	}
+	return nil
+}
+
+// Load reads root/flashpoint.toml. The ownership check and the read use one
+// open file, so the file cannot be swapped between them, and a symlink's
+// target must be yours too.
 func Load(root string) (File, error) {
-	b, err := os.ReadFile(filepath.Join(root, FileName))
+	name := filepath.Join(root, FileName)
+	fh, err := os.Open(name)
+	if err != nil {
+		return File{}, err
+	}
+	defer fh.Close()
+	st, err := fh.Stat()
+	if err != nil {
+		return File{}, err
+	}
+	if canCheckOwner && !ownedByMe(st) {
+		return File{}, fmt.Errorf("%s belongs to another user; flashpoint runs the commands in it, so it only reads a config you own", name)
+	}
+	b, err := io.ReadAll(fh)
 	if err != nil {
 		return File{}, err
 	}

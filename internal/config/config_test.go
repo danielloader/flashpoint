@@ -321,3 +321,36 @@ func TestResolveEnvFiles(t *testing.T) {
 		t.Fatalf("env files %q", p.EnvFiles)
 	}
 }
+
+// A symlink someone else planted is judged by the link: here, one in a
+// directory anyone may write to, pointing at a config you own.
+func TestFindRootRefusesAWorldWritableDirectory(t *testing.T) {
+	mine := t.TempDir()
+	write(t, filepath.Join(mine, FileName), "")
+	shared := t.TempDir()
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(mine, FileName), filepath.Join(shared, FileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindRoot(shared); err == nil || !strings.Contains(err.Error(), "anyone can write to") {
+		t.Fatalf("err = %v", err)
+	}
+	// The sticky bit (as on /tmp) stops others replacing your file.
+	if err := os.Chmod(shared, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindRoot(shared); err != nil {
+		t.Fatalf("sticky dir: %v", err)
+	}
+}
+
+func TestLoadReadsTheFileItChecked(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, FileName), "[api]\nrun = \"$OUT\"\n")
+	f, err := Load(root)
+	if err != nil || f.API.Run != "$OUT" {
+		t.Fatalf("%+v, %v", f.API, err)
+	}
+}
