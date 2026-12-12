@@ -36,11 +36,24 @@ type Options struct {
 	// Color asks children for coloured output (FORCE_COLOR) though their
 	// stdout is a pipe.
 	Color bool
+	// Env is the environment the project runs in: the base for both
+	// children, for go build and go list, and what ${VAR} in the config
+	// expands against. nil means this process's own environment. A daemon
+	// running several worktrees passes each one the environment of the
+	// shell that registered it.
+	Env []string
+	// NoSignals leaves SIGUSR1 and SIGUSR2 alone. A process running several
+	// projects cannot tell which one a signal means; the control socket can.
+	NoSignals bool
 }
 
 // Run supervises the project until ctx ends. It returns an error only for a
 // failure to start, such as a port already in use (a *PortError).
 func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Control, opts Options) error {
+	base := opts.Env
+	if base == nil {
+		base = os.Environ()
+	}
 	tee, err := logfile.New(logfile.Options{
 		Paths:      plan.Logs.Paths,
 		Timestamps: plan.Logs.Timestamps,
@@ -70,7 +83,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			return err
 		}
 	}
-	ctlr, err := openControl(plan.Root)
+	ctlr, err := openControl(plan.Root, !opts.NoSignals)
 	if err != nil {
 		return err
 	}
@@ -88,6 +101,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			Include:    append(slices.Clone(plan.Include), envPatterns(plan)...),
 			Exclude:    append([]string{".flashpoint/**"}, plan.Exclude...),
 			Debounce:   plan.Debounce,
+			Env:        base,
 			OnError:    func(err error) { log.errorf(event.System, "watch: %v", err) },
 		})
 		if err != nil {
@@ -108,6 +122,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		plan:   plan,
 		log:    log,
 		bin:    filepath.Join(state, binName(plan)),
+		base:   base,
 		exited: make(chan *proc.Proc, 4),
 		tail:   &tail{},
 		dials:  &apiDials,
@@ -116,7 +131,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if err := checkFree("API", plan.APIPort); err != nil {
 		return err
 	}
-	if api.env, err = apiEnv(plan); err != nil {
+	if api.env, err = apiEnv(plan, base); err != nil {
 		return err
 	}
 	for _, name := range plan.EnvFiles {
@@ -125,7 +140,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 
 	var web *webServer
 	if plan.Web != nil {
-		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, opts.Color), dials: &webDials}
+		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, base, opts.Color), dials: &webDials}
 		if _, err := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); err != nil && plan.Web.PackageManager != "" {
 			log.errorf(event.Web, "no node_modules in %s; run %s install", rel(plan.Root, plan.Web.Dir), plan.Web.PackageManager)
 		}
@@ -179,7 +194,11 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		return s
 	}, tee)
 	if !plan.Watch {
-		log.infof(event.API, "file watching is off; reload with: kill -USR1 %d, or flashpoint reload", os.Getpid())
+		if opts.NoSignals {
+			log.infof(event.API, "file watching is off; reload with: flashpoint reload")
+		} else {
+			log.infof(event.API, "file watching is off; reload with: kill -USR1 %d, or flashpoint reload", os.Getpid())
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -215,12 +234,12 @@ func (m multi) Status(st event.Status) {
 	}
 }
 
-// apiEnv is the environment the server would have without flashpoint, then
-// the api.env_file files in order, then api.env from the config. A missing
-// env file is skipped. flashpoint sets no ports or URLs: the app keeps its
-// own configuration.
-func apiEnv(plan *config.Plan) ([]string, error) {
-	env := os.Environ()
+// apiEnv is the environment the server would have without flashpoint (base),
+// then the api.env_file files in order, then api.env from the config. A
+// missing env file is skipped. flashpoint sets no ports or URLs: the app
+// keeps its own configuration.
+func apiEnv(plan *config.Plan, base []string) ([]string, error) {
+	env := slices.Clone(base)
 	for _, name := range plan.EnvFiles {
 		b, err := os.ReadFile(name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -269,8 +288,9 @@ func envDiff(a, b []string) []string {
 	return out
 }
 
-func webEnv(plan *config.Plan, color bool) []string {
-	env := append(os.Environ(), expandEnv(plan.Web.Env, os.Getenv)...)
+func webEnv(plan *config.Plan, base []string, color bool) []string {
+	vars := envMap(base)
+	env := append(slices.Clone(base), expandEnv(plan.Web.Env, func(k string) string { return vars[k] })...)
 	if color {
 		// The dev server's stdout is a pipe; keep its colours for the TUI.
 		env = append(env, "FORCE_COLOR=1")

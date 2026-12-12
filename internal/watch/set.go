@@ -51,11 +51,13 @@ type listedPackage struct {
 }
 
 // List runs go list for pkg in root. flags are the build flags, since tags
-// change which files a build reads.
-func List(root, pkg string, flags []string) (*Set, error) {
+// change which files a build reads, and env is go list's environment (nil:
+// this process's), since GOFLAGS and GOOS do too.
+func List(root, pkg string, flags []string, env []string) (*Set, error) {
 	args := append([]string{"list", "-e", "-deps", "-json=ImportPath,Dir,Standard,Module,GoFiles,CgoFiles,CFiles,CXXFiles,HFiles,SFiles,SysoFiles,EmbedFiles"}, listFlags(flags)...)
 	cmd := exec.Command("go", append(args, pkg)...)
 	cmd.Dir = root
+	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

@@ -58,7 +58,7 @@ type control struct {
 	requests                chan request
 }
 
-func openControl(root string) (*control, error) {
+func openControl(root string, signals bool) (*control, error) {
 	dir := filepath.Join(root, StateDirName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -96,7 +96,9 @@ func openControl(root string) (*control, error) {
 		os.Symlink(c.sock, link)
 	}
 	os.WriteFile(c.addrFile, []byte(c.sock+"\n"), 0o644)
-	signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
+	if signals {
+		signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
+	}
 	return c, nil
 }
 

@@ -20,6 +20,8 @@ type Options struct {
 	Exclude    []string // globs never to rebuild for
 	Debounce   time.Duration
 	OnError    func(error)
+	// Env is go list's environment; nil means this process's.
+	Env []string
 }
 
 // Watcher sends a batch of changed files on Changes after each quiet spell.
@@ -58,7 +60,7 @@ func New(opts Options) (*Watcher, *Set, error) {
 // watched from then on. A directory that dropped out stays watched; it costs
 // nothing but a few file descriptors.
 func (w *Watcher) Relist() (*Set, error) {
-	set, err := List(w.opts.Root, w.opts.Main, w.opts.BuildFlags)
+	set, err := List(w.opts.Root, w.opts.Main, w.opts.BuildFlags, w.opts.Env)
 	if err != nil {
 		return nil, err
 	}

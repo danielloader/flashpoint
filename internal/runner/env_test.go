@@ -20,7 +20,7 @@ func TestAPIEnvLayers(t *testing.T) {
 		EnvFiles: []string{filepath.Join(root, ".env"), filepath.Join(root, ".env.missing"), filepath.Join(root, ".env.local")},
 		Env:      []string{"DERIVED=${LATER:-none}"},
 	}
-	env, err := apiEnv(plan)
+	env, err := apiEnv(plan, os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestAPIEnvLayers(t *testing.T) {
 	}
 
 	os.WriteFile(filepath.Join(root, ".env.local"), []byte("LATER='unterminated\n"), 0o644)
-	if _, err := apiEnv(plan); err == nil {
+	if _, err := apiEnv(plan, os.Environ()); err == nil {
 		t.Fatal("want a parse error")
 	}
 }

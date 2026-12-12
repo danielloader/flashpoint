@@ -101,6 +101,7 @@ type apiServer struct {
 	plan     *config.Plan
 	log      *logger
 	bin      string
+	base     []string // the project's environment, before env files and api.env
 	env      []string
 	envFiles []string // relative to the root, as the watcher names them
 	started  bool
@@ -260,7 +261,7 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 // reloadEnv re-reads the env files and returns the names of the variables
 // that changed. If one no longer parses, the old environment stays.
 func (a *apiServer) reloadEnv() []string {
-	env, err := apiEnv(a.plan)
+	env, err := apiEnv(a.plan, a.base)
 	if err != nil {
 		a.log.errorf(event.API, "%v; keeping the previous environment", err)
 		return nil
@@ -305,6 +306,7 @@ func (a *apiServer) build(ctx context.Context) ([]byte, error) {
 	args = append(args, "-o", a.bin, a.plan.Main)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = a.plan.Root
+	cmd.Env = a.base // GOFLAGS, CGO_ENABLED, GOWORK and the like are the caller's
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
