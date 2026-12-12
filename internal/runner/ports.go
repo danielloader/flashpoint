@@ -1,11 +1,10 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"net"
-	"os/exec"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -14,57 +13,49 @@ import (
 type PortError struct {
 	Name   string
 	Port   int
-	Holder string // "node (pid 4242)", when lsof can tell
+	Holder string // "node (pid 4242)", when the kernel says
 	Err    error
 }
 
 func (e *PortError) Error() string {
-	msg := fmt.Sprintf("%s port %d is already in use", e.Name, e.Port)
-	if e.Holder != "" {
-		msg += " by " + e.Holder
-	}
 	flag := "--api-port"
 	if e.Name == "web" {
 		flag = "--web-port"
 	}
-	return msg + fmt.Sprintf("\n  stop it, or move your app to another port and pass that with %s", flag)
+	by := ""
+	if e.Holder != "" {
+		by = " by " + e.Holder
+	}
+	return fmt.Sprintf("%s port %d is already in use%s\n  stop it, or move your app to another port and pass that with %s", e.Name, e.Port, by, flag)
 }
 
-// checkFree fails if anything answers on port or holds it. A bind alone is
-// not proof: with SO_REUSEADDR, BSD lets a wildcard bind share a port that a
-// process holds on 127.0.0.1 or ::1, which is exactly how Vite binds.
+// checkFree fails with a PortError if anything answers on port or holds it.
 func checkFree(name string, port int) error {
+	if err := inUse(port); err != nil {
+		return &PortError{Name: name, Port: port, Holder: holder(port), Err: err}
+	}
+	return nil
+}
+
+// PortFree reports whether nothing listens on port or holds it, on any
+// loopback address.
+func PortFree(port int) bool { return inUse(port) == nil }
+
+// inUse fails if anything answers on port or holds it. A bind alone is not
+// proof: with SO_REUSEADDR, BSD lets a wildcard bind share a port that a
+// process holds on 127.0.0.1 or ::1, which is how Vite and Docker's port
+// forwards bind.
+func inUse(port int) error {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 200*time.Millisecond)
 		if err == nil {
 			c.Close()
-			return &PortError{Name: name, Port: port, Holder: holder(port)}
+			return errors.New("something answers on it")
 		}
 	}
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
-		return &PortError{Name: name, Port: port, Holder: holder(port), Err: err}
+		return err
 	}
 	return ln.Close()
-}
-
-// holder names the process listening on port, if lsof is installed.
-func holder(port int) string {
-	out, err := exec.Command("lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output()
-	if err != nil {
-		return ""
-	}
-	var pid, cmd string
-	for _, l := range strings.Split(string(out), "\n") {
-		switch {
-		case strings.HasPrefix(l, "p") && pid == "":
-			pid = l[1:]
-		case strings.HasPrefix(l, "c") && cmd == "":
-			cmd = l[1:]
-		}
-	}
-	if pid == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s (pid %s)", cmd, pid)
 }

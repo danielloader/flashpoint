@@ -125,3 +125,62 @@ func TestDaemonUpLsLogsDown(t *testing.T) {
 		t.Fatalf("daemon stop: exit %d: %s", code, out)
 	}
 }
+
+func TestTestCommandQueues(t *testing.T) {
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	// One slot, so the runs queue.
+	d := exec.Command(flashpointBin, "daemon", "--tests", "1")
+	d.Env = append(os.Environ(), "FLASHPOINT_STATE_DIR="+state)
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Reap it as soon as it exits: an unreaped child still looks alive to
+	// daemon stop, which waits for it.
+	exited := make(chan struct{})
+	go func() { d.Wait(); close(exited) }()
+	t.Cleanup(func() { fp(t, state, src, "daemon", "stop"); <-exited })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if code, _ := fp(t, state, src, "test", "--queue"); code == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not start")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	type result struct {
+		code int
+		out  string
+	}
+	results := make(chan result, 3)
+	for _, name := range []string{"one", "two", "three"} {
+		root := autoProject(t, src, name)
+		os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[api]\nrun = \"true\"\nport = 1\nwatch = [\"*.go\"]\n\n[test]\nprepare = \"echo prepared-$WHO\"\ncommand = \"sleep 1; echo tested-$WHO\"\nenv = { WHO = \"${FLASHPOINT_NAME}\" }\n"), 0o644)
+		go func() {
+			code, out := fp(t, state, root, "test")
+			results <- result{code, out}
+		}()
+	}
+	var all string
+	for range 3 {
+		r := <-results
+		if r.code != 0 {
+			t.Fatalf("exit %d:\n%s", r.code, r.out)
+		}
+		all += r.out
+	}
+	for _, want := range []string{"prepared-one", "tested-one", "tested-two", "tested-three", "test queued: position 1 of", "test queued: position 2 of 2", "test slot granted after", "tests passed in"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no %q in:\n%s", want, all)
+		}
+	}
+
+	// The tests' exit code is flashpoint test's.
+	root := filepath.Join(src, "one")
+	if code, out := fp(t, state, root, "test", "--no-prepare", "--", "sh", "-c", "exit 3"); code != 3 || !strings.Contains(out, "tests failed") || strings.Contains(out, "prepared") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}

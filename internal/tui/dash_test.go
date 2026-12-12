@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -17,10 +18,11 @@ type fakeClient struct{ calls []string }
 func (f *fakeClient) Events(context.Context, string, int, bool) (<-chan daemon.Event, error) {
 	return nil, nil
 }
-func (f *fakeClient) List() ([]daemon.Info, error) { return nil, nil }
-func (f *fakeClient) Reload(n string) error        { f.calls = append(f.calls, "reload "+n); return nil }
-func (f *fakeClient) RestartWeb(n string) error    { f.calls = append(f.calls, "web "+n); return nil }
-func (f *fakeClient) Down(n string, _ bool) error  { f.calls = append(f.calls, "down "+n); return nil }
+func (f *fakeClient) List() ([]daemon.Info, error)     { return nil, nil }
+func (f *fakeClient) Tests() (daemon.TestQueue, error) { return daemon.TestQueue{}, nil }
+func (f *fakeClient) Reload(n string) error            { f.calls = append(f.calls, "reload "+n); return nil }
+func (f *fakeClient) RestartWeb(n string) error        { f.calls = append(f.calls, "web "+n); return nil }
+func (f *fakeClient) Down(n string, _ bool) error      { f.calls = append(f.calls, "down "+n); return nil }
 
 func testDash() (*dashModel, *fakeClient, *bool) {
 	c := &fakeClient{}
@@ -156,5 +158,19 @@ func TestDashQDetaches(t *testing.T) {
 	dashPress(d, "enter", "q")
 	if !*cancelled {
 		t.Fatal("q should detach")
+	}
+}
+
+func TestDashShowsTheTestQueue(t *testing.T) {
+	d, _, _ := testDash()
+	now := time.Now()
+	d.Update(dashListMsg{tests: daemon.TestQueue{Slots: 2,
+		Running: []daemon.TestHolder{{Worktree: "feat-auth", Since: now.Add(-90 * time.Second)}},
+		Waiting: []daemon.TestHolder{{Worktree: "fix-cart", Since: now}}}})
+	s := dashScreen(d)
+	for _, want := range []string{"tests 1/2 running, 1 queued", "running 90.", "queued #1"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("no %q in:\n%s", want, s)
+		}
 	}
 }

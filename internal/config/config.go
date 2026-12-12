@@ -45,6 +45,22 @@ type File struct {
 	Ports map[string]any `toml:"ports"`
 	// Compose are docker compose stacks to run beside the API.
 	Compose []Compose `toml:"compose"`
+	// Test is what `flashpoint test` runs.
+	Test Test `toml:"test"`
+}
+
+// Test configures `flashpoint test`, which runs the tests only while it
+// holds one of the daemon's test slots, so the machine runs only so many
+// container-heavy suites at once.
+type Test struct {
+	// Command runs the tests under sh -c in the project root, while holding
+	// a slot.
+	Command string `toml:"command"`
+	// Prepare runs first, before queueing, without a slot: compiling, say,
+	// so the slot is spent on the tests alone. Optional.
+	Prepare string `toml:"prepare"`
+	// Env is added to the caller's environment, expanded like api.env.
+	Env map[string]string `toml:"env"`
 }
 
 // Compose is one docker compose stack that belongs to this worktree alone.

@@ -344,6 +344,9 @@ func webEnv(plan *config.Plan, base []string, color bool) []string {
 	return env
 }
 
+// ExpandEnv is expandEnv for callers outside the runner.
+func ExpandEnv(kvs []string, getenv func(string) string) []string { return expandEnv(kvs, getenv) }
+
 // expandEnv expands $VAR, ${VAR} and ${VAR:-default} in each KEY=value
 // against the caller's environment, so a config value can be a default
 // that the caller overrides. A plain value always wins.

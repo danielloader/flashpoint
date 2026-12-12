@@ -23,6 +23,7 @@ import (
 type DashClient interface {
 	Events(ctx context.Context, wt string, n int, follow bool) (<-chan daemon.Event, error)
 	List() ([]daemon.Info, error)
+	Tests() (daemon.TestQueue, error)
 	Reload(name string) error
 	RestartWeb(name string) error
 	Down(name string, purge bool) error
@@ -38,7 +39,10 @@ const (
 
 type (
 	dashEventsMsg []daemon.Event
-	dashListMsg   []daemon.Info
+	dashListMsg   struct {
+		list  []daemon.Info
+		tests daemon.TestQueue
+	}
 	dashClosedMsg struct{}
 	dashFlashMsg  string
 	dashListTick  struct{}
@@ -69,6 +73,7 @@ type dashModel struct {
 	cur   string // the worktree shown in viewWorktree
 	all   *model // every worktree's lines, labelled
 
+	tests   daemon.TestQueue
 	confirm string // a worktree awaiting a second d
 	flash   string
 	closed  bool
@@ -162,7 +167,8 @@ func (d *dashModel) list() tea.Cmd {
 		if err != nil {
 			return dashFlashMsg(err.Error())
 		}
-		return dashListMsg(l)
+		q, _ := d.client.Tests()
+		return dashListMsg{list: l, tests: q}
 	}
 }
 
@@ -185,9 +191,10 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dashListTick:
 		return d, d.list()
 	case dashListMsg:
-		for _, in := range msg {
+		for _, in := range msg.list {
 			d.ensure(in.Name).info = in
 		}
+		d.tests = msg.tests
 		return d, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashListTick{} })
 	case dashEventsMsg:
 		d.apply(msg)
@@ -470,14 +477,15 @@ func (d *dashModel) overview() string {
 		}
 		ports += len(w.info.Ports)
 	}
-	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · %d ports", len(d.names), building, queued, ports))
+	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · tests %d/%d running, %d queued · %d ports",
+		len(d.names), building, queued, len(d.tests.Running), d.tests.Slots, len(d.tests.Waiting), ports))
 	rows = append(rows, head, sDim.Render(strings.Repeat("─", d.width)))
 
 	nameW := 4
 	for _, n := range d.names {
 		nameW = max(nameW, len(n))
 	}
-	cols := fmt.Sprintf("  %-*s  %-16s  %-10s  %-14s  %s", nameW, "NAME", "API", "WEB", "LAST BUILD", "URL")
+	cols := fmt.Sprintf("  %-*s  %-16s  %-10s  %-14s  %-14s  %s", nameW, "NAME", "API", "WEB", "LAST BUILD", "TESTS", "URL")
 	rows = append(rows, sDim.Render(cols))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
@@ -508,7 +516,7 @@ func (d *dashModel) overview() string {
 		if i == d.sel {
 			name = sKey.Render(name)
 		}
-		row := mark + name + "  " + pad(apiStyle.Render("● "+apiText), 16) + "  " + pad(webStyle.Render("● "+webText), 10) + "  " + pad(build, 14) + "  " + sLink.Render(url)
+		row := mark + name + "  " + pad(apiStyle.Render("● "+apiText), 16) + "  " + pad(webStyle.Render("● "+webText), 10) + "  " + pad(build, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(url)
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		if failed(w.status) && w.status.APIDetail != "" {
 			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render(w.status.APIDetail), d.width, "…"))
@@ -537,6 +545,22 @@ func (d *dashModel) hints() string {
 func (d *dashModel) apiCell(w *wtView) (lipgloss.Style, string) {
 	m := model{status: w.status, now: d.now, since: w.since}
 	return m.apiState()
+}
+
+// testCell is the worktree's place in the test queue: running, queued #n,
+// or "-".
+func (d *dashModel) testCell(name string) string {
+	for _, h := range d.tests.Running {
+		if h.Worktree == name {
+			return lipgloss.NewStyle().Foreground(amber).Render("running " + elapsed(d.now.Sub(h.Since)))
+		}
+	}
+	for i, h := range d.tests.Waiting {
+		if h.Worktree == name {
+			return sDim.Render(fmt.Sprintf("queued #%d", i+1))
+		}
+	}
+	return "-"
 }
 
 func failed(s event.Status) bool {

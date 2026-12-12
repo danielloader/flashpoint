@@ -65,6 +65,9 @@ type Options struct {
 	StateDir string
 	// Builds is how many builds may run at once across all worktrees.
 	Builds int
+	// Tests is how many `flashpoint test` runs may run at once across all
+	// worktrees; the rest queue.
+	Tests int
 	// Ports is the range "auto" ports come from; default 41000-41999. It
 	// sits below the ports the kernel hands out for outgoing connections on
 	// macOS (49152 up), so one of those cannot take a port between the
@@ -79,6 +82,7 @@ type Daemon struct {
 	opts  Options
 	hub   *hub
 	slots chan struct{}
+	tests *testQueue
 
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
@@ -136,6 +140,7 @@ func New(opts Options) *Daemon {
 		opts:  opts,
 		hub:   newHub(),
 		slots: make(chan struct{}, opts.Builds),
+		tests: newTestQueue(opts.Tests),
 		wts:   map[string]*worktree{},
 		held:  map[int]string{},
 	}
@@ -369,12 +374,9 @@ func (d *Daemon) allocate(name string, prefer int) (int, error) {
 		if _, taken := d.held[p]; taken {
 			return false
 		}
-		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
-		if err != nil {
-			return false
-		}
-		ln.Close()
-		return true
+		// Not just a bind: macOS lets a wildcard bind share a port that
+		// something (Docker's port forward, Vite) holds on 127.0.0.1.
+		return runner.PortFree(p)
 	}
 	if prefer > 0 && free(prefer) {
 		d.held[prefer] = name
@@ -598,6 +600,10 @@ func (d *Daemon) handler(stop func()) http.Handler {
 				}
 			}
 		}
+	})
+	mux.HandleFunc("POST /tests/lease", d.serveLease)
+	mux.HandleFunc("GET /tests", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, d.tests.snapshot())
 	})
 	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)

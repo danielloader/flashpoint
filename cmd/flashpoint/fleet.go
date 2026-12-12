@@ -9,8 +9,10 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -21,6 +23,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/tui"
 )
 
@@ -88,9 +91,10 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fs := flag.NewFlagSet("flashpoint daemon", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	builds := fs.Int("builds", 2, "how many builds may run at once across all worktrees")
+	builds := fs.Int("builds", envInt("FLASHPOINT_BUILD_SLOTS", 2), "how many builds may run at once across all worktrees ($FLASHPOINT_BUILD_SLOTS)")
+	tests := fs.Int("tests", envInt("FLASHPOINT_TEST_SLOTS", 2), "how many flashpoint test runs may run at once across all worktrees ($FLASHPOINT_TEST_SLOTS)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2]   run the daemon in the foreground\n       flashpoint daemon stop            stop it and every stack it runs\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--tests 2]   run the daemon in the foreground\n       flashpoint daemon stop                         stop it and every stack it runs\n\n")
 		fs.PrintDefaults()
 	}
 	if code, done := parse(fs, args); done {
@@ -125,7 +129,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Log: stderr})
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, Log: stderr})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
 	}
@@ -283,6 +287,11 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		enc.Encode(list)
 		return exitOK
 	}
+	defer func() {
+		if q, err := c.Tests(); err == nil && len(q.Running)+len(q.Waiting) > 0 {
+			fmt.Fprintln(stdout, "\n"+queueLine(q, -1))
+		}
+	}()
 	if len(list) == 0 {
 		fmt.Fprintln(stdout, "no worktrees are up")
 		return exitOK
@@ -398,4 +407,194 @@ func portList(ports map[string]int) string {
 		out = append(out, fmt.Sprintf("%s:%d", name, ports[name]))
 	}
 	return strings.Join(out, " ")
+}
+
+func envInt(name string, def int) int {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+func since(t time.Time) string { return time.Since(t).Round(time.Second).String() }
+
+// queueLine describes the test queue; position, when not -1, is the
+// caller's place in it.
+func queueLine(q daemon.TestQueue, position int) string {
+	var run, wait []string
+	for _, h := range q.Running {
+		run = append(run, h.Worktree+" "+since(h.Since))
+	}
+	for i, h := range q.Waiting {
+		wait = append(wait, fmt.Sprintf("#%d %s %s", i+1, h.Worktree, since(h.Since)))
+	}
+	s := fmt.Sprintf("tests (%d slots) ▸ running: %s", q.Slots, orNone(run))
+	if position > 0 {
+		return fmt.Sprintf("test queued: position %d of %d · running: %s", position, len(q.Waiting), orNone(run))
+	}
+	return s + " · queued: " + orNone(wait)
+}
+
+func orNone(s []string) string {
+	if len(s) == 0 {
+		return "none"
+	}
+	return strings.Join(s, ", ")
+}
+
+// testCmd runs the project's tests while holding one of the daemon's test
+// slots, saying where it is in the queue while it waits.
+func testCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("flashpoint test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("C", ".", "the project, as for flashpoint")
+	queue := fs.Bool("queue", false, "show the test queue and exit")
+	asJSON := fs.Bool("json", false, "with --queue, print it as JSON")
+	noPrepare := fs.Bool("no-prepare", false, "skip [test] prepare")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: flashpoint test [--no-prepare] [-C dir] [-- command...]\n       flashpoint test --queue [--json]\n\n"+
+			"Runs [test] command (or the command after --) once one of the daemon's test slots is free.\n"+
+			"Queue updates go to stderr; the exit code is the tests'.\n\n")
+		fs.PrintDefaults()
+	}
+	if code, done := parse(fs, args); done {
+		return code
+	}
+	state, err := daemon.StateDir()
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	c, err := daemon.Ensure(state, exe)
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	if *queue {
+		q, err := c.Tests()
+		if err != nil {
+			return fail(stderr, exitError, err)
+		}
+		if *asJSON {
+			json.NewEncoder(stdout).Encode(q)
+		} else {
+			fmt.Fprintln(stdout, queueLine(q, -1))
+		}
+		return exitOK
+	}
+
+	root, err := config.FindRoot(*dir)
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	f, err := config.Load(root)
+	if err != nil {
+		return fail(stderr, exitUsage, err)
+	}
+	argv := fs.Args()
+	if len(argv) == 0 {
+		if strings.TrimSpace(f.Test.Command) == "" {
+			return fail(stderr, exitUsage, errors.New("no test command: set [test] command in flashpoint.toml, or pass one after --"))
+		}
+		argv = []string{"sh", "-c", f.Test.Command}
+	}
+	name := config.Name(root)
+	if n, err := worktreeFor(c, root); err == nil {
+		name = n
+	}
+	env := append(os.Environ(), "FLASHPOINT_NAME="+name)
+	keys := slices.Sorted(maps.Keys(f.Test.Env))
+	var extra []string
+	for _, k := range keys {
+		extra = append(extra, k+"="+f.Test.Env[k])
+	}
+	// Against the environment the tests get, which has FLASHPOINT_NAME.
+	vars := map[string]string{}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		vars[k] = v
+	}
+	env = append(env, runner.ExpandEnv(extra, func(k string) string { return vars[k] })...)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	note := func(format string, a ...any) { fmt.Fprintf(stderr, "flashpoint ▸ "+format+"\n", a...) }
+
+	if p := strings.TrimSpace(f.Test.Prepare); p != "" && !*noPrepare {
+		note("preparing (no slot needed): %s", p)
+		if code := runIn(ctx, root, env, []string{"sh", "-c", p}, stdout, stderr); code != 0 {
+			return fail(stderr, code, fmt.Errorf("prepare failed (exit %d); not queueing", code))
+		}
+	}
+
+	lease, cancel := context.WithCancel(ctx)
+	defer cancel()
+	updates, err := c.Lease(lease, name)
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	queued := time.Now()
+	lastPos, lastNote := 0, time.Time{}
+	granted := false
+	for u := range updates {
+		if u.State == "running" {
+			granted = true
+			break
+		}
+		if u.Position != lastPos || time.Since(lastNote) >= 30*time.Second {
+			note("%s · waited %s", queueLine(u.Queue, u.Position), since(queued))
+			lastPos, lastNote = u.Position, time.Now()
+		}
+	}
+	if !granted {
+		if ctx.Err() != nil {
+			return fail(stderr, 130, errors.New("cancelled while queued"))
+		}
+		return fail(stderr, exitError, errors.New("lost the daemon while queued"))
+	}
+	if time.Since(queued) > time.Second {
+		note("test slot granted after %s; running %s", since(queued), strings.Join(argv, " "))
+	} else {
+		note("test slot granted; running %s", strings.Join(argv, " "))
+	}
+	t0 := time.Now()
+	code := runIn(ctx, root, env, argv, stdout, stderr)
+	cancel() // frees the slot
+	if code == 0 {
+		note("tests passed in %s", since(t0))
+	} else {
+		note("tests failed in %s (exit %d)", since(t0), code)
+	}
+	return code
+}
+
+// runIn runs argv in dir with the terminal's streams, passing ctx's end on
+// as SIGTERM, and returns its exit code.
+func runIn(ctx context.Context, dir string, env, argv []string, stdout, stderr io.Writer) int {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir, cmd.Env = dir, env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(stderr, "flashpoint: %v\n", err)
+		return exitError
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			cmd.Process.Signal(syscall.SIGTERM)
+		case <-done:
+		}
+	}()
+	err := cmd.Wait()
+	close(done)
+	if err == nil {
+		return 0
+	}
+	if code := cmd.ProcessState.ExitCode(); code > 0 {
+		return code
+	}
+	return exitError
 }

@@ -47,7 +47,7 @@ flashpoint needs to know the ports your API server and web dev server listen on:
 
 Choosing ports is your app's job. To run two checkouts side by side, configure each one to use different ports, then tell flashpoint: `flashpoint --api-port 8501 --web-port 5501`.
 
-If a port is taken when flashpoint starts, it says who holds it (via `lsof`, when it is installed) and exits with code 3. **It never kills the holder.**
+If a port is taken when flashpoint starts, it says which process holds it (read from the kernel's socket list, as `netstat` does) and exits with code 3. **It never kills the holder.**
 
 ## The TUI
 
@@ -124,6 +124,11 @@ files = ["docker-compose.yaml"]
 services = ["postgres"]      # default: every service
 project = "shop-${FLASHPOINT_NAME}"  # default $FLASHPOINT_NAME
 env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }  # for compose's own ${VAR}
+
+[test]                       # what flashpoint test runs
+prepare = "go test -count=1 -exec true ./... >/dev/null"  # before queueing: compile, no slot held
+command = "go test ./..."    # while holding a test slot
+env = { TESTCONTAINERS_RYUK_DISABLED = "false" }
 
 [watch]
 enabled = true               # false: rebuild only on request
@@ -334,8 +339,22 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
 | `flashpoint down [name...] [--all] [--purge]` | stop stacks and unregister them; with no name, this worktree's. `--purge` also removes their compose containers and volumes. |
 | `flashpoint ls [--json]` | every worktree, with its state, ports and URLs |
 | `flashpoint logs [stream] --all [-f]` | every worktree's logs, each line labelled with its worktree; `-f` keeps following |
+| `flashpoint test [-- command]` / `test --queue` | run the tests once a test slot is free (below), or show the queue |
 | `flashpoint dash [name]` | the dashboard (below) |
-| `flashpoint daemon [--builds 2]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+| `flashpoint daemon [--builds 2] [--tests 2]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+
+**Tests share a queue.** Integration tests that start containers are heavy, and a machine runs only a couple of suites well at once. `flashpoint test` runs `[test] command` only while it holds one of the daemon's test slots (two by default: `flashpoint daemon --tests N` or `$FLASHPOINT_TEST_SLOTS`). Runs are served first come, first served.
+
+- **Waiting:** a run says where it is on stderr, so its stdout stays the test output. It reports again whenever its position changes, and every 30 seconds:
+  ```
+  flashpoint ▸ test queued: position 2 of 3 · running: demo-alpha 1m12s, demo-bravo 40s · waited 31s
+  flashpoint ▸ test slot granted after 2m4s; running sh -c task test
+  flashpoint ▸ tests passed in 3m1s
+  ```
+- **Before queueing,** `[test] prepare` runs first without a slot, so compiling doesn't spend one.
+- **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
+- **Exit code:** `flashpoint test` exits with the tests' own exit code. `flashpoint test -- go test ./pkg/...` runs another command under the same queue.
+- **Seeing the queue:** `flashpoint test --queue` prints it, and `ls` and the dashboard show it too.
 
 **The dashboard** opens on a table of every worktree: the API and web state, the last build and the URL. A failed build shows its first compiler error under its row, and a build waiting for a free slot shows as queued. `enter` opens a worktree's logs, in the same tabs as the standalone TUI, and `[` and `]` move between worktrees. `a` shows every worktree's logs together. `r`, `w` and `o` rebuild, restart the web server and open the app, and `d` twice stops a worktree. `q` and Ctrl-C only detach: the stacks keep running.
 

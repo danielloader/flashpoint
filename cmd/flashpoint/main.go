@@ -92,6 +92,7 @@ Usage:
   flashpoint logs [stream] --all [-f]          every worktree's logs, labelled
   flashpoint dash [name]                       the dashboard (q detaches)
   flashpoint daemon [stop]                     run the daemon, or stop it
+  flashpoint test [-- command]                 run the tests once a test slot is free
 
 Flags:
 `)
@@ -342,12 +343,12 @@ var subcommands map[string]command
 func init() {
 	subcommands = map[string]command{
 		"reload": reload, "logs": logs, "status": status,
-		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd,
+		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd,
 	}
 }
 
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status", "up", "down", "ls", "dash", "daemon"}
+var commands = []string{"reload", "logs", "status", "up", "down", "ls", "dash", "daemon", "test"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {

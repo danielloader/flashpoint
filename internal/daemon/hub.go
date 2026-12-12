@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"sync"
+	"time"
 
 	"github.com/danielloader/flashpoint/internal/event"
 )
@@ -62,6 +63,11 @@ func (h *hub) setStatus(wt string, st event.Status) {
 	h.touch(wt)
 	h.status[wt] = st
 	h.publish(Event{Worktree: wt, Status: &st})
+}
+
+// systemLine adds a note from the daemon itself to a worktree's log.
+func (h *hub) systemLine(wt, text string) {
+	h.line(wt, event.Line{Time: time.Now(), Source: event.System, Kind: event.Info, Text: text})
 }
 
 // remove forgets a worktree and tells viewers it is gone.
