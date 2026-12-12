@@ -55,10 +55,11 @@ const (
 	APIOffline              // not running, e.g. stopped or not answering
 	APICrashed              // exited on its own
 	APIBuildFailed          // the last build failed
+	APIQueued               // a build is waiting for a free build slot
 )
 
 func (s APIState) String() string {
-	return [...]string{"starting", "building", "ready", "offline", "crashed", "build failed"}[s]
+	return [...]string{"starting", "building", "ready", "offline", "crashed", "build failed", "queued"}[s]
 }
 
 // WebState is the dev server's state.

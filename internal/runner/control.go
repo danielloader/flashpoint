@@ -233,6 +233,9 @@ type WebStatus struct {
 	URL    string `json:"url"`
 }
 
+// StatusOf is the status document for s.
+func StatusOf(s event.Status) StatusDoc { return statusJSON(s) }
+
 func statusJSON(s event.Status) StatusDoc {
 	var d StatusDoc
 	d.API.State, d.API.Detail, d.API.Serving, d.API.URL = s.API.String(), s.APIDetail, s.Serving, s.APIURL

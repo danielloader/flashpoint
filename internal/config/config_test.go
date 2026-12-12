@@ -23,6 +23,8 @@ func write(t *testing.T, path, body string) {
 
 func ptr(n int) *int { return &n }
 
+func num(n int) any { return int64(n) }
+
 func TestParse(t *testing.T) {
 	f, err := Parse([]byte(`
 [api]
@@ -45,13 +47,13 @@ debounce = "50ms"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.API.Build != "go build -tags=dev -o $OUT ./cmd/server" || f.API.Run != "$OUT -v" || *f.API.Port != 8511 || f.API.StopTimeout.Duration != 3*time.Second {
+	if f.API.Build != "go build -tags=dev -o $OUT ./cmd/server" || f.API.Run != "$OUT -v" || f.API.Port != int64(8511) || f.API.StopTimeout.Duration != 3*time.Second {
 		t.Fatalf("api: %+v", f.API)
 	}
 	if !slices.Equal(f.API.Watch, []string{"**/*.go", "go.mod"}) {
 		t.Fatalf("watch %q", f.API.Watch)
 	}
-	if f.Web.Dir != "frontend" || f.Web.Command != "pnpm run dev" || *f.Web.Port != 5511 || f.Watch.Debounce.Duration != 50*time.Millisecond {
+	if f.Web.Dir != "frontend" || f.Web.Command != "pnpm run dev" || f.Web.Port != int64(5511) || f.Watch.Debounce.Duration != 50*time.Millisecond {
 		t.Fatalf("web/watch: %+v %+v", f.Web, f.Watch)
 	}
 	if f.API.Env["LOG_LEVEL"] != "debug" {
@@ -98,8 +100,8 @@ func project(t *testing.T) string {
 // complete is a config with every required key.
 func complete() File {
 	return File{
-		API: API{Build: "go build -o $OUT ./cmd/api", Run: "$OUT", Watch: []string{"**/*.go"}, Port: ptr(8510)},
-		Web: Web{Dir: "web", Command: "pnpm run dev", Port: ptr(5510)},
+		API: API{Build: "go build -o $OUT ./cmd/api", Run: "$OUT", Watch: []string{"**/*.go"}, Port: num(8510)},
+		Web: Web{Dir: "web", Command: "pnpm run dev", Port: num(5510)},
 	}
 }
 
@@ -304,7 +306,7 @@ func TestResolveLogs(t *testing.T) {
 func TestParseDottedPorts(t *testing.T) {
 	// The two-line form the README shows.
 	f, err := Parse([]byte("api.port = 9000\nweb.port = 3000\n"))
-	if err != nil || *f.API.Port != 9000 || *f.Web.Port != 3000 {
+	if err != nil || f.API.Port != int64(9000) || f.Web.Port != int64(3000) {
 		t.Fatalf("%+v, %v", f, err)
 	}
 }
@@ -352,5 +354,26 @@ func TestLoadReadsTheFileItChecked(t *testing.T) {
 	f, err := Load(root)
 	if err != nil || f.API.Run != "$OUT" {
 		t.Fatalf("%+v, %v", f.API, err)
+	}
+}
+
+func TestResolveAutoPorts(t *testing.T) {
+	root := project(t)
+	f := complete()
+	f.API.Port, f.Web.Port = "auto", "auto"
+	next := 41000
+	p, err := Resolve(root, f, Overrides{Allocate: func() (int, error) { next++; return next, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.APIPort != 41001 || p.Web.Port != 41002 {
+		t.Fatalf("ports %d %d", p.APIPort, p.Web.Port)
+	}
+	if p, err := Resolve(root, f, Overrides{}); err != nil || p.APIPort == 0 || p.APIPort == p.Web.Port {
+		t.Fatalf("free ports: %+v, %v", p, err)
+	}
+	f.API.Port = "soon"
+	if _, err := Resolve(root, f, Overrides{}); err == nil || !strings.Contains(err.Error(), `"auto"`) {
+		t.Fatalf("err = %v", err)
 	}
 }

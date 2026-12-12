@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +22,8 @@ type Overrides struct {
 	// Logs are the --log-* flags; their paths are already absolute.
 	Logs     Logs
 	LogTimes *bool
+	// Allocate picks a port for a port = "auto". nil: any free port.
+	Allocate func() (int, error)
 }
 
 // Plan is everything flashpoint needs to run, from flashpoint.toml and the
@@ -143,9 +147,11 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	if p.Watch && len(p.Include) == 0 {
 		missing = append(missing, `api.watch, the files that rebuild the server (e.g. ["**/*.go", "go.mod"]), or set watch.enabled = false`)
 	}
-	apiPort, ok := port(o.APIPort, f.API.Port)
-	if !ok {
-		missing = append(missing, "api.port, the port your server listens on (or --api-port)")
+	apiPort, err := port("api.port", o.APIPort, f.API.Port, o.Allocate)
+	if errors.Is(err, errNoPort) {
+		missing = append(missing, `api.port, the port your server listens on, or "auto" (or --api-port)`)
+	} else if err != nil {
+		return nil, err
 	}
 
 	var web *Web
@@ -155,8 +161,8 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 		if strings.TrimSpace(web.Command) == "" {
 			missing = append(missing, `web.command, the command that starts the dev server (e.g. "pnpm run dev")`)
 		}
-		if _, ok := port(o.WebPort, web.Port); !ok {
-			missing = append(missing, "web.port, the port your dev server listens on (or --web-port)")
+		if o.WebPort == nil && web.Port == nil {
+			missing = append(missing, `web.port, the port your dev server listens on, or "auto" (or --web-port)`)
 		}
 	}
 	if len(missing) > 0 {
@@ -189,7 +195,10 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 		return nil, fmt.Errorf("web.dir %q is not a directory", web.Dir)
 	}
 	w := &WebPlan{Dir: filepath.Clean(dir), Env: envList(web.Env), Argv: []string{"sh", "-c", web.Command}}
-	n, _ := port(o.WebPort, web.Port)
+	n, err := port("web.port", o.WebPort, web.Port, o.Allocate)
+	if err != nil {
+		return nil, err
+	}
 	if w.Port, err = checkPort("web", n); err != nil {
 		return nil, err
 	}
@@ -206,15 +215,43 @@ func (w Web) configured() bool {
 	return w.Enabled != nil || w.Dir != "" || w.Command != "" || w.Port != nil || len(w.Env) > 0
 }
 
-// port is the flag's value, else the file's; ok is false when neither is set.
-func port(flag, file *int) (int, bool) {
-	switch {
-	case flag != nil:
-		return *flag, true
-	case file != nil:
-		return *file, true
+var errNoPort = errors.New("no port")
+
+// port is the flag's value, else the file's: a number, or "auto" for one
+// from allocate (any free port when nil).
+func port(key string, flag *int, file any, allocate func() (int, error)) (int, error) {
+	if flag != nil {
+		return *flag, nil
 	}
-	return 0, false
+	switch v := file.(type) {
+	case nil:
+		return 0, errNoPort
+	case int64:
+		return int(v), nil
+	case string:
+		if v != "auto" {
+			break
+		}
+		if allocate == nil {
+			allocate = FreePort
+		}
+		n, err := allocate()
+		if err != nil {
+			return 0, fmt.Errorf("%s = \"auto\": %w", key, err)
+		}
+		return n, nil
+	}
+	return 0, fmt.Errorf("%s must be a port number or \"auto\", not %v", key, file)
+}
+
+// FreePort asks the kernel for a port nothing is listening on.
+func FreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
 func checkPort(name string, n int) (int, error) {

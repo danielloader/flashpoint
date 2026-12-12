@@ -1,0 +1,560 @@
+// Package daemon runs many worktrees' stacks in one process: it registers
+// worktrees, gives "auto" ports from one pool so they never clash, limits
+// how many builds run at once, and streams every worktree's events to any
+// number of viewers over a unix socket.
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/danielloader/flashpoint/internal/config"
+	"github.com/danielloader/flashpoint/internal/runner"
+)
+
+// StateDir is the daemon's directory: $FLASHPOINT_STATE_DIR, else
+// $XDG_STATE_HOME/flashpoint, else ~/.local/state/flashpoint.
+func StateDir() (string, error) {
+	dir := os.Getenv("FLASHPOINT_STATE_DIR")
+	if dir == "" {
+		if x := os.Getenv("XDG_STATE_HOME"); x != "" {
+			dir = filepath.Join(x, "flashpoint")
+		} else {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			dir = filepath.Join(home, ".local", "state", "flashpoint")
+		}
+	}
+	return dir, os.MkdirAll(dir, 0o700)
+}
+
+// SocketPath is where the daemon for stateDir listens: daemon.sock there,
+// unless that is longer than a unix socket path may be (104 bytes on
+// macOS); then a name in the temp directory derived from stateDir.
+func SocketPath(stateDir string) string {
+	p := filepath.Join(stateDir, "daemon.sock")
+	if len(p) < 100 {
+		return p
+	}
+	sum := sha256.Sum256([]byte(stateDir))
+	return filepath.Join(os.TempDir(), "flashpoint-daemon-"+hex.EncodeToString(sum[:])[:12]+".sock")
+}
+
+// Options configure a Daemon.
+type Options struct {
+	StateDir string
+	// Builds is how many builds may run at once across all worktrees.
+	Builds int
+	// Ports is the range "auto" ports come from; default 41000-41999. It
+	// sits below the ports the kernel hands out for outgoing connections on
+	// macOS (49152 up), so one of those cannot take a port between the
+	// daemon picking it and the app binding it.
+	Ports [2]int
+	// Log receives the daemon's own messages.
+	Log io.Writer
+}
+
+// Daemon supervises registered worktrees.
+type Daemon struct {
+	opts  Options
+	hub   *hub
+	slots chan struct{}
+
+	mu   sync.Mutex
+	wts  map[string]*worktree // by name
+	held map[int]string       // port -> worktree name
+}
+
+type worktree struct {
+	Name string
+	Root string
+	Env  []string
+
+	plan   *config.Plan
+	ctl    chan runner.Control
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// UpRequest is POST /worktrees.
+type UpRequest struct {
+	Root string   `json:"root"`
+	Name string   `json:"name,omitempty"`
+	Env  []string `json:"env"`
+}
+
+// Info describes one registered worktree.
+type Info struct {
+	Name    string           `json:"name"`
+	Root    string           `json:"root"`
+	APIPort int              `json:"apiPort"`
+	WebPort int              `json:"webPort,omitempty"`
+	Status  runner.StatusDoc `json:"status"`
+}
+
+// New returns a daemon; Serve runs it.
+func New(opts Options) *Daemon {
+	if opts.Builds < 1 {
+		opts.Builds = 2
+	}
+	if opts.Ports[0] == 0 {
+		opts.Ports = [2]int{41000, 41999}
+	}
+	if opts.Log == nil {
+		opts.Log = io.Discard
+	}
+	return &Daemon{
+		opts:  opts,
+		hub:   newHub(),
+		slots: make(chan struct{}, opts.Builds),
+		wts:   map[string]*worktree{},
+		held:  map[int]string{},
+	}
+}
+
+func (d *Daemon) logf(format string, args ...any) {
+	fmt.Fprintf(d.opts.Log, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+}
+
+// Serve answers on ln until ctx ends or a client asks it to stop, then
+// stops every worktree. The worktrees registered when it last stopped are
+// brought back up first.
+func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	srv := &http.Server{Handler: d.handler(stop), ReadHeaderTimeout: 5 * time.Second}
+	go srv.Serve(ln)
+	go d.restore()
+	<-ctx.Done()
+	d.logf("stopping")
+	shut, cancel := context.WithTimeout(context.Background(), time.Second)
+	srv.Shutdown(shut)
+	cancel()
+	d.mu.Lock()
+	wts := make([]*worktree, 0, len(d.wts))
+	for _, w := range d.wts {
+		wts = append(wts, w)
+	}
+	d.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, w := range wts {
+		wg.Go(func() { w.cancel(); <-w.done })
+	}
+	wg.Wait()
+	return nil
+}
+
+// registry is the worktrees to bring back after a restart. It holds each
+// worktree's environment, so it is private to the user.
+func (d *Daemon) registryPath() string { return filepath.Join(d.opts.StateDir, "registry.json") }
+
+func (d *Daemon) restore() {
+	b, err := os.ReadFile(d.registryPath())
+	if err != nil {
+		return
+	}
+	var recs []UpRequest
+	if err := json.Unmarshal(b, &recs); err != nil {
+		d.logf("registry: %v", err)
+		return
+	}
+	for _, r := range recs {
+		if _, err := d.Up(r); err != nil {
+			d.logf("could not bring back %s: %v", r.Root, err)
+		}
+	}
+	d.save()
+}
+
+// save writes the registry; call it without mu held.
+func (d *Daemon) save() {
+	d.mu.Lock()
+	recs := make([]UpRequest, 0, len(d.wts))
+	for _, w := range d.wts {
+		recs = append(recs, UpRequest{Root: w.Root, Name: w.Name, Env: w.Env})
+	}
+	d.mu.Unlock()
+	slices.SortFunc(recs, func(a, b UpRequest) int { return strings.Compare(a.Name, b.Name) })
+	b, _ := json.MarshalIndent(recs, "", "  ")
+	tmp := d.registryPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		d.logf("registry: %v", err)
+		return
+	}
+	os.Rename(tmp, d.registryPath())
+}
+
+// UpError is a failure to bring a worktree up; Code is "config", "name" or
+// "port".
+type UpError struct {
+	Code string
+	Err  error
+}
+
+func (e *UpError) Error() string { return e.Err.Error() }
+func (e *UpError) Unwrap() error { return e.Err }
+
+var nonName = regexp.MustCompile(`[^a-z0-9]+`)
+
+// nameFor turns a directory name into a hostname label.
+func nameFor(root string) string {
+	n := strings.Trim(nonName.ReplaceAllString(strings.ToLower(filepath.Base(root)), "-"), "-")
+	if n == "" {
+		return "worktree"
+	}
+	return n
+}
+
+// Up registers the worktree at r.Root and starts its stack. Up again with
+// the same environment changes nothing; with a different one, the stack
+// restarts with it.
+func (d *Daemon) Up(r UpRequest) (Info, error) {
+	root, err := config.FindRoot(r.Root)
+	if err != nil {
+		return Info{}, &UpError{"config", err}
+	}
+	if root != filepath.Clean(r.Root) {
+		return Info{}, &UpError{"config", fmt.Errorf("%s has no %s of its own", r.Root, config.FileName)}
+	}
+	if r.Name != "" && nameFor(r.Name) != r.Name {
+		return Info{}, &UpError{"name", fmt.Errorf("name %q must be lower-case letters, digits and dashes", r.Name)}
+	}
+
+	d.mu.Lock()
+	if w := d.wts[r.Name]; r.Name != "" && w != nil && w.Root != root {
+		d.mu.Unlock()
+		return Info{}, &UpError{"name", fmt.Errorf("the name %s is taken by %s; pass another with --name", r.Name, w.Root)}
+	}
+	for _, w := range d.wts {
+		if w.Root != root {
+			continue
+		}
+		if slices.Equal(w.Env, r.Env) && (r.Name == "" || r.Name == w.Name) {
+			d.mu.Unlock()
+			return d.Info(w.Name)
+		}
+		// New environment or name: restart it.
+		delete(d.wts, w.Name)
+		d.mu.Unlock()
+		d.stop(w)
+		d.mu.Lock()
+		if r.Name == "" {
+			r.Name = w.Name
+		}
+		break
+	}
+	name := r.Name
+	if name == "" {
+		base := nameFor(root)
+		name = base
+		for i := 2; d.wts[name] != nil; i++ {
+			name = base + "-" + strconv.Itoa(i)
+		}
+	} else if w := d.wts[name]; w != nil {
+		d.mu.Unlock()
+		return Info{}, &UpError{"name", fmt.Errorf("the name %s is taken by %s; pass another with --name", name, w.Root)}
+	}
+	w, err := d.start(name, root, r.Env)
+	if err != nil {
+		d.releasePorts(name)
+		d.mu.Unlock()
+		return Info{}, err
+	}
+	d.wts[name] = w
+	d.mu.Unlock()
+	d.logf("up %s (%s) api :%d", name, root, w.plan.APIPort)
+	d.save()
+	return d.Info(name)
+}
+
+// start resolves the worktree's config and runs it; mu is held.
+func (d *Daemon) start(name, root string, env []string) (*worktree, error) {
+	f, err := config.Load(root)
+	if err != nil {
+		return nil, &UpError{"config", err}
+	}
+	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func() (int, error) { return d.allocate(name) }})
+	if err != nil {
+		return nil, &UpError{"config", err}
+	}
+	ports := []int{plan.APIPort}
+	if plan.Web != nil {
+		ports = append(ports, plan.Web.Port)
+	}
+	for _, p := range ports {
+		if other, ok := d.held[p]; ok && other != name {
+			return nil, &UpError{"port", fmt.Errorf("port %d is already used by the worktree %s", p, other)}
+		}
+		d.held[p] = name
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &worktree{Name: name, Root: root, Env: env, plan: plan, ctl: make(chan runner.Control, 4), cancel: cancel, done: make(chan struct{})}
+	started := make(chan struct{})
+	errc := make(chan error, 1)
+	go func() {
+		defer close(w.done)
+		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, runner.Options{
+			Color:     true,
+			Env:       env,
+			NoSignals: true,
+			OnStart:   func() { close(started) },
+			BuildGate: d.gate,
+		})
+	}()
+	select {
+	case <-started:
+		return w, nil
+	case err := <-errc:
+		cancel()
+		d.hub.remove(name)
+		var pe *runner.PortError
+		if errors.As(err, &pe) {
+			return nil, &UpError{"port", err}
+		}
+		return nil, &UpError{"config", err}
+	}
+}
+
+// allocate picks the lowest port in the pool that no registered worktree
+// holds and nothing listens on; mu is held.
+func (d *Daemon) allocate(name string) (int, error) {
+	for p := d.opts.Ports[0]; p <= d.opts.Ports[1]; p++ {
+		if _, taken := d.held[p]; taken {
+			continue
+		}
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		d.held[p] = name
+		return p, nil
+	}
+	return 0, fmt.Errorf("every port in %d-%d is taken", d.opts.Ports[0], d.opts.Ports[1])
+}
+
+// releasePorts frees name's ports; mu is held.
+func (d *Daemon) releasePorts(name string) {
+	for p, n := range d.held {
+		if n == name {
+			delete(d.held, p)
+		}
+	}
+}
+
+// gate is the runner's BuildGate: Options.Builds builds at once.
+func (d *Daemon) gate(ctx context.Context, queued func()) (func(), bool) {
+	release := func() { <-d.slots }
+	select {
+	case d.slots <- struct{}{}:
+		return release, true
+	default:
+	}
+	queued()
+	select {
+	case d.slots <- struct{}{}:
+		return release, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// stop ends a worktree's stack and forgets it; call without mu held.
+func (d *Daemon) stop(w *worktree) {
+	w.cancel()
+	<-w.done
+	d.mu.Lock()
+	d.releasePorts(w.Name)
+	d.mu.Unlock()
+	d.hub.remove(w.Name)
+}
+
+// Down stops the named worktree's stack and unregisters it.
+func (d *Daemon) Down(name string) error {
+	d.mu.Lock()
+	w := d.wts[name]
+	delete(d.wts, name)
+	d.mu.Unlock()
+	if w == nil {
+		return fmt.Errorf("no worktree named %s", name)
+	}
+	d.stop(w)
+	d.logf("down %s", name)
+	d.save()
+	return nil
+}
+
+// Info describes the named worktree.
+func (d *Daemon) Info(name string) (Info, error) {
+	d.mu.Lock()
+	w := d.wts[name]
+	d.mu.Unlock()
+	if w == nil {
+		return Info{}, fmt.Errorf("no worktree named %s", name)
+	}
+	d.hub.mu.Lock()
+	st := d.hub.status[name]
+	d.hub.mu.Unlock()
+	in := Info{Name: name, Root: w.Root, APIPort: w.plan.APIPort, Status: runner.StatusOf(st)}
+	if w.plan.Web != nil {
+		in.WebPort = w.plan.Web.Port
+	}
+	return in, nil
+}
+
+// List describes every worktree, by name.
+func (d *Daemon) List() []Info {
+	d.mu.Lock()
+	names := make([]string, 0, len(d.wts))
+	for n := range d.wts {
+		names = append(names, n)
+	}
+	d.mu.Unlock()
+	slices.Sort(names)
+	out := make([]Info, 0, len(names))
+	for _, n := range names {
+		if in, err := d.Info(n); err == nil {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) control(name string, c runner.Control) error {
+	d.mu.Lock()
+	w := d.wts[name]
+	d.mu.Unlock()
+	if w == nil {
+		return fmt.Errorf("no worktree named %s", name)
+	}
+	select {
+	case w.ctl <- c:
+	default:
+	}
+	return nil
+}
+
+func (d *Daemon) handler(stop func()) http.Handler {
+	mux := http.NewServeMux()
+	fail := func(w http.ResponseWriter, code int, kind string, err error) {
+		writeJSON(w, code, map[string]string{"error": err.Error(), "code": kind})
+	}
+	mux.HandleFunc("GET /worktrees", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, d.List())
+	})
+	mux.HandleFunc("POST /worktrees", func(w http.ResponseWriter, r *http.Request) {
+		var req UpRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(w, http.StatusBadRequest, "request", err)
+			return
+		}
+		in, err := d.Up(req)
+		var ue *UpError
+		switch {
+		case errors.As(err, &ue) && ue.Code == "port":
+			fail(w, http.StatusConflict, ue.Code, err)
+		case errors.As(err, &ue) && ue.Code == "name":
+			fail(w, http.StatusConflict, ue.Code, err)
+		case err != nil:
+			fail(w, http.StatusUnprocessableEntity, "config", err)
+		default:
+			writeJSON(w, http.StatusOK, in)
+		}
+	})
+	mux.HandleFunc("GET /worktrees/{name}", func(w http.ResponseWriter, r *http.Request) {
+		in, err := d.Info(r.PathValue("name"))
+		if err != nil {
+			fail(w, http.StatusNotFound, "name", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, in)
+	})
+	mux.HandleFunc("DELETE /worktrees/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.Down(r.PathValue("name")); err != nil {
+			fail(w, http.StatusNotFound, "name", err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	for path, c := range map[string]runner.Control{"reload": runner.Rebuild, "restart-web": runner.RestartWeb} {
+		mux.HandleFunc("POST /worktrees/{name}/"+path, func(w http.ResponseWriter, r *http.Request) {
+			if err := d.control(r.PathValue("name"), c); err != nil {
+				fail(w, http.StatusNotFound, "name", err)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		})
+	}
+	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		n := 200
+		if v, err := strconv.Atoi(q.Get("n")); err == nil {
+			n = v
+		}
+		backlog, live, done := d.hub.subscribe(q.Get("wt"), n)
+		defer done()
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		enc := json.NewEncoder(w)
+		for _, e := range backlog {
+			enc.Encode(e)
+		}
+		fl, _ := w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+		if f := q.Get("follow"); f == "" || f == "0" || f == "false" {
+			return
+		}
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case e := <-live:
+				if enc.Encode(e) != nil {
+					return
+				}
+				// Send what is queued in one write.
+				for more := true; more; {
+					select {
+					case e := <-live:
+						enc.Encode(e)
+					default:
+						more = false
+					}
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		}
+	})
+	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		go stop()
+	})
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}

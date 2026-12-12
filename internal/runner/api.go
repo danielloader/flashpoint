@@ -107,6 +107,7 @@ type apiServer struct {
 	started  bool
 
 	p      *proc.Proc
+	gate   func(context.Context, func()) (func(), bool)
 	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
 	built  bool              // a build has succeeded, so a restart alone can run it
 	off    *offline
@@ -207,10 +208,23 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 	case a.started:
 		a.log.infof(event.API, "building")
 	}
+	release := func() {}
+	if a.gate != nil {
+		r, ok := a.gate(ctx, func() {
+			a.log.infof(event.API, "waiting for a build slot")
+			a.log.update(func(s *event.Status) { s.API = event.APIQueued })
+		})
+		if !ok {
+			return Result{}
+		}
+		release = r
+	}
 	a.log.update(func(s *event.Status) { s.API = event.APIBuilding })
 
 	t0 := time.Now()
 	out, err := a.build(ctx)
+	// The slot is for the build alone, not the restart that follows.
+	release()
 	if ctx.Err() != nil {
 		return Result{}
 	}

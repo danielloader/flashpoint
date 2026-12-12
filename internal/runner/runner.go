@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -45,14 +46,28 @@ type Options struct {
 	// NoSignals leaves SIGUSR1 and SIGUSR2 alone. A process running several
 	// projects cannot tell which one a signal means; the control socket can.
 	NoSignals bool
+	// OnStart is called once the ports are free and the control socket is
+	// open, so a caller can tell a project that started from one that
+	// failed to (Run returns early with the error).
+	OnStart func()
+	// BuildGate, when set, is called before each build and returns once the
+	// build may run. It calls queued first if the build has to wait. ok is
+	// false when ctx ended while waiting; otherwise release ends the build.
+	BuildGate func(ctx context.Context, queued func()) (release func(), ok bool)
 }
 
 // Run supervises the project until ctx ends. It returns an error only for a
 // failure to start, such as a port already in use (a *PortError).
 func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Control, opts Options) error {
-	base := opts.Env
-	if base == nil {
+	base := slices.Clone(opts.Env)
+	if opts.Env == nil {
 		base = os.Environ()
+	}
+	// The ports, for the config to pass on: PORT = "${FLASHPOINT_API_PORT}".
+	// flashpoint does not set the app's port itself.
+	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort))
+	if plan.Web != nil {
+		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
 	}
 	tee, err := logfile.New(logfile.Options{
 		Paths:      plan.Logs.Paths,
@@ -120,6 +135,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		plan:   plan,
 		log:    log,
 		bin:    filepath.Join(state, "api"),
+		gate:   opts.BuildGate,
 		base:   base,
 		exited: make(chan *proc.Proc, 4),
 		tail:   &tail{},
@@ -187,6 +203,9 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			}
 		}
 	}()
+	if opts.OnStart != nil {
+		opts.OnStart()
+	}
 	ctlr.serve(ctx, func() event.Status {
 		s := log.status()
 		s.ProbeDials = apiDials.n.Load() + webDials.n.Load()

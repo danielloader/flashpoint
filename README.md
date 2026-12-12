@@ -102,7 +102,7 @@ build = "go build -tags=dev -buildvcs=false -ldflags=-w -o $OUT ./cmd/server"
 run = "$OUT -v"              # required; runs under sh -c (args after -- are appended)
 watch = ["**/*.go", "go.mod", "go.sum", "config/**/*.yaml"]
                              # required while watching; changes rebuild and restart
-port = 8080                  # required; the port your server listens on
+port = 8080                  # required; the port your server listens on, or "auto"
 env = { LOG_LEVEL = "debug", DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}" }
 env_file = [".env", ".env.local"]  # loaded in order; a change restarts the server
 ready_timeout = "15s"        # then: "API not listening on :8080"
@@ -113,7 +113,7 @@ stop_timeout = "10s"         # then SIGKILL
 enabled = true
 dir = "web"                  # where command runs; default "."
 command = "pnpm run dev"     # required; runs under sh -c
-port = 5173                  # required; the port your dev server listens on
+port = 5173                  # required; the port your dev server listens on, or "auto"
 env = { VITE_FLAG = "1" }
 
 [watch]
@@ -144,7 +144,26 @@ Older configs used `api.main`, `api.build_flags`, `api.args` and `watch.include`
 
 ### Environment
 
-flashpoint passes its own environment through, plus `api.env` and `web.env` from the config. Values in those expand `$VAR`, `${VAR}` and `${VAR:-default}` against the environment flashpoint was started with (for `api.env`, after the env files below). That means `DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}"` is a default the caller can override, and `DEV_APP_URL = "http://localhost:${WEB_PORT:-5173}"` follows the caller's port. A plain value, with no `$`, always overrides the caller's. It sets no ports or URLs. The only variable it adds is `FORCE_COLOR=1` for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
+flashpoint passes its own environment through, plus `api.env` and `web.env` from the config. Values in those expand `$VAR`, `${VAR}` and `${VAR:-default}` against the environment flashpoint was started with (for `api.env`, after the env files below). That means `DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}"` is a default the caller can override, and `DEV_APP_URL = "http://localhost:${WEB_PORT:-5173}"` follows the caller's port. A plain value, with no `$`, always overrides the caller's.
+
+flashpoint never sets your app's port. It adds a few variables the config can use:
+
+- `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports.
+- `OUT`, the build output, for `api.build` and `api.run`.
+- `FORCE_COLOR=1`, for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
+
+With `port = "auto"`, flashpoint picks a free port, and the config passes it on:
+
+```toml
+[api]
+port = "auto"
+env = { PORT = "${FLASHPOINT_API_PORT}" }
+
+[web]
+port = "auto"
+command = "pnpm run dev --port $FLASHPOINT_WEB_PORT --strictPort"
+env = { API_TARGET = "http://127.0.0.1:${FLASHPOINT_API_PORT}" }   # for Vite's /api proxy
+```
 
 ### Env files
 
@@ -253,6 +272,34 @@ This hook in `.claude/settings.json` rebuilds after every edit. When the build f
 ```
 
 If you'd rather not use a hook, end the agent's edit step with `flashpoint reload --wait`, and read `flashpoint logs api -n 50` when it fails.
+
+## Running several worktrees at once
+
+When several agents each work in their own git worktree, one daemon can run every worktree's stack. It gives each one ports from a shared pool, limits how many builds run at once, and streams every worktree's logs to one dashboard.
+
+```
+cd ~/src/shop.wt/feat-auth && flashpoint up --wait   # starts the daemon if needed
+cd ~/src/shop.wt/fix-cart  && flashpoint up --wait
+flashpoint ls                                        # every worktree: state, URLs
+flashpoint logs --all -f                             # every worktree's logs, labelled
+flashpoint dash                                      # the dashboard
+flashpoint down                                      # stop this worktree's stack
+```
+
+Give each stack its own ports with `port = "auto"` (see [Environment](#environment)). The daemon takes them from 41000–41999 and never hands one port to two worktrees. Inside a worktree, `flashpoint reload --wait`, `flashpoint logs` and `flashpoint status` work as they do in standalone mode.
+
+| | |
+|---|---|
+| `flashpoint up [--name n] [--wait] [--timeout 2m]` | register this worktree and start its stack. Running it again with the same environment changes nothing. The name, which defaults to the directory's name, appears in the dashboard. `--wait` exits 0 once the API is ready and 1 if the first build fails. |
+| `flashpoint down [name...] [--all]` | stop stacks and unregister them; with no name, this worktree's |
+| `flashpoint ls [--json]` | every worktree, with its state, ports and URLs |
+| `flashpoint logs [stream] --all [-f]` | every worktree's logs, each line labelled with its worktree; `-f` keeps following |
+| `flashpoint dash [name]` | the dashboard (below) |
+| `flashpoint daemon [--builds 2]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+
+**The dashboard** opens on a table of every worktree: the API and web state, the last build and the URL. A failed build shows its first compiler error under its row, and a build waiting for a free slot shows as queued. `enter` opens a worktree's logs, in the same tabs as the standalone TUI, and `[` and `]` move between worktrees. `a` shows every worktree's logs together. `r`, `w` and `o` rebuild, restart the web server and open the app, and `d` twice stops a worktree. `q` and Ctrl-C only detach: the stacks keep running.
+
+**The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, so a restarted daemon brings them back. For now, `up` gives a stack the whole environment of the shell that ran it, as standalone flashpoint does, and the registry stores that environment, so the directory is private to you.
 
 ## How it works
 

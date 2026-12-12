@@ -86,9 +86,11 @@ type API struct {
 	// rebuild and restart the server, e.g. ["**/*.go", "go.mod"]. Required
 	// while file watching is on.
 	Watch []string `toml:"watch"`
-	// Port is the port your server listens on (flashpoint does not set it).
-	// Required.
-	Port *int              `toml:"port"`
+	// Port is the port your server listens on: a number, or "auto" for a
+	// free port that flashpoint picks and exports as $FLASHPOINT_API_PORT
+	// for the config to pass on. flashpoint never sets the app's port
+	// itself. Required.
+	Port any               `toml:"port"`
 	Env  map[string]string `toml:"env"`
 	// EnvFile are dotenv files, relative to the project root, loaded in
 	// order before Env. A change to one restarts the server.
@@ -109,9 +111,9 @@ type Web struct {
 	// Command starts the dev server, e.g. "pnpm run dev". It runs under
 	// sh -c. Required.
 	Command string `toml:"command"`
-	// Port is the port your dev server listens on (flashpoint does not set
-	// it). Required.
-	Port *int              `toml:"port"`
+	// Port is the port your dev server listens on: a number, or "auto"
+	// ($FLASHPOINT_WEB_PORT). Required.
+	Port any               `toml:"port"`
 	Env  map[string]string `toml:"env"`
 }
 

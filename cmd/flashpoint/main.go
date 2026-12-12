@@ -44,14 +44,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == proc.ShimArg {
 		os.Exit(proc.RunShim(os.Args[2:]))
 	}
-	if len(os.Args) > 1 && os.Args[1] == "reload" {
-		os.Exit(reload(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "logs" {
-		os.Exit(logs(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "status" {
-		os.Exit(status(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 {
+		if cmd, ok := subcommands[os.Args[1]]; ok {
+			os.Exit(cmd(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -89,6 +85,13 @@ Usage:
   flashpoint reload [--wait] [--timeout 60s]   rebuild the running instance
   flashpoint logs api|web|flashpoint|all [-n 100] [--since-build]
   flashpoint status [--json]
+
+  flashpoint up [--name n] [--wait]            run this worktree under the daemon
+  flashpoint down [name...] [--all]            stop worktrees under the daemon
+  flashpoint ls [--json]                       list the daemon's worktrees
+  flashpoint logs [stream] --all [-f]          every worktree's logs, labelled
+  flashpoint dash [name]                       the dashboard (q detaches)
+  flashpoint daemon [stop]                     run the daemon, or stop it
 
 Flags:
 `)
@@ -272,8 +275,10 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("C", ".", "the project, as for flashpoint")
 	n := fs.Int("n", 100, "lines to print; 0 prints all that are kept")
 	since := fs.Bool("since-build", false, "only lines since the last build started")
+	all := fs.Bool("all", false, "every worktree the daemon runs, labelled (needs flashpoint up)")
+	follow := fs.Bool("f", false, "keep printing new lines (needs flashpoint up)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n       flashpoint logs [api|web|flashpoint|all] [--all] [-f] [-n 100]\n\n")
 		fs.PrintDefaults()
 	}
 	// The stream may come before or after the flags.
@@ -289,6 +294,16 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	}
 	if stream == "" && fs.NArg() > 0 {
 		stream = fs.Arg(0)
+	}
+	if *all || *follow {
+		if *since {
+			return fail(stderr, exitUsage, errors.New("--since-build does not combine with --all or -f"))
+		}
+		n := *n
+		if n == 0 {
+			n = -1
+		}
+		return followLogs(stream, *dir, *all, *follow, n, stdout, stderr)
 	}
 	if stream == "" {
 		fs.Usage()
@@ -320,8 +335,19 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+type command func(args []string, stdout, stderr io.Writer) int
+
+var subcommands map[string]command
+
+func init() {
+	subcommands = map[string]command{
+		"reload": reload, "logs": logs, "status": status,
+		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd,
+	}
+}
+
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status"}
+var commands = []string{"reload", "logs", "status", "up", "down", "ls", "dash", "daemon"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {
