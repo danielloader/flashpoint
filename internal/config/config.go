@@ -11,12 +11,25 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
+
+// Name turns a directory's name into a worktree name: lower-case letters,
+// digits and dashes, usable in a hostname or a compose project name.
+func Name(dir string) string {
+	n := strings.Trim(nonName.ReplaceAllString(strings.ToLower(filepath.Base(dir)), "-"), "-")
+	if n == "" {
+		return "worktree"
+	}
+	return n
+}
+
+var nonName = regexp.MustCompile(`[^a-z0-9]+`)
 
 // FileName is the config file at the project root.
 const FileName = "flashpoint.toml"
@@ -27,6 +40,29 @@ type File struct {
 	Web   Web   `toml:"web"`
 	Watch Watch `toml:"watch"`
 	Logs  Logs  `toml:"logs"`
+	// Ports names more ports the stack uses, such as a database's: each a
+	// number or "auto", exported as $FLASHPOINT_PORT_<NAME>.
+	Ports map[string]any `toml:"ports"`
+	// Compose are docker compose stacks to run beside the API.
+	Compose []Compose `toml:"compose"`
+}
+
+// Compose is one docker compose stack that belongs to this worktree alone.
+// flashpoint starts it with the API (which waits until its services are
+// healthy) and stops it when the stack stops; its volumes stay until
+// `flashpoint down --purge`.
+type Compose struct {
+	// Files are compose files, relative to the project root. Required.
+	Files []string `toml:"files"`
+	// Services limits it to these services; default all of them.
+	Services []string `toml:"services"`
+	// Project is the compose project name, which keeps one worktree's
+	// containers and volumes apart from another's. It expands ${VAR};
+	// default $FLASHPOINT_NAME, the worktree's name.
+	Project string `toml:"project"`
+	// Env is passed to compose for its own ${VAR} interpolation, expanded
+	// like api.env, e.g. { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }.
+	Env map[string]string `toml:"env"`
 }
 
 // Logs tees each stream into a file. Paths are relative to the project root.

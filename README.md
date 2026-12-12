@@ -116,6 +116,15 @@ command = "pnpm run dev"     # required; runs under sh -c
 port = 5173                  # required; the port your dev server listens on, or "auto"
 env = { VITE_FLAG = "1" }
 
+[ports]                      # more ports the stack uses; each a number or "auto"
+postgres = "auto"            # exported as $FLASHPOINT_PORT_POSTGRES
+
+[[compose]]                  # docker compose stacks that are this worktree's own
+files = ["docker-compose.yaml"]
+services = ["postgres"]      # default: every service
+project = "shop-${FLASHPOINT_NAME}"  # default $FLASHPOINT_NAME
+env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }  # for compose's own ${VAR}
+
 [watch]
 enabled = true               # false: rebuild only on request
 exclude = ["internal/gen/**", "**/*_test.go"]  # never rebuild for these
@@ -131,6 +140,36 @@ timestamps = true            # RFC 3339 prefix on each line
 truncate = false             # append, with a session header
 max_size = "10MB"            # then rotate to .1
 ```
+
+### Containers
+
+Most stacks have a database behind the server. `[[compose]]` runs docker compose stacks as part of the worktree's stack:
+
+- **Start:** flashpoint runs `docker compose up -d --wait` while the first build runs, and the API starts only once the services are healthy. If they fail to start, the API stays offline with the error, and a reload tries again.
+- **Stop:** when the stack stops, flashpoint runs `docker compose stop`, so the containers and volumes stay for next time. `flashpoint down --purge` removes them, data included.
+
+Every container belongs to one worktree. The compose project name (default `$FLASHPOINT_NAME`, the worktree's name) keeps each worktree's containers and volumes apart. Give each published port a `[ports]` entry and pass it to compose's interpolation, so two worktrees never clash:
+
+```yaml
+# docker-compose.yaml
+services:
+  postgres:
+    ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
+```
+
+```toml
+[ports]
+postgres = "auto"
+
+[api.env]
+DATABASE_URL = "postgres://app:app@localhost:${FLASHPOINT_PORT_POSTGRES}/app?sslmode=disable"
+
+[[compose]]
+files = ["docker-compose.yaml"]
+env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }
+```
+
+A service whose config needs its own published URL, such as an OIDC provider's issuer, can take it from compose's inline `configs:` with `content:`, which compose interpolates too.
 
 ### Build and run
 
@@ -148,7 +187,8 @@ flashpoint passes its own environment through, plus `api.env` and `web.env` from
 
 flashpoint never sets your app's port. It adds a few variables the config can use:
 
-- `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports.
+- `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports, and `FLASHPOINT_PORT_<NAME>` for each `[ports]` entry.
+- `FLASHPOINT_NAME`, the worktree's name: its directory's name, or `flashpoint up --name`.
 - `OUT`, the build output, for `api.build` and `api.run`.
 - `FORCE_COLOR=1`, for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
 
@@ -286,12 +326,12 @@ flashpoint dash                                      # the dashboard
 flashpoint down                                      # stop this worktree's stack
 ```
 
-Give each stack its own ports with `port = "auto"` (see [Environment](#environment)). The daemon takes them from 41000–41999 and never hands one port to two worktrees. Inside a worktree, `flashpoint reload --wait`, `flashpoint logs` and `flashpoint status` work as they do in standalone mode.
+Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environment](#environment) and [Containers](#containers)). The daemon takes them from 41000–41999 and never hands one port to two worktrees. Inside a worktree, `flashpoint reload --wait`, `flashpoint logs` and `flashpoint status` work as they do in standalone mode.
 
 | | |
 |---|---|
 | `flashpoint up [--name n] [--wait] [--timeout 2m]` | register this worktree and start its stack. Running it again with the same environment changes nothing. The name, which defaults to the directory's name, appears in the dashboard. `--wait` exits 0 once the API is ready and 1 if the first build fails. |
-| `flashpoint down [name...] [--all]` | stop stacks and unregister them; with no name, this worktree's |
+| `flashpoint down [name...] [--all] [--purge]` | stop stacks and unregister them; with no name, this worktree's. `--purge` also removes their compose containers and volumes. |
 | `flashpoint ls [--json]` | every worktree, with its state, ports and URLs |
 | `flashpoint logs [stream] --all [-f]` | every worktree's logs, each line labelled with its worktree; `-f` keeps following |
 | `flashpoint dash [name]` | the dashboard (below) |
@@ -299,7 +339,7 @@ Give each stack its own ports with `port = "auto"` (see [Environment](#environme
 
 **The dashboard** opens on a table of every worktree: the API and web state, the last build and the URL. A failed build shows its first compiler error under its row, and a build waiting for a free slot shows as queued. `enter` opens a worktree's logs, in the same tabs as the standalone TUI, and `[` and `]` move between worktrees. `a` shows every worktree's logs together. `r`, `w` and `o` rebuild, restart the web server and open the app, and `d` twice stops a worktree. `q` and Ctrl-C only detach: the stacks keep running.
 
-**The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, so a restarted daemon brings them back. For now, `up` gives a stack the whole environment of the shell that ran it, as standalone flashpoint does, and the registry stores that environment, so the directory is private to you.
+**The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, with their ports, so a restarted daemon brings them back on the same URLs. `flashpoint daemon stop` returns once every stack has stopped. For now, `up` gives a stack the whole environment of the shell that ran it, as standalone flashpoint does, and the registry stores that environment, so the directory is private to you.
 
 ## How it works
 

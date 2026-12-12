@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -24,7 +25,7 @@ type DashClient interface {
 	List() ([]daemon.Info, error)
 	Reload(name string) error
 	RestartWeb(name string) error
-	Down(name string) error
+	Down(name string, purge bool) error
 }
 
 type dashView int
@@ -355,7 +356,7 @@ func (d *dashModel) key(k tea.KeyPressMsg) tea.Cmd {
 			break
 		}
 		if pending == w.name {
-			return d.act("stopping "+w.name, func() error { return d.client.Down(w.name) })
+			return d.act("stopping "+w.name, func() error { return d.client.Down(w.name, false) })
 		}
 		d.confirm = w.name
 		d.flash = "press d again to stop " + w.name + " and unregister it"
@@ -438,6 +439,9 @@ func (d *dashModel) crumb() string {
 		if w.info.WebPort > 0 {
 			left += sDim.Render(fmt.Sprintf("  web :%d", w.info.WebPort))
 		}
+		for _, name := range slices.Sorted(maps.Keys(w.info.Ports)) {
+			left += sDim.Render(fmt.Sprintf("  %s :%d", name, w.info.Ports[name]))
+		}
 	} else {
 		left += sKey.Render(d.cur) + sDim.Render("  (not up)")
 	}
@@ -464,6 +468,7 @@ func (d *dashModel) overview() string {
 		if w.info.WebPort > 0 {
 			ports++
 		}
+		ports += len(w.info.Ports)
 	}
 	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · %d ports", len(d.names), building, queued, ports))
 	rows = append(rows, head, sDim.Render(strings.Repeat("─", d.width)))

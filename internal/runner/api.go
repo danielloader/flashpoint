@@ -108,6 +108,7 @@ type apiServer struct {
 
 	p      *proc.Proc
 	gate   func(context.Context, func()) (func(), bool)
+	svc    *services
 	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
 	built  bool              // a build has succeeded, so a restart alone can run it
 	off    *offline
@@ -260,6 +261,17 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 // restart stops the running server and starts the current binary. t0 is
 // when the cycle began and tb how long its build took, zero for none.
 func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration) Result {
+	if err := a.svc.Up(ctx); err != nil {
+		if ctx.Err() != nil {
+			return Result{}
+		}
+		detail := "the containers did not start: " + err.Error()
+		a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIOffline, a.p.Running(), detail })
+		if !a.p.Running() {
+			a.goOffline("flashpoint could not start the compose services, so the API is not running:\n\n" + err.Error() + "\n\nSee the flashpoint log, then reload to try again.")
+		}
+		return Result{State: "not_ready", BuildMs: tb.Milliseconds(), Detail: detail}
+	}
 	t1 := time.Now()
 	a.stopChild()
 	a.off.stop()

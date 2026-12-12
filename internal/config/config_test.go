@@ -362,7 +362,7 @@ func TestResolveAutoPorts(t *testing.T) {
 	f := complete()
 	f.API.Port, f.Web.Port = "auto", "auto"
 	next := 41000
-	p, err := Resolve(root, f, Overrides{Allocate: func() (int, error) { next++; return next, nil }})
+	p, err := Resolve(root, f, Overrides{Allocate: func(string) (int, error) { next++; return next, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,5 +375,46 @@ func TestResolveAutoPorts(t *testing.T) {
 	f.API.Port = "soon"
 	if _, err := Resolve(root, f, Overrides{}); err == nil || !strings.Contains(err.Error(), `"auto"`) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestResolvePortsAndCompose(t *testing.T) {
+	root := project(t)
+	write(t, filepath.Join(root, "compose.yaml"), "services: {}\n")
+	f := complete()
+	f.Ports = map[string]any{"postgres": "auto", "rustfs": num(9100)}
+	f.Compose = []Compose{
+		{Files: []string{"compose.yaml"}, Services: []string{"postgres"}, Env: map[string]string{"PG_PORT": "${FLASHPOINT_PORT_POSTGRES}"}},
+		{Files: []string{"compose.yaml"}, Services: []string{"dex"}, Project: "shop"},
+	}
+	p, err := Resolve(root, f, Overrides{Allocate: func(string) (int, error) { return 41500, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Ports["postgres"] != 41500 || p.Ports["rustfs"] != 9100 || PortVar("postgres") != "FLASHPOINT_PORT_POSTGRES" {
+		t.Fatalf("ports %v", p.Ports)
+	}
+	if len(p.Compose) != 2 || p.Compose[0].Files[0] != filepath.Join(root, "compose.yaml") || p.Compose[1].Project != "shop" {
+		t.Fatalf("compose %+v", p.Compose)
+	}
+	for _, bad := range []File{
+		{Ports: map[string]any{"Bad-Name": num(1)}},
+		{Ports: map[string]any{"db": num(8510)}}, // the API's port
+		{Compose: []Compose{{}}},
+		{Compose: []Compose{{Files: []string{"missing.yaml"}}}},
+	} {
+		g := complete()
+		g.Ports, g.Compose = bad.Ports, bad.Compose
+		if _, err := Resolve(root, g, Overrides{}); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+}
+
+func TestName(t *testing.T) {
+	for in, want := range map[string]string{"/src/shop.wt/Feat_Auth": "feat-auth", "/x/--": "worktree", "/a/demo-alpha": "demo-alpha"} {
+		if got := Name(in); got != want {
+			t.Errorf("Name(%q) = %q", in, got)
+		}
 	}
 }

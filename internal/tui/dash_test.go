@@ -20,7 +20,7 @@ func (f *fakeClient) Events(context.Context, string, int, bool) (<-chan daemon.E
 func (f *fakeClient) List() ([]daemon.Info, error) { return nil, nil }
 func (f *fakeClient) Reload(n string) error        { f.calls = append(f.calls, "reload "+n); return nil }
 func (f *fakeClient) RestartWeb(n string) error    { f.calls = append(f.calls, "web "+n); return nil }
-func (f *fakeClient) Down(n string) error          { f.calls = append(f.calls, "down "+n); return nil }
+func (f *fakeClient) Down(n string, _ bool) error  { f.calls = append(f.calls, "down "+n); return nil }
 
 func testDash() (*dashModel, *fakeClient, *bool) {
 	c := &fakeClient{}

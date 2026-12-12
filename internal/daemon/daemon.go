@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/config"
+	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/sock"
 )
@@ -83,6 +83,9 @@ type Daemon struct {
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
 	held map[int]string       // port -> worktree name
+	// kept are registered worktrees that could not be brought back after a
+	// restart for a reason that may pass; the registry keeps them.
+	kept []UpRequest
 }
 
 type worktree struct {
@@ -101,15 +104,21 @@ type UpRequest struct {
 	Root string   `json:"root"`
 	Name string   `json:"name,omitempty"`
 	Env  []string `json:"env"`
+	// Ports are the ports the worktree had last time, by config key; an
+	// "auto" port gets the same one back when it is free. The registry
+	// keeps them, so URLs survive a daemon restart.
+	Ports map[string]int `json:"ports,omitempty"`
 }
 
 // Info describes one registered worktree.
 type Info struct {
-	Name    string           `json:"name"`
-	Root    string           `json:"root"`
-	APIPort int              `json:"apiPort"`
-	WebPort int              `json:"webPort,omitempty"`
-	Status  runner.StatusDoc `json:"status"`
+	Name    string `json:"name"`
+	Root    string `json:"root"`
+	APIPort int    `json:"apiPort"`
+	WebPort int    `json:"webPort,omitempty"`
+	// Ports are the named ports from [ports].
+	Ports  map[string]int   `json:"ports,omitempty"`
+	Status runner.StatusDoc `json:"status"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -179,8 +188,17 @@ func (d *Daemon) restore() {
 		return
 	}
 	for _, r := range recs {
-		if _, err := d.Up(r); err != nil {
+		_, err := d.Up(r)
+		switch {
+		case err == nil:
+		case errors.Is(err, config.ErrNoConfig) || errors.Is(err, os.ErrNotExist):
+			d.logf("forgetting %s: %v", r.Root, err)
+		default:
+			// It may come up next time; keep it registered.
 			d.logf("could not bring back %s: %v", r.Root, err)
+			d.mu.Lock()
+			d.kept = append(d.kept, r)
+			d.mu.Unlock()
 		}
 	}
 	d.save()
@@ -189,9 +207,16 @@ func (d *Daemon) restore() {
 // save writes the registry; call it without mu held.
 func (d *Daemon) save() {
 	d.mu.Lock()
-	recs := make([]UpRequest, 0, len(d.wts))
+	recs := make([]UpRequest, 0, len(d.wts)+len(d.kept))
+	roots := map[string]bool{}
 	for _, w := range d.wts {
-		recs = append(recs, UpRequest{Root: w.Root, Name: w.Name, Env: w.Env})
+		recs = append(recs, UpRequest{Root: w.Root, Name: w.Name, Env: w.Env, Ports: w.plan.PortKeys()})
+		roots[w.Root] = true
+	}
+	for _, r := range d.kept {
+		if !roots[r.Root] {
+			recs = append(recs, r)
+		}
 	}
 	d.mu.Unlock()
 	slices.SortFunc(recs, func(a, b UpRequest) int { return strings.Compare(a.Name, b.Name) })
@@ -214,16 +239,8 @@ type UpError struct {
 func (e *UpError) Error() string { return e.Err.Error() }
 func (e *UpError) Unwrap() error { return e.Err }
 
-var nonName = regexp.MustCompile(`[^a-z0-9]+`)
-
 // nameFor turns a directory name into a hostname label.
-func nameFor(root string) string {
-	n := strings.Trim(nonName.ReplaceAllString(strings.ToLower(filepath.Base(root)), "-"), "-")
-	if n == "" {
-		return "worktree"
-	}
-	return n
-}
+func nameFor(root string) string { return config.Name(root) }
 
 // Up registers the worktree at r.Root and starts its stack. Up again with
 // the same environment changes nothing; with a different one, the stack
@@ -253,7 +270,10 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 			d.mu.Unlock()
 			return d.Info(w.Name)
 		}
-		// New environment or name: restart it.
+		// New environment or name: restart it, on the same ports.
+		if r.Ports == nil {
+			r.Ports = w.plan.PortKeys()
+		}
 		delete(d.wts, w.Name)
 		d.mu.Unlock()
 		d.stop(w)
@@ -274,13 +294,14 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 		d.mu.Unlock()
 		return Info{}, &UpError{"name", fmt.Errorf("the name %s is taken by %s; pass another with --name", name, w.Root)}
 	}
-	w, err := d.start(name, root, r.Env)
+	w, err := d.start(name, root, r.Env, r.Ports)
 	if err != nil {
 		d.releasePorts(name)
 		d.mu.Unlock()
 		return Info{}, err
 	}
 	d.wts[name] = w
+	d.kept = slices.DeleteFunc(d.kept, func(k UpRequest) bool { return k.Root == root })
 	d.mu.Unlock()
 	d.logf("up %s (%s) api :%d", name, root, w.plan.APIPort)
 	d.save()
@@ -288,18 +309,21 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 }
 
 // start resolves the worktree's config and runs it; mu is held.
-func (d *Daemon) start(name, root string, env []string) (*worktree, error) {
+func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (*worktree, error) {
 	f, err := config.Load(root)
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
-	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func() (int, error) { return d.allocate(name) }})
+	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func(key string) (int, error) { return d.allocate(name, prefer[key]) }})
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
 	ports := []int{plan.APIPort}
 	if plan.Web != nil {
 		ports = append(ports, plan.Web.Port)
+	}
+	for _, p := range plan.Ports {
+		ports = append(ports, p)
 	}
 	for _, p := range ports {
 		if other, ok := d.held[p]; ok && other != name {
@@ -315,6 +339,7 @@ func (d *Daemon) start(name, root string, env []string) (*worktree, error) {
 	go func() {
 		defer close(w.done)
 		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, runner.Options{
+			Name:      name,
 			Color:     true,
 			Env:       env,
 			NoSignals: true,
@@ -336,20 +361,30 @@ func (d *Daemon) start(name, root string, env []string) (*worktree, error) {
 	}
 }
 
-// allocate picks the lowest port in the pool that no registered worktree
-// holds and nothing listens on; mu is held.
-func (d *Daemon) allocate(name string) (int, error) {
-	for p := d.opts.Ports[0]; p <= d.opts.Ports[1]; p++ {
+// allocate picks prefer, the port this one had last time, if it is still
+// free, else the lowest port in the pool that no registered worktree holds
+// and nothing listens on; mu is held.
+func (d *Daemon) allocate(name string, prefer int) (int, error) {
+	free := func(p int) bool {
 		if _, taken := d.held[p]; taken {
-			continue
+			return false
 		}
 		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
 		if err != nil {
-			continue
+			return false
 		}
 		ln.Close()
-		d.held[p] = name
-		return p, nil
+		return true
+	}
+	if prefer > 0 && free(prefer) {
+		d.held[prefer] = name
+		return prefer, nil
+	}
+	for p := d.opts.Ports[0]; p <= d.opts.Ports[1]; p++ {
+		if free(p) {
+			d.held[p] = name
+			return p, nil
+		}
 	}
 	return 0, fmt.Errorf("every port in %d-%d is taken", d.opts.Ports[0], d.opts.Ports[1])
 }
@@ -390,11 +425,13 @@ func (d *Daemon) stop(w *worktree) {
 	d.hub.remove(w.Name)
 }
 
-// Down stops the named worktree's stack and unregisters it.
-func (d *Daemon) Down(name string) error {
+// Down stops the named worktree's stack and unregisters it. With purge, its
+// compose containers and volumes go too.
+func (d *Daemon) Down(name string, purge bool) error {
 	d.mu.Lock()
 	w := d.wts[name]
 	delete(d.wts, name)
+	d.kept = slices.DeleteFunc(d.kept, func(k UpRequest) bool { return k.Name == name })
 	d.mu.Unlock()
 	if w == nil {
 		return fmt.Errorf("no worktree named %s", name)
@@ -402,8 +439,20 @@ func (d *Daemon) Down(name string) error {
 	d.stop(w)
 	d.logf("down %s", name)
 	d.save()
+	if purge {
+		if err := runner.Purge(w.plan, logSink{d}, runner.Options{Name: name, Env: w.Env}); err != nil {
+			return err
+		}
+		d.logf("purged %s", name)
+	}
 	return nil
 }
+
+// logSink writes a runner's lines to the daemon's log.
+type logSink struct{ d *Daemon }
+
+func (s logSink) Line(l event.Line)   { s.d.logf("%s", l.Text) }
+func (s logSink) Status(event.Status) {}
 
 // Info describes the named worktree.
 func (d *Daemon) Info(name string) (Info, error) {
@@ -416,7 +465,7 @@ func (d *Daemon) Info(name string) (Info, error) {
 	d.hub.mu.Lock()
 	st := d.hub.status[name]
 	d.hub.mu.Unlock()
-	in := Info{Name: name, Root: w.Root, APIPort: w.plan.APIPort, Status: runner.StatusOf(st)}
+	in := Info{Name: name, Root: w.Root, APIPort: w.plan.APIPort, Ports: w.plan.Ports, Status: runner.StatusOf(st)}
 	if w.plan.Web != nil {
 		in.WebPort = w.plan.Web.Port
 	}
@@ -491,7 +540,8 @@ func (d *Daemon) handler(stop func()) http.Handler {
 		writeJSON(w, http.StatusOK, in)
 	})
 	mux.HandleFunc("DELETE /worktrees/{name}", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Down(r.PathValue("name")); err != nil {
+		purge := r.URL.Query().Get("purge") != ""
+		if err := d.Down(r.PathValue("name"), purge); err != nil {
 			fail(w, http.StatusNotFound, "name", err)
 			return
 		}

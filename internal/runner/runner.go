@@ -46,6 +46,9 @@ type Options struct {
 	// NoSignals leaves SIGUSR1 and SIGUSR2 alone. A process running several
 	// projects cannot tell which one a signal means; the control socket can.
 	NoSignals bool
+	// Name is the worktree's name, exported as $FLASHPOINT_NAME and the
+	// default compose project; default the project directory's name.
+	Name string
 	// OnStart is called once the ports are free and the control socket is
 	// open, so a caller can tell a project that started from one that
 	// failed to (Run returns early with the error).
@@ -59,16 +62,7 @@ type Options struct {
 // Run supervises the project until ctx ends. It returns an error only for a
 // failure to start, such as a port already in use (a *PortError).
 func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Control, opts Options) error {
-	base := slices.Clone(opts.Env)
-	if opts.Env == nil {
-		base = os.Environ()
-	}
-	// The ports, for the config to pass on: PORT = "${FLASHPOINT_API_PORT}".
-	// flashpoint does not set the app's port itself.
-	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort))
-	if plan.Web != nil {
-		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
-	}
+	base := projectEnv(plan, opts)
 	tee, err := logfile.New(logfile.Options{
 		Paths:      plan.Logs.Paths,
 		Timestamps: plan.Logs.Timestamps,
@@ -135,6 +129,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		plan:   plan,
 		log:    log,
 		bin:    filepath.Join(state, "api"),
+		svc:    newServices(plan, log, base),
 		gate:   opts.BuildGate,
 		base:   base,
 		exited: make(chan *proc.Proc, 4),
@@ -162,6 +157,9 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		web.start(ctx)
 	}
 
+	// The containers start while the first build runs; the API's first
+	// start waits for them.
+	go api.svc.Up(ctx)
 	q := newQueue()
 	q.push(trigger{force: true})
 	if w != nil {
@@ -228,6 +226,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	}
 	api.loop(ctx, q, rescan)
 	wg.Wait()
+	api.svc.Stop()
 	log.update(func(s *event.Status) {
 		s.API, s.Serving = event.APIOffline, false
 		if s.Web != event.WebNone {
@@ -235,6 +234,35 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		}
 	})
 	return nil
+}
+
+// projectEnv is the environment the project runs in, plus flashpoint's
+// variables: the ports, for the config to pass on (PORT =
+// "${FLASHPOINT_API_PORT}"; flashpoint does not set the app's port itself),
+// and the worktree's name.
+func projectEnv(plan *config.Plan, opts Options) []string {
+	base := slices.Clone(opts.Env)
+	if opts.Env == nil {
+		base = os.Environ()
+	}
+	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort))
+	if plan.Web != nil {
+		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
+	}
+	for _, name := range slices.Sorted(maps.Keys(plan.Ports)) {
+		base = append(base, config.PortVar(name)+"="+strconv.Itoa(plan.Ports[name]))
+	}
+	name := opts.Name
+	if name == "" {
+		name = config.Name(plan.Root)
+	}
+	return append(base, "FLASHPOINT_NAME="+name)
+}
+
+// Purge removes the project's compose containers and volumes. Call it once
+// the project has stopped.
+func Purge(plan *config.Plan, sink event.Sink, opts Options) error {
+	return newServices(plan, &logger{sink: sink}, projectEnv(plan, opts)).Purge()
 }
 
 // multi sends events to several sinks.

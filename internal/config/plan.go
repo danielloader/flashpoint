@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -22,8 +23,10 @@ type Overrides struct {
 	// Logs are the --log-* flags; their paths are already absolute.
 	Logs     Logs
 	LogTimes *bool
-	// Allocate picks a port for a port = "auto". nil: any free port.
-	Allocate func() (int, error)
+	// Allocate picks a port for a port = "auto"; key names it ("api.port",
+	// "web.port", "ports.db"), so a caller can give back the same port as
+	// last time. nil: any free port.
+	Allocate func(key string) (int, error)
 }
 
 // Plan is everything flashpoint needs to run, from flashpoint.toml and the
@@ -46,6 +49,10 @@ type Plan struct {
 	StopTimeout  time.Duration
 
 	Web *WebPlan // nil when there is no [web] table or it is disabled
+
+	// Ports are the named ports from [ports], resolved.
+	Ports   map[string]int
+	Compose []ComposePlan
 
 	Logs     LogPlan
 	Watch    bool     // rebuild on file changes, not only on request
@@ -102,6 +109,33 @@ func resolveLogs(root string, f, o Logs, times *bool) LogPlan {
 	}
 	return lp
 }
+
+// ComposePlan is one compose stack to run; Project and Env are not yet
+// expanded, since they may use the ports' variables.
+type ComposePlan struct {
+	Files    []string // absolute
+	Services []string
+	Project  string
+	Env      []string
+}
+
+var portName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+// PortKeys are the plan's ports by config key: "api.port", "web.port" and
+// "ports.<name>".
+func (p *Plan) PortKeys() map[string]int {
+	m := map[string]int{"api.port": p.APIPort}
+	if p.Web != nil {
+		m["web.port"] = p.Web.Port
+	}
+	for name, n := range p.Ports {
+		m["ports."+name] = n
+	}
+	return m
+}
+
+// PortVar is the environment variable a named port is exported as.
+func PortVar(name string) string { return "FLASHPOINT_PORT_" + strings.ToUpper(name) }
 
 // WebPlan is how to run the dev server.
 type WebPlan struct {
@@ -183,6 +217,9 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 		}
 		p.EnvFiles = append(p.EnvFiles, filepath.Clean(name))
 	}
+	if err := resolveExtras(p, root, f, o.Allocate); err != nil {
+		return nil, err
+	}
 	if web == nil {
 		return p, nil
 	}
@@ -205,8 +242,58 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	if w.Port == p.APIPort {
 		return nil, fmt.Errorf("the API and web ports are both %d", w.Port)
 	}
+	for name, n := range p.Ports {
+		if n == w.Port {
+			return nil, fmt.Errorf("ports.%s and the web port are both %d", name, n)
+		}
+	}
 	p.Web = w
 	return p, nil
+}
+
+// resolveExtras fills in the named ports and the compose stacks.
+func resolveExtras(p *Plan, root string, f File, allocate func(string) (int, error)) error {
+	names := make([]string, 0, len(f.Ports))
+	for name := range f.Ports {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	p.Ports = map[string]int{}
+	seen := map[int]string{p.APIPort: "the API port"}
+	for _, name := range names {
+		if !portName.MatchString(name) {
+			return fmt.Errorf("ports.%s: a port's name is lower-case letters, digits and _, starting with a letter", name)
+		}
+		n, err := port("ports."+name, nil, f.Ports[name], allocate)
+		if err != nil {
+			return err
+		}
+		if n, err = checkPort("ports."+name, n); err != nil {
+			return err
+		}
+		if other, ok := seen[n]; ok {
+			return fmt.Errorf("ports.%s and %s are both %d", name, other, n)
+		}
+		seen[n] = "ports." + name
+		p.Ports[name] = n
+	}
+	for i, c := range f.Compose {
+		if len(c.Files) == 0 {
+			return fmt.Errorf("compose #%d has no files", i+1)
+		}
+		cp := ComposePlan{Services: c.Services, Project: c.Project, Env: envList(c.Env)}
+		for _, name := range c.Files {
+			if !filepath.IsAbs(name) {
+				name = filepath.Join(root, name)
+			}
+			if _, err := os.Stat(name); err != nil {
+				return fmt.Errorf("compose #%d: %w", i+1, err)
+			}
+			cp.Files = append(cp.Files, filepath.Clean(name))
+		}
+		p.Compose = append(p.Compose, cp)
+	}
+	return nil
 }
 
 // configured reports whether flashpoint.toml has a [web] table with anything
@@ -219,7 +306,7 @@ var errNoPort = errors.New("no port")
 
 // port is the flag's value, else the file's: a number, or "auto" for one
 // from allocate (any free port when nil).
-func port(key string, flag *int, file any, allocate func() (int, error)) (int, error) {
+func port(key string, flag *int, file any, allocate func(string) (int, error)) (int, error) {
 	if flag != nil {
 		return *flag, nil
 	}
@@ -233,9 +320,9 @@ func port(key string, flag *int, file any, allocate func() (int, error)) (int, e
 			break
 		}
 		if allocate == nil {
-			allocate = FreePort
+			allocate = func(string) (int, error) { return FreePort() }
 		}
-		n, err := allocate()
+		n, err := allocate(key)
 		if err != nil {
 			return 0, fmt.Errorf("%s = \"auto\": %w", key, err)
 		}

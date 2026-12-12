@@ -212,7 +212,7 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	}
 
 	// Down stops the stack, frees its port and drops it from the registry.
-	if err := h.c.Down(ina.Name); err != nil {
+	if err := h.c.Down(ina.Name, false); err != nil {
 		t.Fatal(err)
 	}
 	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ina.APIPort), 200*time.Millisecond); err == nil {
@@ -229,6 +229,9 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	h2 := startDaemon(t, state)
 	h2.waitReady("feat-auth-2")
 	in, _ := h2.c.Get("feat-auth-2")
+	if in.APIPort != inb.APIPort {
+		t.Fatalf("restored on port %d, was %d", in.APIPort, inb.APIPort)
+	}
 	if g := greeting(t, in.APIPort); g != "beta" {
 		t.Fatalf("restored b says %q", g)
 	}

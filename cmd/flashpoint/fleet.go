@@ -7,8 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -67,14 +70,20 @@ func worktreeFor(c *daemon.Client, dir string) (string, error) {
 // daemonCmd runs the daemon in the foreground, or stops it.
 func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "stop" {
-		c, _, code := connect(stderr)
+		c, state, code := connect(stderr)
 		if c == nil {
 			return code
 		}
+		pid := daemon.Pid(state)
 		if err := c.Shutdown(); err != nil {
 			return fail(stderr, exitError, err)
 		}
-		fmt.Fprintln(stdout, "daemon stopping")
+		// Return once it has stopped every stack, so a daemon started next
+		// does not find them still held.
+		if !daemon.WaitExit(pid, 2*time.Minute) {
+			return fail(stderr, exitTimeout, fmt.Errorf("the daemon (pid %d) is still stopping", pid))
+		}
+		fmt.Fprintln(stdout, "daemon stopped")
 		return exitOK
 	}
 	fs := flag.NewFlagSet("flashpoint daemon", flag.ContinueOnError)
@@ -96,12 +105,23 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	} else if !errors.Is(err, daemon.ErrNoDaemon) {
 		return fail(stderr, exitError, err)
 	}
+	// A daemon that has closed its socket may still be stopping its stacks.
+	if pid := daemon.Pid(state); pid > 0 && pid != os.Getpid() {
+		fmt.Fprintf(stderr, "waiting for the previous daemon (pid %d) to stop\n", pid)
+		if !daemon.WaitExit(pid, 2*time.Minute) {
+			return fail(stderr, exitError, fmt.Errorf("the previous daemon (pid %d) is still running", pid))
+		}
+	}
 	ln, err := daemon.Listen(state)
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
 	sock := ln.Addr().String()
 	defer os.Remove(sock)
+	if err := daemon.WritePid(state); err != nil {
+		return fail(stderr, exitError, err)
+	}
+	defer daemon.RemovePid(state)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
@@ -195,8 +215,9 @@ func down(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dir := fs.String("C", ".", "the project, as for flashpoint")
 	all := fs.Bool("all", false, "every worktree")
+	purge := fs.Bool("purge", false, "also remove the worktree's compose containers and volumes (its database's data)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint down [name...] [--all] [-C dir]\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint down [name...] [--all] [--purge] [-C dir]\n\n")
 		fs.PrintDefaults()
 	}
 	if code, done := parse(fs, args); done {
@@ -226,12 +247,16 @@ func down(args []string, stdout, stderr io.Writer) int {
 	}
 	rc := exitOK
 	for _, n := range names {
-		if err := c.Down(n); err != nil {
+		if err := c.Down(n, *purge); err != nil {
 			fmt.Fprintf(stderr, "flashpoint: %s: %v\n", n, err)
 			rc = exitError
 			continue
 		}
-		fmt.Fprintf(stdout, "%s ▸ down\n", n)
+		if *purge {
+			fmt.Fprintf(stdout, "%s ▸ down, containers and volumes removed\n", n)
+		} else {
+			fmt.Fprintf(stdout, "%s ▸ down\n", n)
+		}
 	}
 	return rc
 }
@@ -263,7 +288,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tLAST BUILD\tAPI URL\tWEB URL\tROOT")
+	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tLAST BUILD\tAPI URL\tWEB URL\tPORTS\tROOT")
 	for _, in := range list {
 		web, webURL := "-", "-"
 		if in.Status.Web != nil {
@@ -273,7 +298,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		if in.Status.API.BuildMs > 0 {
 			build = event.Seconds(time.Duration(in.Status.API.BuildMs) * time.Millisecond)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, build, in.Status.API.URL, webURL, in.Root)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, build, in.Status.API.URL, webURL, portList(in.Ports), in.Root)
 	}
 	tw.Flush()
 	return exitOK
@@ -361,4 +386,16 @@ func dash(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitError, err)
 	}
 	return exitOK
+}
+
+// portList is "postgres:41002 rustfs:41003", or "-".
+func portList(ports map[string]int) string {
+	if len(ports) == 0 {
+		return "-"
+	}
+	out := make([]string, 0, len(ports))
+	for _, name := range slices.Sorted(maps.Keys(ports)) {
+		out = append(out, fmt.Sprintf("%s:%d", name, ports[name]))
+	}
+	return strings.Join(out, " ")
 }
