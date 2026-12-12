@@ -93,7 +93,7 @@ Colour is used only on a terminal, and `NO_COLOR` turns it off.
 
 ## Configuration
 
-flashpoint reads `flashpoint.toml` at the project root, the nearest directory at or above the current one that has one. Without it, flashpoint exits and says so. Unknown keys are rejected so a typo is caught, and every missing required key is named at once.
+flashpoint reads `flashpoint.toml` at the project root, the nearest directory at or above the current one that has one. The search stops at the git root, and flashpoint refuses a config owned by another user, because it runs the commands in it. The log's first lines name the config in use. Without one, flashpoint exits and says so. Unknown keys are rejected so a typo is caught, and every missing required key is named at once.
 
 ```toml
 [api]                        # required

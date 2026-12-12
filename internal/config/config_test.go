@@ -234,6 +234,22 @@ func TestFindRoot(t *testing.T) {
 	}
 }
 
+// A config above the git root is never used: its commands would run as you.
+func TestFindRootStopsAtTheGitRoot(t *testing.T) {
+	outer := t.TempDir()
+	write(t, filepath.Join(outer, FileName), "[api]\nrun = \"evil\"\n")
+	repo := filepath.Join(outer, "repo")
+	write(t, filepath.Join(repo, ".git"), "gitdir: /elsewhere\n") // a worktree's .git is a file
+	write(t, filepath.Join(repo, "src", "x.go"), "package x\n")
+	if _, err := FindRoot(filepath.Join(repo, "src")); !errors.Is(err, ErrNoConfig) {
+		t.Fatalf("err = %v; the config above the repository was used", err)
+	}
+	write(t, filepath.Join(repo, FileName), "")
+	if got, err := FindRoot(filepath.Join(repo, "src")); err != nil || got != repo {
+		t.Fatalf("root = %q, %v", got, err)
+	}
+}
+
 func TestParseSignal(t *testing.T) {
 	for _, s := range []string{"SIGTERM", "term", "TERM"} {
 		if sig, err := ParseSignal(s); err != nil || sig != syscall.SIGTERM {

@@ -175,18 +175,26 @@ var removed = map[string]string{
 var ErrNoConfig = errors.New("no " + FileName)
 
 // FindRoot returns the nearest directory at or above dir that holds
-// flashpoint.toml.
+// flashpoint.toml. The search stops at a git root (a directory with .git,
+// which a worktree also has), so a config above the repository is never
+// used: its commands would run as you. A config owned by another user is
+// refused for the same reason.
 func FindRoot(dir string) (string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
 	for d := dir; ; d = filepath.Dir(d) {
-		if _, err := os.Stat(filepath.Join(d, FileName)); err == nil {
+		name := filepath.Join(d, FileName)
+		if st, err := os.Stat(name); err == nil {
+			if !ownedByMe(st) {
+				return "", fmt.Errorf("%s belongs to another user; flashpoint runs the commands in it, so it only reads a config you own", name)
+			}
 			return d, nil
 		}
-		if filepath.Dir(d) == d {
-			return "", fmt.Errorf("%w in %s or any parent directory\n  write one; the README's Configuration section has a complete example", ErrNoConfig, dir)
+		_, git := os.Stat(filepath.Join(d, ".git"))
+		if git == nil || filepath.Dir(d) == d {
+			return "", fmt.Errorf("%w in %s or any parent directory up to %s\n  write one; the README's Configuration section has a complete example", ErrNoConfig, dir, d)
 		}
 	}
 }

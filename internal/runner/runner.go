@@ -66,6 +66,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	defer tee.Close()
 	log := &logger{sink: multi{sink, tee}}
 	tee.SetWarn(func(err error) { log.errorf(event.System, "%v; carrying on without it", err) })
+	log.infof(event.System, "config %s", plan.ConfigFile)
 	for _, name := range logfile.Streams {
 		if p := plan.Logs.Paths[name]; p != "" {
 			log.infof(event.System, "%s log: %s", name, rel(plan.Root, p))
