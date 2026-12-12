@@ -81,7 +81,7 @@ type harness struct {
 
 func startDaemon(t *testing.T, state string) *harness {
 	t.Helper()
-	ln, err := net.Listen("unix", SocketPath(state))
+	ln, err := Listen(state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func startDaemon(t *testing.T, state string) *harness {
 	go func() {
 		New(Options{StateDir: state, Builds: 2, Ports: [2]int{43000, 43099}}).Serve(ctx, ln)
 		ln.Close()
-		os.Remove(SocketPath(state))
+		os.Remove(ln.Addr().String())
 		close(h.done)
 	}()
 	if h.c, err = Connect(state); err != nil {

@@ -2,8 +2,6 @@ package runner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +17,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/logfile"
+	"github.com/danielloader/flashpoint/internal/sock"
 )
 
 // StateDirName is the per-project directory for the pidfile and the control
@@ -79,14 +78,16 @@ func openControl(root string, signals bool) (*control, error) {
 	if err := os.WriteFile(c.pidfile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	c.sock = socketPath(dir)
-	os.Remove(c.sock)
-	ln, err := net.Listen("unix", c.sock)
+	var err error
+	if c.sock, err = sock.Path(dir, "ctl"); err != nil {
+		os.Remove(c.pidfile)
+		return nil, fmt.Errorf("control socket: %w", err)
+	}
+	ln, err := sock.Listen(c.sock)
 	if err != nil {
 		os.Remove(c.pidfile)
 		return nil, fmt.Errorf("control socket: %w", err)
 	}
-	os.Chmod(c.sock, 0o600)
 	c.ln = ln
 	if link := filepath.Join(dir, "ctl"); link != c.sock {
 		// connect(2) follows a symlink, and the link's own path is short
@@ -100,18 +101,6 @@ func openControl(root string, signals bool) (*control, error) {
 		signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
 	}
 	return c, nil
-}
-
-// socketPath is .flashpoint/ctl, unless that is longer than a unix socket
-// path may be (104 bytes on macOS); then a hashed name in the temp dir.
-// ctl.addr records which.
-func socketPath(dir string) string {
-	p := filepath.Join(dir, "ctl")
-	if len(p) < 100 {
-		return p
-	}
-	sum := sha256.Sum256([]byte(dir))
-	return filepath.Join(os.TempDir(), "flashpoint-"+hex.EncodeToString(sum[:])[:12]+".sock")
 }
 
 func (c *control) serve(ctx context.Context, status func() event.Status, logs *logfile.Sink) {
@@ -311,8 +300,11 @@ func Client(root string) (*http.Client, error) {
 	if err != nil {
 		return nil, ErrNotRunning
 	}
-	sock := strings.TrimSpace(string(addr))
-	if c, err := net.DialTimeout("unix", sock, 2*time.Second); err != nil {
+	path := strings.TrimSpace(string(addr))
+	if err := sock.Check(path); err != nil {
+		return nil, err
+	}
+	if c, err := net.DialTimeout("unix", path, 2*time.Second); err != nil {
 		return nil, ErrNotRunning
 	} else {
 		c.Close()
@@ -320,7 +312,7 @@ func Client(root string) (*http.Client, error) {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			return d.DialContext(ctx, "unix", path)
 		},
 	}}, nil
 }

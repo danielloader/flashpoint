@@ -6,8 +6,6 @@ package daemon
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +23,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/runner"
+	"github.com/danielloader/flashpoint/internal/sock"
 )
 
 // StateDir is the daemon's directory: $FLASHPOINT_STATE_DIR, else
@@ -46,15 +45,19 @@ func StateDir() (string, error) {
 }
 
 // SocketPath is where the daemon for stateDir listens: daemon.sock there,
-// unless that is longer than a unix socket path may be (104 bytes on
-// macOS); then a name in the temp directory derived from stateDir.
-func SocketPath(stateDir string) string {
-	p := filepath.Join(stateDir, "daemon.sock")
-	if len(p) < 100 {
-		return p
+// unless that is longer than a unix socket path may be; then a name derived
+// from it in a private per-user directory, never a shared one.
+func SocketPath(stateDir string) (string, error) {
+	return sock.Path(stateDir, "daemon.sock")
+}
+
+// Listen opens the daemon's socket for stateDir, reachable only by this user.
+func Listen(stateDir string) (net.Listener, error) {
+	p, err := SocketPath(stateDir)
+	if err != nil {
+		return nil, err
 	}
-	sum := sha256.Sum256([]byte(stateDir))
-	return filepath.Join(os.TempDir(), "flashpoint-daemon-"+hex.EncodeToString(sum[:])[:12]+".sock")
+	return sock.Listen(p)
 }
 
 // Options configure a Daemon.

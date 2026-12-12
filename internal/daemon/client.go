@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/sock"
 )
 
 // ErrNoDaemon means no daemon is listening.
@@ -26,10 +28,21 @@ type Client struct {
 	http *http.Client
 }
 
-// Connect returns a client for a running daemon, or ErrNoDaemon.
+// Connect returns a client for a running daemon, or ErrNoDaemon. It
+// refuses a socket that another user could have put there, because up sends
+// the caller's environment, secrets and all.
 func Connect(stateDir string) (*Client, error) {
-	sock := SocketPath(stateDir)
-	c, err := net.DialTimeout("unix", sock, time.Second)
+	path, err := SocketPath(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(path); err != nil {
+		return nil, ErrNoDaemon
+	}
+	if err := sock.Check(path); err != nil {
+		return nil, err
+	}
+	c, err := net.DialTimeout("unix", path, time.Second)
 	if err != nil {
 		return nil, ErrNoDaemon
 	}
@@ -37,7 +50,7 @@ func Connect(stateDir string) (*Client, error) {
 	return &Client{http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			return d.DialContext(ctx, "unix", path)
 		},
 	}}}, nil
 }
@@ -48,6 +61,8 @@ func Connect(stateDir string) (*Client, error) {
 func Ensure(stateDir, exe string) (*Client, error) {
 	if c, err := Connect(stateDir); err == nil {
 		return c, nil
+	} else if !errors.Is(err, ErrNoDaemon) {
+		return nil, err
 	}
 	logf, err := os.OpenFile(filepath.Join(stateDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {

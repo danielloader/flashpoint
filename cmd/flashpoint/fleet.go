@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -39,8 +38,10 @@ func connect(stderr io.Writer) (*daemon.Client, string, int) {
 		return nil, "", fail(stderr, exitError, err)
 	}
 	c, err := daemon.Connect(state)
-	if err != nil {
+	if errors.Is(err, daemon.ErrNoDaemon) {
 		return nil, "", fail(stderr, exitNotRunning, fmt.Errorf("%w; flashpoint up starts it", err))
+	} else if err != nil {
+		return nil, "", fail(stderr, exitError, err)
 	}
 	return c, state, 0
 }
@@ -92,14 +93,14 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	if _, err := daemon.Connect(state); err == nil {
 		return fail(stderr, exitError, errors.New("the daemon is already running"))
+	} else if !errors.Is(err, daemon.ErrNoDaemon) {
+		return fail(stderr, exitError, err)
 	}
-	sock := daemon.SocketPath(state)
-	os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
+	ln, err := daemon.Listen(state)
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
-	os.Chmod(sock, 0o600)
+	sock := ln.Addr().String()
 	defer os.Remove(sock)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
