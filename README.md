@@ -236,8 +236,10 @@ env = { API_TARGET = "http://127.0.0.1:${FLASHPOINT_API_PORT}" }   # for Vite's 
 
 A common chain is `[".env", ".env.local", ".env.worktree"]`:
 - `.env` holds the project's committed defaults.
-- `.env.local` holds your machine's own values, gitignored.
-- `.env.worktree` holds one worktree's own values, such as its database name or a feature flag, also gitignored.
+- `.env.local` holds your machine's own values.
+- `.env.worktree` holds one worktree's own values, such as its database name or a feature flag.
+
+Gitignore `.env.local` and `.env.worktree`: they can hold secrets.
 
 A running process's environment can't be changed from outside, so flashpoint restarts the API when an env file changes, without rebuilding, since the binary is the same. The web server restarts as well if its environment changed.
 - **Logging:** the log names the variables that changed, never their values: `api ▸ .env.worktree changed (DATABASE_URL); restarting`.
