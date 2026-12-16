@@ -427,4 +427,11 @@ func TestFormatEscapesTerminalControls(t *testing.T) {
 	if !strings.Contains(Detail(e), "HTTP 200") || !strings.Contains(Detail(e), "\n") {
 		t.Errorf("detail lost its layout: %q", Detail(e))
 	}
+	// No response (the app was down): the request is shown, escaped too.
+	down := Exchange{ID: 2, Method: "POST", URL: "/x\x1b[2J", Error: "dial \x1b]0;t\x07",
+		Request: Message{Headers: http.Header{"X-Evil": {"\x1b[1m"}}, Body: "\x1b[31mred", ContentType: "text/plain"}}
+	out := Detail(down)
+	if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || !strings.Contains(out, "no response") {
+		t.Errorf("no-response detail: %q", out)
+	}
 }

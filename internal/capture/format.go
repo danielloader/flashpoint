@@ -35,8 +35,12 @@ func Line(e Exchange) string {
 	return printable(s, false)
 }
 
-// Detail is the whole exchange, laid out as the HTTP messages were.
-func Detail(e Exchange) string {
+// Detail is the whole exchange, laid out as the HTTP messages were, with
+// anything a terminal would act on escaped.
+func Detail(e Exchange) string { return printable(detail(e), true) }
+
+// detail lays the exchange out; Detail escapes it, on every path.
+func detail(e Exchange) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "#%d · build %d · %s · %s\n", e.ID, e.Build, e.Time.Local().Format(time.RFC3339Nano), ms(e.DurationMs))
 	if e.Error != "" {
@@ -50,7 +54,7 @@ func Detail(e Exchange) string {
 	}
 	fmt.Fprintf(&b, "\nHTTP %d %s\n", e.Status, http.StatusText(e.Status))
 	message(&b, e.Response)
-	return printable(b.String(), true)
+	return b.String()
 }
 
 // printable escapes what a terminal would act on rather than show: C0 and
