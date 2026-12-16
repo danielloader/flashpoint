@@ -4,9 +4,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +61,11 @@ func TestDaemonUpLsLogsDown(t *testing.T) {
 	if code, out := fp(t, state, src, "ls"); code != exitNotRunning {
 		t.Fatalf("ls with no daemon: exit %d: %s", code, out)
 	}
+	// This daemon runs a router, on a free port.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	routerPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	t.Setenv("FLASHPOINT_ROUTER_PORT", strconv.Itoa(routerPort))
 	a := autoProject(t, src, "alpha")
 	b := autoProject(t, src, "beta")
 	for _, root := range []string{a, b} {
@@ -84,8 +94,20 @@ func TestDaemonUpLsLogsDown(t *testing.T) {
 		if in.Status.API.State != "ready" {
 			t.Errorf("%s api %s", in.Name, in.Status.API.State)
 		}
-		if body, err := get(in.Status.API.URL + "/api/hello"); err != nil || !strings.Contains(body, "Hello") {
-			t.Errorf("%s: %q %v", in.Name, body, err)
+		// Its URL is the router's, which reaches its own API.
+		if want := fmt.Sprintf("http://api.%s.localhost:%d", in.Name, routerPort); in.Status.API.URL != want {
+			t.Errorf("%s: API URL %s, want %s", in.Name, in.Status.API.URL, want)
+		}
+		req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/api/hello", routerPort), nil)
+		req.Host = fmt.Sprintf("api.%s.localhost:%d", in.Name, routerPort)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(body), "Hello") {
+			t.Errorf("%s through the router: %q", in.Name, body)
 		}
 	}
 	if len(ports) != 4 {

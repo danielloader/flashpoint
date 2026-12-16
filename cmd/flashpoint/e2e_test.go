@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 	flashpointBin = filepath.Join(dir, "flashpoint")
 	// Build output goes here, not the user's cache directory.
 	os.Setenv("FLASHPOINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	// Test daemons run no hostname router unless a test asks, so they never
+	// fight a real daemon for its port.
+	os.Setenv("FLASHPOINT_ROUTER_PORT", "0")
 	stubWebBin = filepath.Join(dir, "stubweb")
 	for bin, pkg := range map[string]string{flashpointBin: ".", stubWebBin: "./testdata/stubweb"} {
 		args := append(append([]string{"build"}, buildFlags...), "-o", bin, pkg)

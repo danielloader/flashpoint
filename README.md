@@ -194,6 +194,7 @@ flashpoint never sets your app's port. It adds a few variables the config can us
 
 - `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports, and `FLASHPOINT_PORT_<NAME>` for each `[ports]` entry.
 - `FLASHPOINT_NAME`, the worktree's name: its directory's name, or `flashpoint up --name`.
+- `FLASHPOINT_WEB_URL`, `FLASHPOINT_API_URL` and `FLASHPOINT_URL_<NAME>`, where a browser reaches each server: the daemon's router hostnames, or `http://localhost:<port>` outside the daemon.
 - `OUT`, the build output, for `api.build` and `api.run`.
 - `FORCE_COLOR=1`, for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
 
@@ -341,7 +342,22 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
 | `flashpoint logs [stream] --all [-f]` | every worktree's logs, each line labelled with its worktree; `-f` keeps following |
 | `flashpoint test [-- command]` / `test --queue` | run the tests once a test slot is free (below), or show the queue |
 | `flashpoint dash [name]` | the dashboard (below) |
-| `flashpoint daemon [--builds 2] [--tests 2]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+| `flashpoint daemon [--builds 2] [--tests 2] [--router-port 8000]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+
+**Each worktree gets hostnames.** The daemon runs a router on `127.0.0.1:8000` and `[::1]:8000`, and browsers and curl resolve `*.localhost` to loopback themselves, so there's nothing to set up:
+
+| | |
+|---|---|
+| `http://<name>.localhost:8000` | the worktree's web dev server (its API if it has none) |
+| `http://api.<name>.localhost:8000` | its API |
+| `http://<port>.<name>.localhost:8000` | a `[ports]` entry, with `_` written `-`: `portal-web.demo.localhost:8000` |
+| `http://localhost:8000` | a page listing every worktree and its links |
+
+- **Cookies:** browsers keep cookies per hostname but not per port. So worktrees on `localhost:<port>` overwrite each other's sign-in, and worktrees on their own `.localhost` hostnames don't. Point the app's public URL at the router to get this: `PUBLIC_URL = "${FLASHPOINT_WEB_URL}"`.
+- **Passing through:** the router passes the `Host` header, WebSockets (Vite's hot reload) and streamed responses through unchanged. It reaches servers on `127.0.0.1` or `::1`, which matters because Node binds Vite to `::1`.
+- **URL variables:** `FLASHPOINT_WEB_URL`, `FLASHPOINT_API_URL` and `FLASHPOINT_URL_<NAME>` hold the router URLs under the daemon, and `http://localhost:<port>` URLs otherwise, so one config works both ways.
+- **Changing the port:** `flashpoint daemon --router-port N` (or `$FLASHPOINT_ROUTER_PORT`) moves the router, and `0` turns it off.
+- **OIDC providers:** a provider may need each worktree's callback registered, since many accept any `localhost` port but not a subdomain. Dex is one. Pass `${FLASHPOINT_WEB_URL}` to it through `[[compose]] env`.
 
 **Tests share a queue.** Integration tests that start containers are heavy, and a machine runs only a couple of suites well at once. `flashpoint test` runs `[test] command` only while it holds one of the daemon's test slots (two by default: `flashpoint daemon --tests N` or `$FLASHPOINT_TEST_SLOTS`). Runs are served first come, first served.
 

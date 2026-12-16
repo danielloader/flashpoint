@@ -49,6 +49,9 @@ type Options struct {
 	// Name is the worktree's name, exported as $FLASHPOINT_NAME and the
 	// default compose project; default the project directory's name.
 	Name string
+	// RouterPort is the daemon's hostname router, when it runs one: the
+	// worktree's URLs are then http://<name>.localhost:<port> and the like.
+	RouterPort int
 	// OnStart is called once the ports are free and the control socket is
 	// open, so a caller can tell a project that started from one that
 	// failed to (Run returns early with the error).
@@ -82,7 +85,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		}
 	}
 	log.update(func(s *event.Status) {
-		s.API, s.APIURL, s.WebURL = event.APIStarting, plan.APIDisplayURL(), plan.WebURL()
+		u := plan.URLs(worktreeName(plan, opts), opts.RouterPort)
+		s.API, s.APIURL, s.WebURL = event.APIStarting, u.API, u.Web
 		if plan.Web != nil {
 			s.Web = event.WebStarting
 		}
@@ -252,11 +256,26 @@ func projectEnv(plan *config.Plan, opts Options) []string {
 	for _, name := range slices.Sorted(maps.Keys(plan.Ports)) {
 		base = append(base, config.PortVar(name)+"="+strconv.Itoa(plan.Ports[name]))
 	}
-	name := opts.Name
-	if name == "" {
-		name = config.Name(plan.Root)
+	name := worktreeName(plan, opts)
+	// Where browsers and people reach each server: the router's hostnames
+	// under the daemon, localhost ports otherwise. A config uses these for
+	// the app's public URLs (PUBLIC_URL = "${FLASHPOINT_WEB_URL}").
+	u := plan.URLs(name, opts.RouterPort)
+	base = append(base, "FLASHPOINT_API_URL="+u.API)
+	if u.Web != "" {
+		base = append(base, "FLASHPOINT_WEB_URL="+u.Web)
+	}
+	for _, n := range slices.Sorted(maps.Keys(u.Ports)) {
+		base = append(base, config.URLVar(n)+"="+u.Ports[n])
 	}
 	return append(base, "FLASHPOINT_NAME="+name)
+}
+
+func worktreeName(plan *config.Plan, opts Options) string {
+	if opts.Name != "" {
+		return opts.Name
+	}
+	return config.Name(plan.Root)
 }
 
 // Purge removes the project's compose containers and volumes. Call it once

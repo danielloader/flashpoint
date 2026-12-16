@@ -418,3 +418,18 @@ func TestName(t *testing.T) {
 		}
 	}
 }
+
+func TestURLs(t *testing.T) {
+	p := &Plan{APIPort: 41000, Web: &WebPlan{Port: 41006}, Ports: map[string]int{"portal_web": 41003}}
+	u := p.URLs("demo-alpha", 8000)
+	if u.Web != "http://demo-alpha.localhost:8000" || u.API != "http://api.demo-alpha.localhost:8000" || u.Ports["portal_web"] != "http://portal-web.demo-alpha.localhost:8000" {
+		t.Fatalf("router URLs %+v", u)
+	}
+	u = p.URLs("demo-alpha", 0)
+	if u.Web != "http://localhost:41006" || u.API != "http://localhost:41000" || u.Ports["portal_web"] != "http://localhost:41003" {
+		t.Fatalf("plain URLs %+v", u)
+	}
+	if URLVar("portal_web") != "FLASHPOINT_URL_PORTAL_WEB" {
+		t.Fatal(URLVar("portal_web"))
+	}
+}

@@ -93,8 +93,9 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	builds := fs.Int("builds", envInt("FLASHPOINT_BUILD_SLOTS", 2), "how many builds may run at once across all worktrees ($FLASHPOINT_BUILD_SLOTS)")
 	tests := fs.Int("tests", envInt("FLASHPOINT_TEST_SLOTS", 2), "how many flashpoint test runs may run at once across all worktrees ($FLASHPOINT_TEST_SLOTS)")
+	routerPort := fs.Int("router-port", envIntOrZero("FLASHPOINT_ROUTER_PORT", 8000), "the hostname router's port: <name>.localhost:<port> reaches each worktree; 0 runs none ($FLASHPOINT_ROUTER_PORT)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--tests 2]   run the daemon in the foreground\n       flashpoint daemon stop                         stop it and every stack it runs\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--tests 2] [--router-port 8000]   run the daemon in the foreground\n       flashpoint daemon stop                                           stop it and every stack it runs\n\n")
 		fs.PrintDefaults()
 	}
 	if code, done := parse(fs, args); done {
@@ -129,7 +130,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, Log: stderr})
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
 	}
@@ -407,6 +408,14 @@ func portList(ports map[string]int) string {
 		out = append(out, fmt.Sprintf("%s:%d", name, ports[name]))
 	}
 	return strings.Join(out, " ")
+}
+
+// envIntOrZero is envInt that also accepts 0, to turn something off.
+func envIntOrZero(name string, def int) int {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n >= 0 {
+		return n
+	}
+	return def
 }
 
 func envInt(name string, def int) int {

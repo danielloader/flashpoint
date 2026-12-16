@@ -68,6 +68,9 @@ type Options struct {
 	// Tests is how many `flashpoint test` runs may run at once across all
 	// worktrees; the rest queue.
 	Tests int
+	// RouterPort is where the hostname router listens on loopback
+	// (<name>.localhost:<port>); 0 runs none.
+	RouterPort int
 	// Ports is the range "auto" ports come from; default 41000-41999. It
 	// sits below the ports the kernel hands out for outgoing connections on
 	// macOS (49152 up), so one of those cannot take a port between the
@@ -83,6 +86,8 @@ type Daemon struct {
 	hub   *hub
 	slots chan struct{}
 	tests *testQueue
+	// routerPort is the router's port once it listens, else 0.
+	routerPort int
 
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
@@ -158,6 +163,16 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	defer stop()
 	srv := &http.Server{Handler: d.handler(stop), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
+	// The router first: worktrees brought back take their URLs from it.
+	if d.opts.RouterPort > 0 {
+		if lns, err := listenRouter(d.opts.RouterPort); err != nil {
+			d.logf("no hostname router: %v; worktrees get localhost URLs", err)
+		} else {
+			d.routerPort = d.opts.RouterPort
+			d.serveRouter(ctx, lns)
+			d.logf("router on http://localhost:%d (<name>.localhost:%d for each worktree)", d.routerPort, d.routerPort)
+		}
+	}
 	go d.restore()
 	<-ctx.Done()
 	d.logf("stopping")
@@ -344,12 +359,13 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	go func() {
 		defer close(w.done)
 		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, runner.Options{
-			Name:      name,
-			Color:     true,
-			Env:       env,
-			NoSignals: true,
-			OnStart:   func() { close(started) },
-			BuildGate: d.gate,
+			Name:       name,
+			RouterPort: d.routerPort,
+			Color:      true,
+			Env:        env,
+			NoSignals:  true,
+			OnStart:    func() { close(started) },
+			BuildGate:  d.gate,
 		})
 	}()
 	select {
