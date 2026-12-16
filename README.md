@@ -45,6 +45,8 @@ flashpoint builds the new server in the background while the old one keeps answe
 
 flashpoint needs to know the ports your API server and web dev server listen on: `api.port` and `web.port` in `flashpoint.toml`, which `--api-port` and `--web-port` override. flashpoint uses them to show the URLs, to tell when each server is ready (its port accepts connections), to wait for the API port to be free before starting a new build, and to serve the 503 page while no server is up. If a declared port never comes up, the status bar says so, for example "API not listening on :8080 (check --api-port)".
 
+With the [HTTP capture](#http-capture) proxy on, the proxy holds `api.port` and serves the 503 page itself, and flashpoint checks readiness on the app's own port, `$FLASHPOINT_API_LISTEN`.
+
 Choosing ports is your app's job. To run two checkouts side by side, configure each one to use different ports, then tell flashpoint: `flashpoint --api-port 8501 --web-port 5501`.
 
 If a port is taken when flashpoint starts, it says which process holds it (read from the kernel's socket list, as `netstat` does) and exits with code 3. **It never kills the holder.**
@@ -125,6 +127,14 @@ services = ["postgres"]      # default: every service
 project = "shop-${FLASHPOINT_NAME}"  # default $FLASHPOINT_NAME
 env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }  # for compose's own ${VAR}
 
+[http]                       # optional; see HTTP capture
+proxy = true                 # a capturing proxy holds api.port; the app moves to $FLASHPOINT_API_LISTEN
+capture = false              # whether capture starts on; flashpoint http on|off switches it
+max_body = "64KB"            # per body; the rest is cut and marked
+redact_headers = ["X-Api-Key"]   # on top of Authorization, Cookie, Set-Cookie, Proxy-Authorization
+redact_fields = ["password", "token"]  # JSON fields, form fields and query parameters
+listen_port = "auto"         # the app's own port behind the proxy; default "auto"
+
 [test]                       # what flashpoint test runs
 prepare = "go test -count=1 -exec true ./... >/dev/null"  # before queueing: compile, no slot held
 command = "go test ./..."    # while holding a test slot
@@ -193,6 +203,7 @@ flashpoint passes its own environment through, plus `api.env` and `web.env` from
 flashpoint never sets your app's port. It adds a few variables the config can use:
 
 - `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports, and `FLASHPOINT_PORT_<NAME>` for each `[ports]` entry.
+- `FLASHPOINT_API_LISTEN`, the port the API server should listen on. It is `FLASHPOINT_API_PORT` unless the [HTTP capture](#http-capture) proxy is on, so `PORT = "${FLASHPOINT_API_LISTEN}"` works either way.
 - `FLASHPOINT_NAME`, the worktree's name: its directory's name, or `flashpoint up --name`.
 - `OUT`, the build output, for `api.build` and `api.run`.
 - `FORCE_COLOR=1`, for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
@@ -273,6 +284,8 @@ flashpoint keeps its per-project state in `.flashpoint/` at the project root. Th
 | `POST /restart-web` | restart the dev server |
 | `GET /status` | the API and web states, the URLs, the last build and ready times, the log paths |
 | `GET /logs/{api,web,flashpoint,all}?n=100&since_build=1` | the tail of a stream (also `flashpoint logs`) |
+| `GET /http?n=20&failed=1&since_build=1&path=/api[&follow=1]` | captured exchanges, one JSON object per line (also `flashpoint http`) |
+| `GET /http/{id}` · `GET /http/capture` · `POST /http/capture` (`on` or `off`) | one exchange; the capture state; switch capture |
 
 There is no TCP control port for now. An opt-in `--control-addr` with a token, for containers, could come later.
 
@@ -317,6 +330,44 @@ This hook in `.claude/settings.json` rebuilds after every edit. When the build f
 ```
 
 If you'd rather not use a hook, end the agent's edit step with `flashpoint reload --wait`, and read `flashpoint logs api -n 50` when it fails.
+
+## HTTP capture
+
+An agent debugging an HTTP contract needs the requests and responses as they were, headers and bodies. With `[http] proxy = true`, flashpoint puts a reverse proxy in front of the API for the session. Capture is off until you turn it on, and switching it never restarts anything:
+
+```
+flashpoint http on                      # start recording; the API log says "http capture on"
+curl localhost:8080/api/orders -d '{"sku":"x"}'
+flashpoint http                         # the last 20 exchanges, one line each
+flashpoint http --failed --since-build  # 4xx, 5xx and no-answer since the last build started
+flashpoint http show 12                 # one exchange in full: request line, headers, bodies
+flashpoint http off
+```
+
+```
+#12   b3   15:04:02.113  POST   /api/orders  422  3.1ms  req 13B  resp 41B
+```
+
+**Ports.** The proxy takes the public API port, `api.port` (`$FLASHPOINT_API_PORT`), which Vite, agents and the URLs use. The app moves to an internal port, `$FLASHPOINT_API_LISTEN`, picked like `"auto"` ports (from the daemon's pool under `flashpoint up`, on the same port next time), or set with `http.listen_port`. Configure the app to listen there: `env = { PORT = "${FLASHPOINT_API_LISTEN}" }`. Without the proxy, `FLASHPOINT_API_LISTEN` equals `FLASHPOINT_API_PORT` and nothing else changes.
+
+**Restarts are smoother behind the proxy.** While a new build starts, the proxy holds requests, for up to `api.ready_timeout`, instead of refusing them, and sends them on once the new server answers. When no server runs, after a failed build or a crash, the proxy answers with the same 503 page that says why.
+
+**What's recorded,** per exchange: an id, the time, the build number (the build that had last started, so `--since-build` means since your last build), the method and URL, both sets of headers, both bodies, the status, the duration, the sizes, whether a body was cut, how long the request was held for a restart, and any proxy error, such as the app not answering. Bodies are kept for text only (JSON, text, forms, XML), up to `max_body` each; other bodies are recorded by size and content type. A gzip response is decoded for the record only: the client still gets it compressed. Server-sent events, other streams and WebSocket upgrades pass straight through: their headers are recorded and the stream is not.
+
+**Redaction** happens before anything is stored. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are always masked, plus any `redact_headers`. Any `redact_fields` are masked in JSON bodies (at any depth, even in a body cut at the cap), in form bodies and in the query string. The client and the app always see the real values.
+
+**Storage.** The latest 500 exchanges are kept in memory for the CLI, and every one is appended to `.flashpoint/logs/http.jsonl`, one JSON object per line, rotated at `logs.max_size` like the log files. The file is written in the background, so a slow disk never delays a request. With capture off, the proxy only forwards: it buffers and records nothing.
+
+| | |
+|---|---|
+| `flashpoint http [-n 20] [--failed] [--since-build] [--path /api/x]` | list exchanges, oldest first; `-n 0` lists every one kept |
+| `flashpoint http ... --json` | the same, one JSON object per line, for `jq` |
+| `flashpoint http ... -f` | keep printing new exchanges as they come |
+| `flashpoint http ... --har` | export them as a HAR 1.2 file, for browser dev tools and HAR viewers |
+| `flashpoint http show <id> [--json]` | one exchange in full; JSON bodies are indented |
+| `flashpoint http on\|off\|status` | switch capture, or show its state, the ports and the file |
+
+Each worktree has its own proxy and capture state, standalone or under the daemon, read through its own control socket. `flashpoint http` exits 4 when no flashpoint runs for the project, and 1 when the project has no proxy.
 
 ## Running several worktrees at once
 
