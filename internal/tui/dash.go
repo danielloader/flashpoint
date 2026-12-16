@@ -35,6 +35,7 @@ const (
 	viewOverview dashView = iota
 	viewWorktree
 	viewAll
+	viewHTTP // the HTTP tab of the worktree d.cur
 )
 
 type (
@@ -73,7 +74,12 @@ type dashModel struct {
 	cur   string // the worktree shown in viewWorktree
 	all   *model // every worktree's lines, labelled
 
-	tests   daemon.TestQueue
+	tests daemon.TestQueue
+	http  *httpPane // the HTTP tab, while it is open
+	// httpNext is the tab's pending read; tests run it by hand.
+	httpNext tea.Cmd
+	// capture reaches a worktree's capture; tests replace it.
+	capture func(root string) (capturer, error)
 	confirm string // a worktree awaiting a second d
 	flash   string
 	closed  bool
@@ -81,7 +87,7 @@ type dashModel struct {
 }
 
 func newDash(c DashClient, version string, open func(string), cancel func()) *dashModel {
-	d := &dashModel{client: c, version: version, open: open, cancel: cancel, wts: map[string]*wtView{}, now: time.Now()}
+	d := &dashModel{client: c, version: version, open: open, cancel: cancel, wts: map[string]*wtView{}, now: time.Now(), capture: openCapture}
 	d.all = d.newLog(true)
 	return d
 }
@@ -203,6 +209,8 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dashClosedMsg:
 		d.closed = true
 		return d, tea.Quit
+	case httpOpenedMsg, httpBatchMsg, httpStatusMsg:
+		return d, d.httpUpdate(msg)
 	case tea.KeyPressMsg:
 		return d, d.key(msg)
 	case tea.MouseMsg:
@@ -272,7 +280,8 @@ func (d *dashModel) remove(name string) {
 		d.names = slices.Delete(d.names, i, i+1)
 	}
 	d.sel = min(d.sel, max(0, len(d.names)-1))
-	if d.view == viewWorktree && d.cur == name {
+	if (d.view == viewWorktree || d.view == viewHTTP) && d.cur == name {
+		d.closeHTTP()
 		d.view = viewOverview
 		d.flash = name + " is down"
 	}
@@ -309,6 +318,7 @@ func (d *dashModel) act(done string, f func() error) tea.Cmd {
 }
 
 func (d *dashModel) quit() tea.Cmd {
+	d.closeHTTP()
 	d.cancel()
 	return tea.Quit
 }
@@ -317,6 +327,9 @@ func (d *dashModel) key(k tea.KeyPressMsg) tea.Cmd {
 	s := k.String()
 	if s == "ctrl+c" {
 		return d.quit()
+	}
+	if d.view == viewHTTP && d.http != nil {
+		return d.httpKey(s)
 	}
 	if l := d.shown(); l != nil {
 		return d.logKey(l, k, s)
@@ -389,16 +402,15 @@ func (d *dashModel) logKey(l *model, k tea.KeyPressMsg, s string) tea.Cmd {
 		d.view = viewOverview
 		return nil
 	case "[", "]":
-		if d.view == viewWorktree && len(d.names) > 0 {
-			i := max(0, slices.Index(d.names, d.cur))
-			if s == "]" {
-				i = (i + 1) % len(d.names)
-			} else {
-				i = (i + len(d.names) - 1) % len(d.names)
-			}
-			d.cur, d.sel = d.names[i], i
+		if d.view == viewWorktree {
+			d.switchWorktree(s)
 		}
 		return nil
+	case "4":
+		if d.view == viewWorktree {
+			d.view = viewHTTP
+			return d.openHTTP()
+		}
 	case "r", "w":
 		if d.view != viewWorktree {
 			return nil
@@ -411,6 +423,20 @@ func (d *dashModel) logKey(l *model, k tea.KeyPressMsg, s string) tea.Cmd {
 	}
 	l.Update(k)
 	return nil
+}
+
+// switchWorktree moves to the previous ("[") or next ("]") worktree.
+func (d *dashModel) switchWorktree(s string) {
+	if len(d.names) == 0 {
+		return
+	}
+	i := max(0, slices.Index(d.names, d.cur))
+	if s == "]" {
+		i = (i + 1) % len(d.names)
+	} else {
+		i = (i + len(d.names) - 1) % len(d.names)
+	}
+	d.cur, d.sel = d.names[i], i
 }
 
 func (d *dashModel) View() tea.View {
@@ -426,6 +452,9 @@ func (d *dashModel) View() tea.View {
 func (d *dashModel) render() string {
 	if d.width == 0 || d.height == 0 {
 		return ""
+	}
+	if d.view == viewHTTP && d.http != nil {
+		return d.renderHTTP()
 	}
 	if l := d.shown(); l != nil {
 		return d.crumb() + "\n" + l.render()
@@ -485,7 +514,7 @@ func (d *dashModel) overview() string {
 	for _, n := range d.names {
 		nameW = max(nameW, len(n))
 	}
-	cols := fmt.Sprintf("  %-*s  %-16s  %-10s  %-14s  %-14s  %s", nameW, "NAME", "API", "WEB", "LAST BUILD", "TESTS", "URL")
+	cols := fmt.Sprintf("  %-*s  %-16s  %-10s  %-6s  %-14s  %-14s  %s", nameW, "NAME", "API", "WEB", "HTTP", "LAST BUILD", "TESTS", "URL")
 	rows = append(rows, sDim.Render(cols))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
@@ -516,7 +545,7 @@ func (d *dashModel) overview() string {
 		if i == d.sel {
 			name = sKey.Render(name)
 		}
-		row := mark + name + "  " + pad(apiStyle.Render("● "+apiText), 16) + "  " + pad(webStyle.Render("● "+webText), 10) + "  " + pad(build, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(url)
+		row := mark + name + "  " + pad(apiStyle.Render("● "+apiText), 16) + "  " + pad(webStyle.Render("● "+webText), 10) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(build, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(url)
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		if failed(w.status) && w.status.APIDetail != "" {
 			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render(w.status.APIDetail), d.width, "…"))
@@ -559,6 +588,18 @@ func (d *dashModel) testCell(name string) string {
 		if h.Worktree == name {
 			return sDim.Render(fmt.Sprintf("queued #%d", i+1))
 		}
+	}
+	return "-"
+}
+
+// httpCell is the worktree's capture state: "● on", "off", or "-" without
+// a proxy.
+func httpCell(s event.HTTPState) string {
+	switch s {
+	case event.HTTPOn:
+		return lipgloss.NewStyle().Foreground(amber).Render("● on")
+	case event.HTTPOff:
+		return sDim.Render("off")
 	}
 	return "-"
 }

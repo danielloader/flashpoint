@@ -254,7 +254,7 @@ func (m *model) hintRow() string {
 	}
 	keys := []string{"r rebuild", "o open", "/ filter", "c clear", "tab switch", "? help", "q quit"}
 	if m.attached {
-		keys = []string{"esc back", "r rebuild", "o open", "/ filter", "tab switch", "[ ] worktree", "? help", "q detach"}
+		keys = []string{"esc back", "r rebuild", "4 http", "o open", "/ filter", "tab switch", "[ ] worktree", "? help", "q detach"}
 	}
 	for i, k := range keys {
 		key, rest, _ := strings.Cut(k, " ")
@@ -279,7 +279,7 @@ func (m *model) helpRows() []string {
 	}
 	if m.attached {
 		keys[len(keys)-1] = [2]string{"q  ctrl+c", "detach; the stacks keep running"}
-		keys = append([][2]string{{"esc", "back to every worktree"}, {"[  ]", "previous and next worktree"}}, keys...)
+		keys = append([][2]string{{"esc", "back to every worktree"}, {"[  ]", "previous and next worktree"}, {"4", "HTTP: this worktree's captured requests"}}, keys...)
 	}
 	var b strings.Builder
 	b.WriteString(sKey.Render("flashpoint "+m.version) + "\n\n")

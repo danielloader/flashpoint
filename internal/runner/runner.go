@@ -155,6 +155,12 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if front != nil {
 		api.front = front
 		ctlr.http = front.Handler(plan.APIPort, captureToggled(log))
+		log.update(func(s *event.Status) {
+			s.HTTP = event.HTTPOff
+			if front.Capturing() {
+				s.HTTP = event.HTTPOn
+			}
+		})
 	}
 	for _, name := range plan.EnvFiles {
 		api.envFiles = append(api.envFiles, rel(plan.Root, name))

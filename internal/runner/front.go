@@ -53,13 +53,17 @@ func startFront(plan *config.Plan, log *logger) (*capture.Proxy, func(), error) 
 	}, nil
 }
 
-// captureToggled logs each switch, so the API log shows when capture ran.
+// captureToggled logs each switch, so the API log shows when capture ran,
+// and puts it in the status, so ls, status and the dashboard show it.
 func captureToggled(log *logger) func(bool) {
 	return func(on bool) {
+		state := event.HTTPOff
 		if on {
+			state = event.HTTPOn
 			log.infof(event.API, "http capture on")
 		} else {
 			log.infof(event.API, "http capture off")
 		}
+		log.update(func(s *event.Status) { s.HTTP = state })
 	}
 }

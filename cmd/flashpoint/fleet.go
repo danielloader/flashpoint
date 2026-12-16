@@ -301,7 +301,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tLAST BUILD\tAPI URL\tWEB URL\tPORTS\tROOT")
+	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tHTTP\tLAST BUILD\tAPI URL\tWEB URL\tPORTS\tROOT")
 	for _, in := range list {
 		web, webURL := "-", "-"
 		if in.Status.Web != nil {
@@ -311,7 +311,11 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		if in.Status.API.BuildMs > 0 {
 			build = event.Seconds(time.Duration(in.Status.API.BuildMs) * time.Millisecond)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, build, in.Status.API.URL, webURL, portList(in.Ports), in.Root)
+		capture := in.Status.HTTP
+		if capture == "" {
+			capture = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, capture, build, in.Status.API.URL, webURL, portList(in.Ports), in.Root)
 	}
 	tw.Flush()
 	return exitOK

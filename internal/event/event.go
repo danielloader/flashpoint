@@ -76,6 +76,17 @@ func (s WebState) String() string {
 	return [...]string{"none", "starting", "ready", "down"}[s]
 }
 
+// HTTPState is the HTTP capture proxy's state.
+type HTTPState int
+
+const (
+	HTTPNone HTTPState = iota // no [http] proxy
+	HTTPOff                   // the proxy forwards; nothing is recorded
+	HTTPOn                    // exchanges are recorded
+)
+
+func (s HTTPState) String() string { return [...]string{"none", "off", "on"}[s] }
+
 // Status is a snapshot of both processes.
 type Status struct {
 	API       APIState
@@ -92,6 +103,9 @@ type Status struct {
 
 	Web       WebState
 	WebDetail string
+
+	// HTTP is whether the capture proxy records exchanges.
+	HTTP HTTPState
 
 	APIURL string
 	WebURL string

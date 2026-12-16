@@ -220,6 +220,8 @@ type StatusDoc struct {
 		ReadyMs  int64  `json:"readyMs"`
 		Watching bool   `json:"watching"`
 	} `json:"api"`
+	// HTTP is "on" or "off" with a capture proxy, absent without one.
+	HTTP       string            `json:"http,omitempty"`
 	ProbeDials int64             `json:"probeDials"`
 	Logs       map[string]string `json:"logs,omitempty"`
 	Web        *WebStatus        `json:"web,omitempty"`
@@ -241,6 +243,9 @@ func statusJSON(s event.Status) StatusDoc {
 	d.API.Watching = s.Watching
 	d.API.BuildMs, d.API.ReadyMs = s.LastBuild.Milliseconds(), s.LastReady.Milliseconds()
 	d.ProbeDials = s.ProbeDials
+	if s.HTTP != event.HTTPNone {
+		d.HTTP = s.HTTP.String()
+	}
 	if s.Web != event.WebNone {
 		d.Web = &WebStatus{s.Web.String(), s.WebDetail, s.WebURL}
 	}
@@ -264,6 +269,9 @@ func (d StatusDoc) Text() string {
 			web += "  " + d.Web.Detail
 		}
 		b.WriteString(web + "\n")
+	}
+	if d.HTTP != "" {
+		fmt.Fprintf(&b, "http capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)
 	}
 	if !d.API.Watching {
 		b.WriteString("file watching is off; flashpoint reload rebuilds\n")
