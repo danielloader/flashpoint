@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -615,6 +616,13 @@ func runIn(ctx context.Context, dir string, env, argv []string, stdout, stderr i
 func warnStale(c *daemon.Client, stderr io.Writer) {
 	b, err := c.Build()
 	mine := daemon.BinaryID()
+	var ae *daemon.APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		// Older than GET /build, so certainly another build.
+		fmt.Fprintf(stderr, "flashpoint ▸ the daemon runs an older build than this one (%s, %s); "+
+			"flashpoint daemon stop, then flashpoint up, switches to this one\n", versionString(), mine)
+		return
+	}
 	if err != nil || b.Binary == "" || mine == "" || b.Binary == mine {
 		return
 	}
