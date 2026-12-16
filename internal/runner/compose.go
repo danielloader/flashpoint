@@ -40,14 +40,14 @@ type stack struct {
 
 // base is the start of a compose command: by project and files, or by
 // project alone once the files are gone (a deleted worktree), which compose
-// can still stop and remove through its labels.
-func (st stack) base() []string {
+// can still stop and remove through its labels. byName says which.
+func (st stack) base() (args []string, byName bool) {
 	for _, f := range st.files {
 		if _, err := os.Stat(f); err != nil {
-			return []string{"compose", "-p", st.project}
+			return []string{"compose", "-p", st.project}, true
 		}
 	}
-	return slices.Clone(st.args)
+	return slices.Clone(st.args), false
 }
 
 func newServices(plan *config.Plan, log *logger, base []string) *services {
@@ -121,8 +121,8 @@ func (s *services) Stop() {
 	for _, st := range s.stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		s.log.infof(event.System, "compose: stopping project %s", st.project)
-		args := append(st.base(), "stop")
-		if err := s.run(ctx, st, append(args, st.names...)); err != nil {
+		args, byName := st.base()
+		if err := s.runAs(ctx, st, append(append(args, "stop"), st.names...), byName); err != nil {
 			s.log.errorf(event.System, "compose: stop %s: %v", st.project, err)
 		}
 		cancel()
@@ -138,7 +138,8 @@ func (s *services) Purge() error {
 	for _, st := range s.stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		s.log.infof(event.System, "compose: removing project %s and its volumes", st.project)
-		if err := s.run(ctx, st, append(st.base(), "down", "--volumes", "--remove-orphans")); err != nil {
+		args, byName := st.base()
+		if err := s.runAs(ctx, st, append(args, "down", "--volumes", "--remove-orphans"), byName); err != nil {
 			errs = append(errs, fmt.Errorf("compose project %s: %w", st.project, err))
 		}
 		cancel()
@@ -148,12 +149,26 @@ func (s *services) Purge() error {
 }
 
 func (s *services) run(ctx context.Context, st stack, args []string) error {
+	return s.runAs(ctx, st, args, false)
+}
+
+// runAs runs a compose command. byName (no compose files) runs it from a
+// fresh private empty directory with no COMPOSE_* variables: compose looks
+// for a compose file and a .env in its working directory, and a file there
+// could declare volumes by name, which down --volumes would then delete.
+func (s *services) runAs(ctx context.Context, st stack, args []string, byName bool) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = s.root
-	if _, err := os.Stat(s.root); err != nil {
-		cmd.Dir = os.TempDir() // the worktree is gone; compose needs some directory
-	}
 	cmd.Env = st.env
+	if byName {
+		dir, err := os.MkdirTemp("", "flashpoint-compose-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		cmd.Dir = dir
+		cmd.Env = slices.DeleteFunc(slices.Clone(st.env), func(kv string) bool { return strings.HasPrefix(kv, "COMPOSE_") })
+	}
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	done := make(chan struct{})
