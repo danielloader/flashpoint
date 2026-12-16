@@ -187,6 +187,20 @@ env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }
 
 A service whose config needs its own published URL, such as an OIDC provider's issuer, can take it from compose's inline `configs:` with `content:`, which compose interpolates too.
 
+**Initialising a service** (a bucket, a database extension, a seed) belongs in a compose [`post_start` hook](https://docs.docker.com/compose/how-tos/lifecycle/), not in flashpoint:
+- **It's waited for:** `docker compose up --wait` waits for the hook, and fails if the hook fails. So the API starts only once the hook has finished, and a failing hook keeps the API offline with its output, as a failed container does.
+- **It runs in the service's container,** with that image's tools.
+- **No ordering:** Docker gives no order between the hook and the service starting, so make the hook wait for the service first.
+- **Make it repeatable:** it runs each time the container starts.
+
+```yaml
+rustfs:
+  post_start:
+    - command: ["sh", "-c", "until curl -sf http://localhost:9000/health; do sleep 0.5; done; curl -sf -X PUT … http://localhost:9000/my-bucket"]
+```
+
+Plain `docker compose up`, without flashpoint, runs it too.
+
 ### Build and run
 
 `api.build` runs with `$OUT` set to a fresh path in flashpoint's cache directory. When it succeeds, that file becomes the one `api.run` sees as `$OUT`, so a failed build never touches the running server's binary. If the build writes a file at `$OUT`, flashpoint compares it with the running one and skips the restart when they are identical. A build that writes elsewhere still works, but it always restarts.
