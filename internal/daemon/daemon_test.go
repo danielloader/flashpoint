@@ -319,3 +319,21 @@ func TestHubBacklogAndDrops(t *testing.T) {
 		t.Fatalf("gone %+v", e)
 	}
 }
+
+// A key new to a worktree's config must not take a port another of its keys
+// had last time, which that key is about to ask for back.
+func TestAllocateKeepsNeighboursPorts(t *testing.T) {
+	d := New(Options{Ports: [2]int{43200, 43299}})
+	prefer := map[string]int{"api.port": 43200, "ports.dex": 43201}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if p, _ := d.allocate("w", "api.port", prefer); p != 43200 {
+		t.Fatalf("api.port got %d", p)
+	}
+	if p, _ := d.allocate("w", "http.listen_port", prefer); p == 43201 || p == 43200 {
+		t.Fatalf("the new key took a neighbour's port: %d", p)
+	}
+	if p, _ := d.allocate("w", "ports.dex", prefer); p != 43201 {
+		t.Fatalf("ports.dex lost its port: %d", p)
+	}
+}

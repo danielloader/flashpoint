@@ -337,7 +337,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
-	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func(key string) (int, error) { return d.allocate(name, prefer[key]) }})
+	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func(key string) (int, error) { return d.allocate(name, key, prefer) }})
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
@@ -385,10 +385,18 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	}
 }
 
-// allocate picks prefer, the port this one had last time, if it is still
-// free, else the lowest port in the pool that no registered worktree holds
-// and nothing listens on; mu is held.
-func (d *Daemon) allocate(name string, prefer int) (int, error) {
+// allocate gives key the port it had last time (prefer[key]) if that is
+// still free, else the lowest port in the pool that no registered worktree
+// holds, nothing listens on, and none of this worktree's other keys had last
+// time: a key new to the config must not take a port its neighbour is about
+// to ask for back. mu is held.
+func (d *Daemon) allocate(name, key string, prefer map[string]int) (int, error) {
+	reserved := map[int]bool{}
+	for k, p := range prefer {
+		if k != key {
+			reserved[p] = true
+		}
+	}
 	free := func(p int) bool {
 		if _, taken := d.held[p]; taken {
 			return false
@@ -397,12 +405,12 @@ func (d *Daemon) allocate(name string, prefer int) (int, error) {
 		// something (Docker's port forward, Vite) holds on 127.0.0.1.
 		return runner.PortFree(p)
 	}
-	if prefer > 0 && free(prefer) {
-		d.held[prefer] = name
-		return prefer, nil
+	if p := prefer[key]; p > 0 && free(p) {
+		d.held[p] = name
+		return p, nil
 	}
 	for p := d.opts.Ports[0]; p <= d.opts.Ports[1]; p++ {
-		if free(p) {
+		if !reserved[p] && free(p) {
 			d.held[p] = name
 			return p, nil
 		}
