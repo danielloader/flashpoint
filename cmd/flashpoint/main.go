@@ -85,6 +85,8 @@ Usage:
   flashpoint reload [--wait] [--timeout 60s]   rebuild the running instance
   flashpoint logs api|web|flashpoint|all [-n 100] [--since-build]
   flashpoint status [--json]
+  flashpoint http [on|off|status|show id] [--failed] [--since-build] [-f]
+                                               the API's captured requests ([http] proxy = true)
 
   flashpoint up [--name n] [--wait]            run this worktree under the daemon
   flashpoint down [name...] [--all]            stop worktrees under the daemon
@@ -343,12 +345,12 @@ var subcommands map[string]command
 func init() {
 	subcommands = map[string]command{
 		"reload": reload, "logs": logs, "status": status,
-		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd,
+		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
 	}
 }
 
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status", "up", "down", "ls", "dash", "daemon", "test"}
+var commands = []string{"reload", "logs", "status", "http", "up", "down", "ls", "dash", "daemon", "test"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {

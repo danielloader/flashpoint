@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/logfile"
 	"github.com/danielloader/flashpoint/internal/sock"
@@ -55,6 +56,7 @@ type control struct {
 	ln                      net.Listener
 	sigs                    chan os.Signal
 	requests                chan request
+	http                    http.Handler // the capture proxy's routes, if any
 }
 
 func openControl(root string, signals bool) (*control, error) {
@@ -135,6 +137,8 @@ func (c *control) serve(ctx context.Context, status func() event.Status, logs *l
 //	POST /reload[?wait=1]   rebuild; with wait, 200 when ready, 422 on failure
 //	POST /restart-web       restart the dev server
 //	GET  /status            both processes' states, URLs and the last build
+//	GET  /logs/{stream}     the tail of a log stream
+//	/http...                the HTTP capture (see capture.Proxy.Handler)
 func (c *control) handler(ctx context.Context, send func(request) bool, status func() event.Status, logs *logfile.Sink) http.Handler {
 	mux := http.NewServeMux()
 	queue := func(w http.ResponseWriter, r *http.Request, kind reqKind) {
@@ -173,6 +177,12 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 		d.Logs = logs.Paths()
 		writeJSON(w, http.StatusOK, d)
 	})
+	capt := c.http
+	if capt == nil {
+		capt = http.HandlerFunc(capture.Off)
+	}
+	mux.Handle("/http", capt)
+	mux.Handle("/http/", capt)
 	mux.HandleFunc("GET /logs/{stream}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		since := r.URL.Query().Get("since_build")

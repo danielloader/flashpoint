@@ -147,6 +147,15 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if api.env, err = apiEnv(plan, base); err != nil {
 		return err
 	}
+	front, stopFront, err := startFront(plan, log)
+	if err != nil {
+		return err
+	}
+	defer stopFront()
+	if front != nil {
+		api.front = front
+		ctlr.http = front.Handler(plan.APIPort, captureToggled(log))
+	}
 	for _, name := range plan.EnvFiles {
 		api.envFiles = append(api.envFiles, rel(plan.Root, name))
 	}
@@ -249,7 +258,9 @@ func projectEnv(plan *config.Plan, opts Options) []string {
 	if opts.Env == nil {
 		base = os.Environ()
 	}
-	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort))
+	// With the HTTP proxy on, the proxy holds the API port and the app
+	// listens on FLASHPOINT_API_LISTEN; without it the two are the same.
+	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort), "FLASHPOINT_API_LISTEN="+strconv.Itoa(plan.APIListen))
 	if plan.Web != nil {
 		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
 	}

@@ -47,6 +47,36 @@ type File struct {
 	Compose []Compose `toml:"compose"`
 	// Test is what `flashpoint test` runs.
 	Test Test `toml:"test"`
+	// HTTP puts a capturing reverse proxy in front of the API.
+	HTTP HTTP `toml:"http"`
+}
+
+// HTTP configures the proxy flashpoint can put in front of the API, which
+// records requests and responses while capture is on.
+type HTTP struct {
+	// Proxy = true runs the proxy for the whole session: it takes the
+	// public API port ($FLASHPOINT_API_PORT) and the app listens on an
+	// internal one ($FLASHPOINT_API_LISTEN).
+	Proxy bool `toml:"proxy"`
+	// Capture is whether capture starts on; `flashpoint http on|off`
+	// switches it at runtime.
+	Capture bool `toml:"capture"`
+	// MaxBody caps each recorded body; the rest is cut and marked. Default
+	// 64KB.
+	MaxBody Size `toml:"max_body"`
+	// RedactHeaders are masked in addition to Authorization, Cookie,
+	// Set-Cookie and Proxy-Authorization.
+	RedactHeaders []string `toml:"redact_headers"`
+	// RedactFields are JSON body fields, form fields and query parameters
+	// whose values are masked, e.g. ["password", "token"].
+	RedactFields []string `toml:"redact_fields"`
+	// ListenPort is the app's internal port: a number, or "auto" (the
+	// default).
+	ListenPort any `toml:"listen_port"`
+}
+
+func (h HTTP) configured() bool {
+	return h.Capture || h.MaxBody.Bytes > 0 || len(h.RedactHeaders) > 0 || len(h.RedactFields) > 0 || h.ListenPort != nil
 }
 
 // Test configures `flashpoint test`, which runs the tests only while it
