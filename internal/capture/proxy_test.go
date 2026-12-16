@@ -400,3 +400,31 @@ func TestFileIsJSONLines(t *testing.T) {
 		t.Errorf("file:\n%s", b)
 	}
 }
+
+// A captured body is someone else's bytes going to a terminal: what a
+// terminal would act on is shown escaped, never sent.
+func TestFormatEscapesTerminalControls(t *testing.T) {
+	evil := "ok\x1b[2J\x1b]0;pwned\x07\u009b31m\xff�"
+	e := Exchange{ID: 1, Method: "GET", URL: "/x?q=\x1b[31m", Status: 200, Error: "boom\nfake line",
+		Response: Message{Headers: http.Header{"X-Evil": {"a\x1b[1mb"}}, Body: evil, ContentType: "text/plain"}}
+	for name, out := range map[string]string{"line": Line(e), "detail": Detail(e)} {
+		// Byte-wise: ContainsAny would read the invalid \xff as U+FFFD,
+		// which the output keeps on purpose.
+		for _, ctl := range []string{"\x1b", "\x07", "\u009b", "\xff"} {
+			if strings.Contains(out, ctl) {
+				t.Errorf("%s keeps %q: %q", name, ctl, out)
+			}
+		}
+		for _, want := range []string{`\x1b[2J`, `\x1b]0;pwned\x07`, `\x9b31m`, `\xff`, "�"} {
+			if name == "detail" && !strings.Contains(out, want) {
+				t.Errorf("detail lacks %q: %q", want, out)
+			}
+		}
+	}
+	if strings.Contains(Line(e), "\n") {
+		t.Errorf("line has a newline: %q", Line(e))
+	}
+	if !strings.Contains(Detail(e), "HTTP 200") || !strings.Contains(Detail(e), "\n") {
+		t.Errorf("detail lost its layout: %q", Detail(e))
+	}
+}

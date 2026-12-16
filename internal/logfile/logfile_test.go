@@ -152,3 +152,28 @@ func TestSinkRoutesStripsAndMarks(t *testing.T) {
 		t.Errorf("warnings: %v", errors.Join(warns...))
 	}
 }
+
+func TestOpenPrivateIsOwnerOnly(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	path := filepath.Join(dir, "http.jsonl")
+	l, err := OpenPrivate(path, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	for p, want := range map[string]os.FileMode{path: 0o600, dir: 0o700} {
+		if st, err := os.Stat(p); err != nil || st.Mode().Perm() != want {
+			t.Errorf("%s: %v, want %v", p, st.Mode().Perm(), want)
+		}
+	}
+	// An existing, too-open file is tightened.
+	os.Chmod(path, 0o644)
+	l, err = OpenPrivate(path, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Errorf("reopened: %v", st.Mode().Perm())
+	}
+}

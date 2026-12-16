@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Line is an exchange in one line, for a list:
@@ -31,7 +32,7 @@ func Line(e Exchange) string {
 	if e.Error != "" {
 		s += "  error: " + e.Error
 	}
-	return s
+	return printable(s, false)
 }
 
 // Detail is the whole exchange, laid out as the HTTP messages were.
@@ -49,6 +50,28 @@ func Detail(e Exchange) string {
 	}
 	fmt.Fprintf(&b, "\nHTTP %d %s\n", e.Status, http.StatusText(e.Status))
 	message(&b, e.Response)
+	return printable(b.String(), true)
+}
+
+// printable escapes what a terminal would act on rather than show: C0 and
+// C1 controls (so ANSI and OSC sequences), DEL and invalid UTF-8, written
+// as \x1b and the like. A captured body is the server's (or a client's)
+// bytes, not ours, and goes to someone's terminal. Newlines and tabs stay
+// in a multi-line view.
+func printable(s string, multiline bool) string {
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(s[i:], "\uFFFD"):
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case multiline && (r == '\n' || r == '\t'):
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
 	return b.String()
 }
 

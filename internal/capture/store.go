@@ -83,7 +83,8 @@ func (s *Store) write(e *Exchange) {
 		if warn == nil {
 			warn = func(error) {}
 		}
-		f, err := logfile.Open(s.opts.File, false, s.opts.FileMaxSize, warn)
+		// Bodies can hold secrets redaction missed: owner only.
+		f, err := logfile.OpenPrivate(s.opts.File, false, s.opts.FileMaxSize, warn)
 		if err != nil {
 			s.fail = true
 			warn(err)
