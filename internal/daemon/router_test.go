@@ -149,3 +149,20 @@ func TestRouterReachesIPv6OnlyServers(t *testing.T) {
 		t.Fatalf("%d %q", code, body)
 	}
 }
+
+// A page whose domain rebinds to 127.0.0.1 sends its own Host: it gets
+// neither the listing nor a worktree.
+func TestRouterRefusesOtherHostnames(t *testing.T) {
+	srv := routed(t)
+	for _, host := range []string{"evil.example:8000", "demo.localhost.evil.example", "10.0.0.1:8000"} {
+		code, body := get(t, srv, host)
+		if code != http.StatusMisdirectedRequest || strings.Contains(body, "demo") {
+			t.Errorf("%q: %d %q", host, code, body)
+		}
+	}
+	for _, host := range []string{"localhost:8000", "127.0.0.1:8000", "[::1]:8000"} {
+		if code, _ := get(t, srv, host); code != 200 {
+			t.Errorf("%q: %d", host, code)
+		}
+	}
+}

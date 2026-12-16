@@ -55,6 +55,20 @@ func (d *Daemon) serveRouter(ctx context.Context, lns []net.Listener) {
 	}()
 }
 
+// loopbackName reports whether host (with or without a port) is localhost,
+// a *.localhost name, or a loopback address.
+func loopbackName(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // errNoRoute is a hostname that names no worktree or server.
 var errNoRoute = errors.New("no route")
 
@@ -101,10 +115,16 @@ func (d *Daemon) router() http.Handler {
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only loopback names: a page whose own domain rebinds to
+		// 127.0.0.1 sends its own Host, and must learn nothing here.
+		if !loopbackName(r.Host) {
+			http.Error(w, "flashpoint's router answers only localhost and *.localhost", http.StatusMisdirectedRequest)
+			return
+		}
 		name, port, err := d.route(r.Host)
 		if err != nil {
 			code := http.StatusNotFound
-			if strings.SplitN(r.Host, ":", 2)[0] == "localhost" || name == "" {
+			if name == "" {
 				code = http.StatusOK
 			}
 			d.index(w, r, code, name)
