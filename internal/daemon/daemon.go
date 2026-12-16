@@ -22,6 +22,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/gitlock"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/sock"
 )
@@ -109,10 +110,11 @@ type worktree struct {
 	Root string
 	Env  []string
 
-	plan   *config.Plan
-	ctl    chan runner.Control
-	cancel context.CancelFunc
-	done   chan struct{}
+	plan    *config.Plan
+	lockDir string // git's directory for the worktree, while flashpoint locks it
+	ctl     chan runner.Control
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 // UpRequest is POST /worktrees.
@@ -124,6 +126,9 @@ type UpRequest struct {
 	// "auto" port gets the same one back when it is free. The registry
 	// keeps them, so URLs survive a daemon restart.
 	Ports map[string]int `json:"ports,omitempty"`
+	// Lock is git's directory for the worktree while flashpoint locks it,
+	// so a restarted daemon can unlock a worktree whose folder is gone.
+	Lock string `json:"lock,omitempty"`
 }
 
 // Info describes one registered worktree.
@@ -221,6 +226,9 @@ func (d *Daemon) restore() {
 		case err == nil:
 		case errors.Is(err, config.ErrNoConfig) || errors.Is(err, os.ErrNotExist):
 			d.logf("forgetting %s: %v", r.Root, err)
+			if r.Lock != "" {
+				gitlock.UnlockDir(r.Lock)
+			}
 		default:
 			// It may come up next time; keep it registered.
 			d.logf("could not bring back %s: %v", r.Root, err)
@@ -238,7 +246,7 @@ func (d *Daemon) save() {
 	recs := make([]UpRequest, 0, len(d.wts)+len(d.kept))
 	roots := map[string]bool{}
 	for _, w := range d.wts {
-		recs = append(recs, UpRequest{Root: w.Root, Name: w.Name, Env: w.Env, Ports: w.plan.PortKeys()})
+		recs = append(recs, UpRequest{Root: w.Root, Name: w.Name, Env: w.Env, Ports: w.plan.PortKeys(), Lock: w.lockDir})
 		roots[w.Root] = true
 	}
 	for _, r := range d.kept {
@@ -333,6 +341,7 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 	}
 	d.wts[name] = w
 	d.kept = slices.DeleteFunc(d.kept, func(k UpRequest) bool { return k.Root == root })
+	d.lock(w)
 	d.mu.Unlock()
 	d.logf("up %s (%s) api :%d", name, root, w.plan.APIPort)
 	d.save()
@@ -476,6 +485,7 @@ func (d *Daemon) down(name string, purge bool, reason string) error {
 		return fmt.Errorf("no worktree named %s", name)
 	}
 	d.stop(w, reason)
+	d.unlock(w)
 	d.logf("down %s", name)
 	d.save()
 	if purge {
@@ -701,5 +711,33 @@ func (d *Daemon) watchGone(ctx context.Context) {
 				d.logf("%s: %v", name, err)
 			}
 		}
+	}
+}
+
+// lock locks the worktree in git while its stack runs, so `git worktree
+// remove` refuses and tells whoever runs it to run flashpoint down first;
+// only remove -f -f forces past it. mu is held.
+func (d *Daemon) lock(w *worktree) {
+	reason := fmt.Sprintf("%s %s's stack is up; run flashpoint down in %s first", gitlock.Marker, w.Name, w.Root)
+	dir, ok, err := gitlock.Lock(w.Root, reason)
+	switch {
+	case errors.Is(err, gitlock.ErrNotLinked):
+	case err != nil:
+		d.logf("%s: could not lock the worktree: %v", w.Name, err)
+	case !ok:
+		d.logf("%s: the worktree is already locked by someone else; leaving that lock", w.Name)
+	default:
+		w.lockDir = dir
+	}
+}
+
+// unlock removes flashpoint's lock, by git's directory for the worktree,
+// which works when the folder is gone too.
+func (d *Daemon) unlock(w *worktree) {
+	if w.lockDir == "" {
+		return
+	}
+	if err := gitlock.UnlockDir(w.lockDir); err != nil {
+		d.logf("%s: could not unlock the worktree: %v", w.Name, err)
 	}
 }

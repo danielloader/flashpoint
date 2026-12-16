@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,6 +64,9 @@ func project(t *testing.T, parent, name string) string {
 	}
 	for f, body := range files {
 		p := filepath.Join(root, f)
+		if _, err := os.Stat(p); f == ".git" && err == nil {
+			continue // a real worktree's own .git stays
+		}
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -390,5 +394,48 @@ func TestRemovedWorktreeLosesItsStack(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(state, "registry.json")); strings.Contains(string(b), root) {
 		t.Fatalf("still in the registry: %s", b)
+	}
+}
+
+// While a stack is up, git refuses to remove its worktree and says to run
+// flashpoint down first; after down, it removes it.
+func TestUpLocksTheWorktree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(src, "repo")
+	git := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", repo, "-c", "user.email=t@t", "-c", "user.name=t"}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+	os.MkdirAll(repo, 0o755)
+	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "init"}, {"worktree", "add", "-q", "../locked"}} {
+		if out, err := git(args...); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	root := project(t, src, "locked")
+	h := startDaemon(t, state)
+	in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitReady(in.Name)
+
+	out, err := git("worktree", "remove", "--force", root)
+	if err == nil || !strings.Contains(out, "locked's stack is up; run flashpoint down in "+root+" first") {
+		t.Fatalf("git removed a worktree with a stack up: %v\n%s", err, out)
+	}
+	if err := h.c.Down(in.Name, false); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := git("worktree", "remove", "--force", root); err != nil {
+		t.Fatalf("remove after down: %v\n%s", err, out)
 	}
 }

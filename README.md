@@ -447,7 +447,24 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
 
 **The dashboard** opens on a table of every worktree: the API and web state, the last build and the URL. A failed build shows its first compiler error under its row, and a build waiting for a free slot shows as queued. `enter` opens a worktree's logs, in the same tabs as the standalone TUI, and `[` and `]` move between worktrees. `a` shows every worktree's logs together. `r`, `w` and `o` rebuild, restart the web server and open the app, and `d` twice stops a worktree. `q` and Ctrl-C only detach: the stacks keep running.
 
-**Removed worktrees lose their stacks.** Git doesn't tell anyone when `git worktree remove` (or `rm -rf`) deletes a worktree, so the daemon checks every 15 seconds that each worktree still has its `flashpoint.toml`. After two misses in a row, it removes the whole stack: it stops the processes, removes the compose containers, volumes and network by project name (no compose file needed), frees the ports and unregisters the worktree. `logs --all -f` and the dashboard say why. A worktree moved with `git worktree move` looks removed too: run `flashpoint up` in its new place, and it starts with fresh volumes.
+**A worktree with a stack up can't be removed.** `flashpoint up` locks the worktree in git, exactly as `git worktree lock` does, and `flashpoint down` unlocks it. While the stack is up, `git worktree remove`, even with `--force`, refuses and says what to do:
+
+```
+fatal: cannot remove a locked working tree, lock reason: flashpoint: demo-alpha's stack is up; run flashpoint down in /src/shop.wt/demo-alpha first
+```
+
+So an agent brings its stack down before it removes its worktree. Notes:
+- **How:** flashpoint writes git's lock file itself, without running git, and removes only locks it made. A worktree someone else locked keeps that lock.
+- **Restarts:** the lock stays across daemon restarts, since the worktree is still registered.
+- **Scope:** only linked worktrees are locked; the main checkout isn't removed this way.
+- **Forcing:** `git worktree remove -f -f` still forces past it, as it does any lock.
+
+**A removed worktree loses its stack anyway.** A lock doesn't stop `rm -rf` or `-f -f`, so the daemon also checks every 15 seconds that each worktree still has its `flashpoint.toml`. After two misses in a row, it removes the whole stack:
+- **Processes:** it stops the stack.
+- **Containers:** it removes the compose containers, volumes and network by project name, with no compose file needed.
+- **Registration:** it frees the ports, unlocks git's record of the worktree so `git worktree prune` can tidy it, and unregisters it.
+
+`logs --all -f` and the dashboard say why. A worktree moved with `git worktree move -f -f` looks removed too: run `flashpoint up` in its new place, and it starts with fresh volumes.
 
 **The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, with their ports, so a restarted daemon brings them back on the same URLs. `flashpoint daemon stop` returns once every stack has stopped. `up` sends only the shell variables that reach a stack (see [Environment](#environment)), so the registry holds no secrets. The directory is still private to you.
 
