@@ -71,6 +71,9 @@ type Options struct {
 	// RouterPort is where the hostname router listens on loopback
 	// (<name>.localhost:<port>); 0 runs none.
 	RouterPort int
+	// Build identifies the daemon's binary (BinaryID), so a client from
+	// another build can say the daemon is stale.
+	Build BuildInfo
 	// Ports is the range "auto" ports come from; default 41000-41999. It
 	// sits below the ports the kernel hands out for outgoing connections on
 	// macOS (49152 up), so one of those cannot take a port between the
@@ -616,6 +619,9 @@ func (d *Daemon) handler(stop func()) http.Handler {
 				}
 			}
 		}
+	})
+	mux.HandleFunc("GET /build", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, d.opts.Build)
 	})
 	mux.HandleFunc("POST /tests/lease", d.serveLease)
 	mux.HandleFunc("GET /tests", func(w http.ResponseWriter, r *http.Request) {

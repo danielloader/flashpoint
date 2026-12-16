@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -257,4 +260,35 @@ func WaitExit(pid int, timeout time.Duration) bool {
 func alive(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// BuildInfo names a flashpoint build: its version, which development
+// builds share, and a hash of the binary, which tells them apart.
+type BuildInfo struct {
+	Version string `json:"version"`
+	Binary  string `json:"binary"`
+}
+
+// BinaryID hashes the running executable; "" if it can't be read.
+func BinaryID() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// Build is the daemon's BuildInfo.
+func (c *Client) Build() (BuildInfo, error) {
+	var b BuildInfo
+	return b, c.do("GET", "/build", nil, &b)
 }

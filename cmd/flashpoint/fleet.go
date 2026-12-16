@@ -130,7 +130,8 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr})
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr,
+		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
 	}
@@ -169,6 +170,7 @@ func up(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
+	warnStale(c, stderr)
 	// For now the stack gets this shell's whole environment, as standalone
 	// flashpoint would.
 	in, err := c.Up(daemon.UpRequest{Root: root, Name: *name, Env: os.Environ()})
@@ -606,4 +608,16 @@ func runIn(ctx context.Context, dir string, env, argv []string, stdout, stderr i
 		return code
 	}
 	return exitError
+}
+
+// warnStale says so when the daemon runs another build than this one: it
+// keeps its binary until it stops, so an upgrade needs a restart.
+func warnStale(c *daemon.Client, stderr io.Writer) {
+	b, err := c.Build()
+	mine := daemon.BinaryID()
+	if err != nil || b.Binary == "" || mine == "" || b.Binary == mine {
+		return
+	}
+	fmt.Fprintf(stderr, "flashpoint ▸ the daemon runs another build (%s, %s) than this one (%s, %s); "+
+		"flashpoint daemon stop, then flashpoint up, switches to this one\n", b.Version, b.Binary, versionString(), mine)
 }
