@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/proc"
@@ -112,6 +113,7 @@ type apiServer struct {
 	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
 	built  bool              // a build has succeeded, so a restart alone can run it
 	off    *offline
+	front  *capture.Proxy // the HTTP proxy on the API port, or nil
 	exited chan *proc.Proc
 	tail   *tail
 	dials  *dialCounter
@@ -135,6 +137,7 @@ func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
 				continue
 			}
 			a.builds++
+			a.front.SetBuild(a.builds)
 			why := "start"
 			switch {
 			case len(t.reasons) > 0:
@@ -273,6 +276,9 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		return Result{State: "not_ready", BuildMs: tb.Milliseconds(), Detail: detail}
 	}
 	t1 := time.Now()
+	// New requests wait in the proxy, if there is one, rather than fail;
+	// those already sent finish as the old server drains.
+	a.front.Hold()
 	a.stopChild()
 	a.off.stop()
 	a.off = nil
@@ -296,6 +302,7 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		msg = fmt.Sprintf("ready in %s (restart only)", event.Seconds(total))
 	}
 	a.log.infof(event.API, "%s", msg)
+	a.front.Ready()
 	a.log.update(func(s *event.Status) {
 		s.API, s.APIDetail, s.Serving, s.LastBuild, s.LastReady = event.APIReady, "", true, tb, total
 	})
@@ -426,15 +433,17 @@ func (a *apiServer) waitPortFree() {
 			return
 		}
 		if time.Now().After(deadline) {
-			a.log.errorf(event.API, "port %d still in use %s after the old server stopped", a.plan.APIPort, portFreeTimeout)
+			a.log.errorf(event.API, "port %d still in use %s after the old server stopped", a.plan.APIListen, portFreeTimeout)
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 }
 
+// addr is where the app listens: the API port, or the internal one behind
+// the HTTP proxy.
 func (a *apiServer) addr() string {
-	return ":" + strconv.Itoa(a.plan.APIPort)
+	return ":" + strconv.Itoa(a.plan.APIListen)
 }
 
 func (a *apiServer) startChild() error {
@@ -475,12 +484,15 @@ func (a *apiServer) stopChild() {
 
 // notListening is the hint for a server that never accepts on its port.
 func (a *apiServer) notListening() string {
+	if a.front != nil {
+		return fmt.Sprintf("API not listening on :%d (listen on $FLASHPOINT_API_LISTEN; the proxy has :%d)", a.plan.APIListen, a.plan.APIPort)
+	}
 	return fmt.Sprintf("API not listening on :%d (check --api-port)", a.plan.APIPort)
 }
 
-// accepts reports whether something accepts connections on the API port.
+// accepts reports whether the app accepts connections on its port.
 func (a *apiServer) accepts(ctx context.Context) bool {
-	return dialable(ctx, a.dials, a.plan.APIPort)
+	return dialable(ctx, a.dials, a.plan.APIListen)
 }
 
 // waitReady waits for the new server to accept on its port. After
@@ -500,6 +512,7 @@ func (a *apiServer) waitReady(ctx context.Context) bool {
 		if time.Now().After(deadline) {
 			hint := a.notListening()
 			a.log.errorf(event.API, "%s after %s", hint, a.plan.ReadyTimeout)
+			a.front.Offline("flashpoint: " + hint)
 			a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIOffline, false, hint })
 			go a.watchLate(ctx, p)
 			return false
@@ -526,7 +539,8 @@ func (a *apiServer) watchLate(ctx context.Context, p *proc.Proc) {
 			return
 		case <-t.C:
 			if a.accepts(ctx) {
-				a.log.infof(event.API, "now listening on :%d", a.plan.APIPort)
+				a.log.infof(event.API, "now listening on :%d", a.plan.APIListen)
+				a.front.Ready()
 				a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIReady, true, "" })
 				return
 			}
@@ -535,10 +549,14 @@ func (a *apiServer) watchLate(ctx context.Context, p *proc.Proc) {
 }
 
 // goOffline answers on the API port while no server runs, until the next
-// start, which closes it first.
+// start, which closes it first. Behind the proxy, the proxy answers.
 func (a *apiServer) goOffline(text string) {
 	a.off.stop()
 	body := "flashpoint: " + text
+	if a.front != nil {
+		a.front.Offline(body)
+		return
+	}
 	a.off = serveOffline(a.addr(), body)
 }
 

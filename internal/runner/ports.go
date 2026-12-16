@@ -19,8 +19,11 @@ type PortError struct {
 
 func (e *PortError) Error() string {
 	flag := "--api-port"
-	if e.Name == "web" {
+	switch e.Name {
+	case "web":
 		flag = "--web-port"
+	case "API listen":
+		flag = "http.listen_port"
 	}
 	by := ""
 	if e.Holder != "" {
