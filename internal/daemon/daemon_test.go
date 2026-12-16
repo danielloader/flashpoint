@@ -88,7 +88,7 @@ func startDaemon(t *testing.T, state string) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &harness{t: t, state: state, cancel: cancel, done: make(chan struct{})}
 	go func() {
-		New(Options{StateDir: state, Builds: 2, Ports: [2]int{43000, 43099}}).Serve(ctx, ln)
+		New(Options{StateDir: state, Builds: 2, Ports: [2]int{43000, 43099}, CheckEvery: 100 * time.Millisecond}).Serve(ctx, ln)
 		ln.Close()
 		os.Remove(ln.Addr().String())
 		close(h.done)
@@ -321,7 +321,7 @@ func TestHubBacklogAndDrops(t *testing.T) {
 	if e := <-live; e.Line == nil || e.Line.Text != "after" {
 		t.Fatalf("after %+v", e)
 	}
-	h.remove("a")
+	h.remove("a", "")
 	if e := <-live; !e.Gone {
 		t.Fatalf("gone %+v", e)
 	}
@@ -342,5 +342,53 @@ func TestAllocateKeepsNeighboursPorts(t *testing.T) {
 	}
 	if p, _ := d.allocate("w", "ports.dex", prefer); p != 43201 {
 		t.Fatalf("ports.dex lost its port: %d", p)
+	}
+}
+
+// A worktree whose folder is gone (git worktree remove) loses its whole
+// stack without anyone running down.
+func TestRemovedWorktreeLosesItsStack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	h := startDaemon(t, state)
+	root := project(t, src, "doomed")
+	in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "bye")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitReady(in.Name)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	events, err := h.c.Events(ctx, in.Name, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	var gone Event
+	for e := range events {
+		if e.Gone {
+			gone = e
+			break
+		}
+	}
+	if !strings.Contains(gone.Reason, "worktree was removed") {
+		t.Fatalf("gone event %+v", gone)
+	}
+	if list, _ := h.c.List(); len(list) != 0 {
+		t.Fatalf("still registered: %+v", list)
+	}
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", in.APIPort), 200*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("its API still answers")
+	}
+	if b, _ := os.ReadFile(filepath.Join(state, "registry.json")); strings.Contains(string(b), root) {
+		t.Fatalf("still in the registry: %s", b)
 	}
 }

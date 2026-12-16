@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -32,8 +33,21 @@ type services struct {
 type stack struct {
 	project string
 	args    []string // -p … -f … for every command
+	files   []string
 	env     []string
 	names   []string
+}
+
+// base is the start of a compose command: by project and files, or by
+// project alone once the files are gone (a deleted worktree), which compose
+// can still stop and remove through its labels.
+func (st stack) base() []string {
+	for _, f := range st.files {
+		if _, err := os.Stat(f); err != nil {
+			return []string{"compose", "-p", st.project}
+		}
+	}
+	return slices.Clone(st.args)
 }
 
 func newServices(plan *config.Plan, log *logger, base []string) *services {
@@ -52,6 +66,7 @@ func newServices(plan *config.Plan, log *logger, base []string) *services {
 		s.stack = append(s.stack, stack{
 			project: project,
 			args:    args,
+			files:   c.Files,
 			env:     append(slices.Clone(base), expandEnv(c.Env, get)...),
 			names:   c.Services,
 		})
@@ -106,7 +121,7 @@ func (s *services) Stop() {
 	for _, st := range s.stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		s.log.infof(event.System, "compose: stopping project %s", st.project)
-		args := append(slices.Clone(st.args), "stop")
+		args := append(st.base(), "stop")
 		if err := s.run(ctx, st, append(args, st.names...)); err != nil {
 			s.log.errorf(event.System, "compose: stop %s: %v", st.project, err)
 		}
@@ -123,7 +138,7 @@ func (s *services) Purge() error {
 	for _, st := range s.stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		s.log.infof(event.System, "compose: removing project %s and its volumes", st.project)
-		if err := s.run(ctx, st, append(slices.Clone(st.args), "down", "--volumes", "--remove-orphans")); err != nil {
+		if err := s.run(ctx, st, append(st.base(), "down", "--volumes", "--remove-orphans")); err != nil {
 			errs = append(errs, fmt.Errorf("compose project %s: %w", st.project, err))
 		}
 		cancel()
@@ -135,6 +150,9 @@ func (s *services) Purge() error {
 func (s *services) run(ctx context.Context, st stack, args []string) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = s.root
+	if _, err := os.Stat(s.root); err != nil {
+		cmd.Dir = os.TempDir() // the worktree is gone; compose needs some directory
+	}
 	cmd.Env = st.env
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw

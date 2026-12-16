@@ -131,7 +131,8 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr,
+	checkEvery, _ := time.ParseDuration(os.Getenv("FLASHPOINT_WORKTREE_CHECK")) // tests shorten it
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr, CheckEvery: checkEvery,
 		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
@@ -360,6 +361,8 @@ func followLogs(stream, dir string, all, follow bool, n int, stdout, stderr io.W
 		switch {
 		case e.Dropped > 0:
 			fmt.Fprintf(stdout, "%s … %d events dropped (this reader fell behind)\n", e.Worktree, e.Dropped)
+		case e.Gone && e.Reason != "":
+			fmt.Fprintf(stdout, "%s ▸ down: %s\n", e.Worktree, e.Reason)
 		case e.Gone:
 			fmt.Fprintf(stdout, "%s ▸ down\n", e.Worktree)
 		case e.Line != nil && e.Line.Kind != event.Marker && want(e.Line.Source):

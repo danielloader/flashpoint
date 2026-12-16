@@ -15,7 +15,9 @@ type Event struct {
 	Line     *event.Line   `json:"line,omitempty"`
 	Status   *event.Status `json:"status,omitempty"`
 	Gone     bool          `json:"gone,omitempty"`
-	Dropped  int           `json:"dropped,omitempty"`
+	// Reason says why a worktree went, when it wasn't a plain down.
+	Reason  string `json:"reason,omitempty"`
+	Dropped int    `json:"dropped,omitempty"`
 }
 
 // backlogLines is how many lines per worktree a new viewer can catch up on.
@@ -70,8 +72,8 @@ func (h *hub) systemLine(wt, text string) {
 	h.line(wt, event.Line{Time: time.Now(), Source: event.System, Kind: event.Info, Text: text})
 }
 
-// remove forgets a worktree and tells viewers it is gone.
-func (h *hub) remove(wt string) {
+// remove forgets a worktree and tells viewers it is gone, and why.
+func (h *hub) remove(wt, reason string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.status, wt)
@@ -82,7 +84,7 @@ func (h *hub) remove(wt string) {
 			break
 		}
 	}
-	h.publish(Event{Worktree: wt, Gone: true})
+	h.publish(Event{Worktree: wt, Gone: true, Reason: reason})
 }
 
 func (h *hub) touch(wt string) {

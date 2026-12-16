@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // dockerReady skips the test without a Docker engine (CI's macOS runners).
@@ -103,4 +104,56 @@ env = { SVC_PORT = "${FLASHPOINT_PORT_SVC}" }
 		t.Fatalf("after purge: %q", got)
 	}
 	fp(t, state, src, "daemon", "stop")
+}
+
+// A worktree whose folder is removed loses its containers and volumes: the
+// daemon notices and removes the compose project by name, with no file.
+func TestRemovedWorktreeLosesItsContainers(t *testing.T) {
+	dockerReady(t)
+	t.Setenv("FLASHPOINT_WORKTREE_CHECK", "200ms")
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root := autoProject(t, src, "doomed")
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	svcPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	project := fmt.Sprintf("fp-e2e-gone-%d", svcPort)
+	t.Cleanup(func() {
+		exec.Command("docker", "compose", "-p", project, "down", "-v").Run()
+		fp(t, state, src, "daemon", "stop")
+	})
+	os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
+  svc:
+    image: busybox:1.37
+    command: ["sh", "-c", "exec sleep 3600"]
+    volumes: [data:/data]
+volumes:
+  data:
+`), 0o644)
+	cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte(fmt.Sprintf("\n[[compose]]\nfiles = [\"compose.yaml\"]\nproject = %q\n", project))...), 0o644)
+	if code, out := fp(t, state, root, "up", "--wait"); code != 0 {
+		t.Fatalf("up: exit %d: %s", code, out)
+	}
+	volumes := func() string {
+		out, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project="+project).Output()
+		return strings.TrimSpace(string(out))
+	}
+	if containers(t, project) != "svc running" || volumes() == "" {
+		t.Fatalf("before: %q, volumes %q", containers(t, project), volumes())
+	}
+
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for containers(t, project) != "" || volumes() != "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("left behind: containers %q, volumes %q", containers(t, project), volumes())
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if _, out := fp(t, state, src, "ls"); strings.Contains(out, "doomed") {
+		t.Fatalf("still listed:\n%s", out)
+	}
 }

@@ -239,6 +239,9 @@ func (d *dashModel) apply(events []daemon.Event) {
 		switch {
 		case e.Gone:
 			d.remove(e.Worktree)
+			if e.Reason != "" {
+				d.flash = e.Worktree + ": " + e.Reason
+			}
 			delete(lines, e.Worktree)
 		case e.Status != nil:
 			w := d.ensure(e.Worktree)

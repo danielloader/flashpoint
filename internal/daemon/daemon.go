@@ -74,6 +74,10 @@ type Options struct {
 	// Build identifies the daemon's binary (BinaryID), so a client from
 	// another build can say the daemon is stale.
 	Build BuildInfo
+	// CheckEvery is how often the daemon looks for worktrees whose folder
+	// is gone (default 15s); two misses in a row remove the worktree's
+	// whole stack, its containers and volumes included.
+	CheckEvery time.Duration
 	// Ports is the range "auto" ports come from; default 41000-41999. It
 	// sits below the ports the kernel hands out for outgoing connections on
 	// macOS (49152 up), so one of those cannot take a port between the
@@ -177,6 +181,7 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 		}
 	}
 	go d.restore()
+	go d.watchGone(ctx)
 	<-ctx.Done()
 	d.logf("stopping")
 	shut, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -302,7 +307,7 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 		}
 		delete(d.wts, w.Name)
 		d.mu.Unlock()
-		d.stop(w)
+		d.stop(w, "")
 		d.mu.Lock()
 		if r.Name == "" {
 			r.Name = w.Name
@@ -379,7 +384,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 		return w, nil
 	case err := <-errc:
 		cancel()
-		d.hub.remove(name)
+		d.hub.remove(name, "")
 		var pe *runner.PortError
 		if errors.As(err, &pe) {
 			return nil, &UpError{"port", err}
@@ -448,18 +453,20 @@ func (d *Daemon) gate(ctx context.Context, queued func()) (func(), bool) {
 }
 
 // stop ends a worktree's stack and forgets it; call without mu held.
-func (d *Daemon) stop(w *worktree) {
+func (d *Daemon) stop(w *worktree, reason string) {
 	w.cancel()
 	<-w.done
 	d.mu.Lock()
 	d.releasePorts(w.Name)
 	d.mu.Unlock()
-	d.hub.remove(w.Name)
+	d.hub.remove(w.Name, reason)
 }
 
 // Down stops the named worktree's stack and unregisters it. With purge, its
 // compose containers and volumes go too.
-func (d *Daemon) Down(name string, purge bool) error {
+func (d *Daemon) Down(name string, purge bool) error { return d.down(name, purge, "") }
+
+func (d *Daemon) down(name string, purge bool, reason string) error {
 	d.mu.Lock()
 	w := d.wts[name]
 	delete(d.wts, name)
@@ -468,7 +475,7 @@ func (d *Daemon) Down(name string, purge bool) error {
 	if w == nil {
 		return fmt.Errorf("no worktree named %s", name)
 	}
-	d.stop(w)
+	d.stop(w, reason)
 	d.logf("down %s", name)
 	d.save()
 	if purge {
@@ -649,4 +656,50 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
+}
+
+// watchGone removes the whole stack of a worktree whose folder is gone:
+// git worktree remove (or rm -rf) leaves no hook to tell flashpoint, so the
+// daemon looks. A root without its flashpoint.toml on two checks in a row
+// is gone; one miss could be a moment inside a git operation.
+func (d *Daemon) watchGone(ctx context.Context) {
+	every := d.opts.CheckEvery
+	if every <= 0 {
+		every = 15 * time.Second
+	}
+	missed := map[string]int{}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.mu.Lock()
+		roots := map[string]string{}
+		for name, w := range d.wts {
+			roots[name] = w.Root
+		}
+		d.mu.Unlock()
+		for name := range missed {
+			if _, ok := roots[name]; !ok {
+				delete(missed, name)
+			}
+		}
+		for name, root := range roots {
+			if _, err := os.Stat(filepath.Join(root, config.FileName)); err == nil {
+				delete(missed, name)
+				continue
+			}
+			if missed[name]++; missed[name] < 2 {
+				continue
+			}
+			delete(missed, name)
+			d.logf("%s: %s is gone; removing its stack, containers and volumes", name, root)
+			if err := d.down(name, true, "its worktree was removed; flashpoint removed its stack, containers and volumes"); err != nil {
+				d.logf("%s: %v", name, err)
+			}
+		}
+	}
 }
