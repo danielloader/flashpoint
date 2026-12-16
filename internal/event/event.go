@@ -55,10 +55,11 @@ const (
 	APIOffline              // not running, e.g. stopped or not answering
 	APICrashed              // exited on its own
 	APIBuildFailed          // the last build failed
+	APIQueued               // a build is waiting for a free build slot
 )
 
 func (s APIState) String() string {
-	return [...]string{"starting", "building", "ready", "offline", "crashed", "build failed"}[s]
+	return [...]string{"starting", "building", "ready", "offline", "crashed", "build failed", "queued"}[s]
 }
 
 // WebState is the dev server's state.
@@ -74,6 +75,17 @@ const (
 func (s WebState) String() string {
 	return [...]string{"none", "starting", "ready", "down"}[s]
 }
+
+// HTTPState is the HTTP capture proxy's state.
+type HTTPState int
+
+const (
+	HTTPNone HTTPState = iota // no [http] proxy
+	HTTPOff                   // the proxy forwards; nothing is recorded
+	HTTPOn                    // exchanges are recorded
+)
+
+func (s HTTPState) String() string { return [...]string{"none", "off", "on"}[s] }
 
 // Status is a snapshot of both processes.
 type Status struct {
@@ -91,6 +103,9 @@ type Status struct {
 
 	Web       WebState
 	WebDetail string
+
+	// HTTP is whether the capture proxy records exchanges.
+	HTTP HTTPState
 
 	APIURL string
 	WebURL string

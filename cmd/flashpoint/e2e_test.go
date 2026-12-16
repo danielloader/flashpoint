@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 	flashpointBin = filepath.Join(dir, "flashpoint")
 	// Build output goes here, not the user's cache directory.
 	os.Setenv("FLASHPOINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	// Test daemons run no hostname router unless a test asks, so they never
+	// fight a real daemon for its port.
+	os.Setenv("FLASHPOINT_ROUTER_PORT", "0")
 	stubWebBin = filepath.Join(dir, "stubweb")
 	for bin, pkg := range map[string]string{flashpointBin: ".", stubWebBin: "./testdata/stubweb"} {
 		args := append(append([]string{"build"}, buildFlags...), "-o", bin, pkg)
@@ -51,6 +54,9 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
+
+// apiCmds build and run the example server as examples/basic's config does.
+const apiCmds = "build = \"go build -buildvcs=false -ldflags=-w -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\", \"go.mod\"]\n"
 
 // project copies examples/basic's server into a temporary module that builds
 // against this checkout, with the stub in place of Vite.
@@ -67,7 +73,7 @@ func project(t *testing.T, apiPort, webPort int) string {
 		"go.mod":  "module example.com/e2e\n\ngo 1.26.0\n",
 		// The app's own configuration picks its ports (PORT, the stub's
 		// argument); flashpoint is only told them.
-		"flashpoint.toml": "[api]\nport = " + strconv.Itoa(apiPort) + "\nenv = { PORT = \"" + strconv.Itoa(apiPort) + "\" }\n\n[web]\nport = " + strconv.Itoa(webPort) +
+		"flashpoint.toml": "[api]\n" + apiCmds + "port = " + strconv.Itoa(apiPort) + "\nenv = { PORT = \"" + strconv.Itoa(apiPort) + "\" }\n\n[web]\nport = " + strconv.Itoa(webPort) +
 			"\ncommand = \"exec " + stubWebBin + " " + strconv.Itoa(webPort) + "\"\n\n[watch]\ndebounce = \"50ms\"\n",
 	}
 	for name, body := range files {
@@ -571,7 +577,7 @@ func TestDeclaredAPIPort(t *testing.T) {
 	root := project(t, apiPort, webPort)
 	// No api.port in the file: the server listens where its own env says,
 	// and flashpoint is told with --api-port.
-	writeConfig(t, root, "[api]\nenv = { PORT = \"8514\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
+	writeConfig(t, root, "[api]\n"+apiCmds+"env = { PORT = \"8514\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
 	r := start(t, root, "--api-port", "8514")
 	r.wait(t, "api ▸ ready in")
 	if body, err := get("http://127.0.0.1:8514/api/hello"); err != nil || !strings.Contains(body, "Hello") {
@@ -586,7 +592,7 @@ func TestNotListeningHint(t *testing.T) {
 	const apiPort, webPort = 8514, 5514
 	root := project(t, apiPort, webPort)
 	// The server listens on 8512, but flashpoint was told 8514.
-	writeConfig(t, root, "[api]\nport = 8514\nready_timeout = \"1s\"\nenv = { PORT = \"8512\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
+	writeConfig(t, root, "[api]\n"+apiCmds+"port = 8514\nready_timeout = \"1s\"\nenv = { PORT = \"8512\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
 	r := start(t, root)
 	deadline := time.Now().Add(20 * time.Second)
 	for !strings.Contains(r.output(), "API not listening on :8514 (check --api-port)") {
@@ -647,7 +653,7 @@ func TestEnvFileChangeRestartsWithoutBuilding(t *testing.T) {
 	root := project(t, apiPort, webPort)
 	edit(t, root, `"message": message,`, `"message": os.Getenv("GREETING"),`)
 	edit(t, root, `const message = "Hello from Go"`, ``)
-	writeConfig(t, root, "[api]\nport = 8520\nenv_file = [\".env\"]\nenv = { PORT = \"8520\" }\n\n[web]\nport = 5520\ncommand = \"exec "+stubWebBin+" 5520\"\n\n[watch]\ndebounce = \"50ms\"\n")
+	writeConfig(t, root, "env_files = [\".env\"]\n\n[api]\n"+apiCmds+"port = 8520\nenv = { PORT = \"8520\" }\n\n[web]\nport = 5520\ncommand = \"exec "+stubWebBin+" 5520\"\n\n[watch]\ndebounce = \"50ms\"\n")
 	envPath := filepath.Join(root, ".env")
 	os.WriteFile(envPath, []byte("GREETING=first\n"), 0o644)
 	r := start(t, root)
@@ -669,7 +675,61 @@ func TestEnvFileChangeRestartsWithoutBuilding(t *testing.T) {
 	if !strings.Contains(out, ".env changed (GREETING); restarting") || !strings.Contains(out, "(restart only)") {
 		t.Fatal("no env restart in the log")
 	}
+	// Every process of the stack gets the env files: the web server too.
+	if !strings.Contains(out, "web ▸ environment changed (GREETING)") {
+		t.Fatal("the web server did not get the new environment")
+	}
 	if strings.Count(out, "; building") > 0 {
 		t.Fatal("an env change rebuilt the server")
+	}
+}
+
+func TestNoConfigFails(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/x\n\ngo 1.26.0\n"), 0o644)
+	cmd := exec.Command(flashpointBin, "--no-tui")
+	cmd.Dir = root
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != exitError || !strings.Contains(string(out), "no flashpoint.toml in") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+}
+
+func TestIncompleteConfigNamesEveryMissingKey(t *testing.T) {
+	root := project(t, 8514, 5514)
+	writeConfig(t, root, "[api]\nbuild = \"go build -o $OUT .\"\n\n[web]\ndir = \".\"\n")
+	cmd := exec.Command(flashpointBin, "--no-tui")
+	cmd.Dir = root
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != exitUsage {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, key := range []string{"api.run", "api.watch", "api.port", "web.command", "web.port"} {
+		if !strings.Contains(string(out), key) {
+			t.Errorf("no mention of %s in:\n%s", key, out)
+		}
+	}
+}
+
+// Without api.build, a change restarts api.run and builds nothing; here the
+// stub stands in for a server in an interpreted language.
+func TestRunWithoutBuild(t *testing.T) {
+	const apiPort = 8521
+	root := project(t, apiPort, 5521)
+	writeConfig(t, root, "[api]\nport = 8521\nrun = \"exec "+stubWebBin+" 8521\"\nwatch = [\"app/*.txt\"]\n\n[watch]\ndebounce = \"50ms\"\n")
+	os.MkdirAll(filepath.Join(root, "app"), 0o755)
+	r := start(t, root)
+	r.wait(t, "api ▸ ready in")
+	os.WriteFile(filepath.Join(root, "app", "main.txt"), []byte("v2"), 0o644)
+	r.wait(t, "api ▸ ready in")
+	out := r.output()
+	if !strings.Contains(out, "app/main.txt changed; restarting") || !strings.Contains(out, "(restart only)") {
+		t.Fatalf("no restart-only cycle:\n%s", out)
+	}
+	if strings.Contains(out, "building") {
+		t.Fatal("built without api.build")
+	}
+	if strings.Count(out, "stub child") < 2 {
+		t.Fatal("the server did not restart")
 	}
 }

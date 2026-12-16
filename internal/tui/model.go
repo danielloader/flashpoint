@@ -71,6 +71,7 @@ type model struct {
 	status   event.Status
 	webShown bool // a web app exists, so the Web tab means something
 	help     bool
+	attached bool // inside dash: q detaches and esc goes back
 	mouse    bool
 	quitting bool
 	err      error

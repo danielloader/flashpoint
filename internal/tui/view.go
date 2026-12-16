@@ -206,6 +206,8 @@ func (m *model) apiState() (lipgloss.Style, string) {
 		return lipgloss.NewStyle().Foreground(amber), "starting"
 	case event.APIBuilding:
 		return lipgloss.NewStyle().Foreground(amber), "building " + elapsed(m.now.Sub(m.since))
+	case event.APIQueued:
+		return lipgloss.NewStyle().Foreground(amber), "queued"
 	case event.APIReady:
 		return lipgloss.NewStyle().Foreground(green), "ready"
 	case event.APIBuildFailed:
@@ -251,6 +253,9 @@ func (m *model) hintRow() string {
 		return " " + sRed.Render("✗ "+ansi.Truncate(m.status.WebDetail, max(10, m.width-4), "…"))
 	}
 	keys := []string{"r rebuild", "o open", "/ filter", "c clear", "tab switch", "? help", "q quit"}
+	if m.attached {
+		keys = []string{"esc back", "r rebuild", "4 http", "o open", "/ filter", "tab switch", "[ ] worktree", "? help", "q detach"}
+	}
 	for i, k := range keys {
 		key, rest, _ := strings.Cut(k, " ")
 		keys[i] = sKey.Render(key) + sDim.Render(" "+rest)
@@ -271,6 +276,10 @@ func (m *model) helpRows() []string {
 		{"o  O", "open the web app; open the API"},
 		{"m", "mouse capture on/off (off lets the terminal select text)"},
 		{"q  ctrl+c", "stop everything and quit"},
+	}
+	if m.attached {
+		keys[len(keys)-1] = [2]string{"q  ctrl+c", "detach; the stacks keep running"}
+		keys = append([][2]string{{"esc", "back to every worktree"}, {"[  ]", "previous and next worktree"}, {"4", "HTTP: this worktree's captured requests"}}, keys...)
 	}
 	var b strings.Builder
 	b.WriteString(sKey.Render("flashpoint "+m.version) + "\n\n")

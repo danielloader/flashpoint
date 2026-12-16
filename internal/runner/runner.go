@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -36,11 +37,38 @@ type Options struct {
 	// Color asks children for coloured output (FORCE_COLOR) though their
 	// stdout is a pipe.
 	Color bool
+	// Env is the environment the project runs in: the base for both
+	// children and the build command, and what ${VAR} in the config expands
+	// against. nil means this process's own environment. A daemon
+	// running several worktrees passes each one the environment of the
+	// shell that registered it.
+	Env []string
+	// NoSignals leaves SIGUSR1 and SIGUSR2 alone. A process running several
+	// projects cannot tell which one a signal means; the control socket can.
+	NoSignals bool
+	// Name is the worktree's name, exported as $FLASHPOINT_NAME and the
+	// default compose project; default the project directory's name.
+	Name string
+	// RouterPort is the daemon's hostname router, when it runs one: the
+	// worktree's URLs are then http://<name>.localhost:<port> and the like.
+	RouterPort int
+	// OnStart is called once the ports are free and the control socket is
+	// open, so a caller can tell a project that started from one that
+	// failed to (Run returns early with the error).
+	OnStart func()
+	// BuildGate, when set, is called before each build and returns once the
+	// build may run. It calls queued first if the build has to wait. ok is
+	// false when ctx ended while waiting; otherwise release ends the build.
+	BuildGate func(ctx context.Context, queued func()) (release func(), ok bool)
 }
 
 // Run supervises the project until ctx ends. It returns an error only for a
 // failure to start, such as a port already in use (a *PortError).
 func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Control, opts Options) error {
+	base, err := projectEnv(plan, opts)
+	if err != nil {
+		return err
+	}
 	tee, err := logfile.New(logfile.Options{
 		Paths:      plan.Logs.Paths,
 		Timestamps: plan.Logs.Timestamps,
@@ -53,13 +81,15 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	defer tee.Close()
 	log := &logger{sink: multi{sink, tee}}
 	tee.SetWarn(func(err error) { log.errorf(event.System, "%v; carrying on without it", err) })
+	log.infof(event.System, "config %s", plan.ConfigFile)
 	for _, name := range logfile.Streams {
 		if p := plan.Logs.Paths[name]; p != "" {
 			log.infof(event.System, "%s log: %s", name, rel(plan.Root, p))
 		}
 	}
 	log.update(func(s *event.Status) {
-		s.API, s.APIURL, s.WebURL = event.APIStarting, plan.APIDisplayURL(), plan.WebURL()
+		u := plan.URLs(worktreeName(plan, opts), opts.RouterPort)
+		s.API, s.APIURL, s.WebURL = event.APIStarting, u.API, u.Web
 		if plan.Web != nil {
 			s.Web = event.WebStarting
 		}
@@ -70,32 +100,30 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			return err
 		}
 	}
-	ctlr, err := openControl(plan.Root)
+	ctlr, err := openControl(plan.Root, !opts.NoSignals)
 	if err != nil {
 		return err
 	}
 	defer ctlr.close()
 	var (
 		w      *watch.Watcher
-		set    *watch.Set
-		relist = func() error { return nil }
+		rescan = func() {}
 	)
 	if plan.Watch {
-		w, set, err = watch.New(watch.Options{
-			Root:       plan.Root,
-			Main:       plan.Main,
-			BuildFlags: plan.BuildFlags,
-			Include:    append(slices.Clone(plan.Include), envPatterns(plan)...),
-			Exclude:    append([]string{".flashpoint/**"}, plan.Exclude...),
-			Debounce:   plan.Debounce,
-			OnError:    func(err error) { log.errorf(event.System, "watch: %v", err) },
+		var dirs int
+		w, dirs, err = watch.New(watch.Options{
+			Root:     plan.Root,
+			Include:  append(slices.Clone(plan.Include), envPatterns(plan)...),
+			Exclude:  append([]string{".flashpoint/**"}, plan.Exclude...),
+			Debounce: plan.Debounce,
+			OnError:  func(err error) { log.errorf(event.System, "watch: %v", err) },
 		})
 		if err != nil {
 			return err
 		}
 		defer w.Close()
-		relist = func() error { _, err := w.Relist(); return err }
-		log.infof(event.API, "watching %d packages of %s in %d directories", set.Packages, plan.Main, len(set.Dirs))
+		rescan = func() { w.Rescan() }
+		log.infof(event.API, "watching %s in %d directories", strings.Join(plan.Include, ", "), dirs)
 	}
 	log.update(func(s *event.Status) { s.Watching = plan.Watch })
 
@@ -107,7 +135,12 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	api := &apiServer{
 		plan:   plan,
 		log:    log,
-		bin:    filepath.Join(state, binName(plan)),
+		bin:    filepath.Join(state, "api"),
+		svc:    newServices(plan, log, base),
+		gate:   opts.BuildGate,
+		base:   base,
+		shell:  shellEnv(opts),
+		vars:   flashpointVars(plan, opts),
 		exited: make(chan *proc.Proc, 4),
 		tail:   &tail{},
 		dials:  &apiDials,
@@ -116,8 +149,21 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if err := checkFree("API", plan.APIPort); err != nil {
 		return err
 	}
-	if api.env, err = apiEnv(plan); err != nil {
+	api.env = apiEnv(plan, base)
+	front, stopFront, err := startFront(plan, log)
+	if err != nil {
 		return err
+	}
+	defer stopFront()
+	if front != nil {
+		api.front = front
+		ctlr.http = front.Handler(plan.APIPort, captureToggled(log))
+		log.update(func(s *event.Status) {
+			s.HTTP = event.HTTPOff
+			if front.Capturing() {
+				s.HTTP = event.HTTPOn
+			}
+		})
 	}
 	for _, name := range plan.EnvFiles {
 		api.envFiles = append(api.envFiles, rel(plan.Root, name))
@@ -125,13 +171,27 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 
 	var web *webServer
 	if plan.Web != nil {
-		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, opts.Color), dials: &webDials}
-		if _, err := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); err != nil && plan.Web.PackageManager != "" {
-			log.errorf(event.Web, "no node_modules in %s; run %s install", rel(plan.Root, plan.Web.Dir), plan.Web.PackageManager)
+		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, base, opts.Color), dials: &webDials}
+		_, pkg := os.Stat(filepath.Join(plan.Web.Dir, "package.json"))
+		if _, mods := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); pkg == nil && mods != nil {
+			log.errorf(event.Web, "no node_modules in %s; install its dependencies first", rel(plan.Root, plan.Web.Dir))
 		}
 		web.start(ctx)
+		// An env file change reaches the web server too: it restarts when
+		// its environment changed.
+		api.onBase = func(base []string) {
+			env := webEnv(plan, base, opts.Color)
+			if changed := envDiff(web.environ(), env); len(changed) > 0 {
+				log.infof(event.Web, "environment changed (%s)", strings.Join(changed, ", "))
+				web.setEnv(env)
+				go web.restart(ctx)
+			}
+		}
 	}
 
+	// The containers start while the first build runs; the API's first
+	// start waits for them.
+	go api.svc.Up(ctx)
 	q := newQueue()
 	q.push(trigger{force: true})
 	if w != nil {
@@ -173,13 +233,20 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			}
 		}
 	}()
+	if opts.OnStart != nil {
+		opts.OnStart()
+	}
 	ctlr.serve(ctx, func() event.Status {
 		s := log.status()
 		s.ProbeDials = apiDials.n.Load() + webDials.n.Load()
 		return s
 	}, tee)
 	if !plan.Watch {
-		log.infof(event.API, "file watching is off; reload with: kill -USR1 %d, or flashpoint reload", os.Getpid())
+		if opts.NoSignals {
+			log.infof(event.API, "file watching is off; reload with: flashpoint reload")
+		} else {
+			log.infof(event.API, "file watching is off; reload with: kill -USR1 %d, or flashpoint reload", os.Getpid())
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -189,8 +256,9 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			web.stop()
 		})
 	}
-	api.loop(ctx, q, relist)
+	api.loop(ctx, q, rescan)
 	wg.Wait()
+	api.svc.Stop()
 	log.update(func(s *event.Status) {
 		s.API, s.Serving = event.APIOffline, false
 		if s.Web != event.WebNone {
@@ -198,6 +266,104 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		}
 	})
 	return nil
+}
+
+// projectEnv is the environment the project runs in, plus flashpoint's
+// variables: the ports, for the config to pass on (PORT =
+// "${FLASHPOINT_API_PORT}"; flashpoint does not set the app's port itself),
+// and the worktree's name.
+func projectEnv(plan *config.Plan, opts Options) ([]string, error) {
+	files, err := envFiles(plan)
+	if err != nil {
+		return nil, err
+	}
+	return layer(shellEnv(opts), files, flashpointVars(plan, opts)), nil
+}
+
+// layer joins environments; a later entry wins, as for exec.
+func layer(envs ...[]string) []string {
+	var out []string
+	for _, e := range envs {
+		out = append(out, e...)
+	}
+	return out
+}
+
+// shellEnv is what passes from the shell: only what tools need to run (see
+// config.Passes). The stack's values come from its env files and config.
+func shellEnv(opts Options) []string {
+	if opts.Env == nil {
+		return config.Passthrough(os.Environ())
+	}
+	return config.Passthrough(opts.Env)
+}
+
+// envFiles reads the env files in order; a missing one is skipped.
+func envFiles(plan *config.Plan) ([]string, error) {
+	var env []string
+	for _, name := range plan.EnvFiles {
+		b, err := os.ReadFile(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		m, err := godotenv.UnmarshalBytes(b)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rel(plan.Root, name), err)
+		}
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			env = append(env, k+"="+m[k])
+		}
+	}
+	return env, nil
+}
+
+// flashpointVars are flashpoint's own variables, which no env file can
+// override.
+func flashpointVars(plan *config.Plan, opts Options) []string {
+	var base []string
+	// With the HTTP proxy on, the proxy holds the API port and the app
+	// listens on FLASHPOINT_API_LISTEN; without it the two are the same.
+	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort), "FLASHPOINT_API_LISTEN="+strconv.Itoa(plan.APIListen))
+	if plan.Web != nil {
+		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
+	}
+	for _, name := range slices.Sorted(maps.Keys(plan.Ports)) {
+		base = append(base, config.PortVar(name)+"="+strconv.Itoa(plan.Ports[name]))
+	}
+	name := worktreeName(plan, opts)
+	// Where browsers and people reach each server: the router's hostnames
+	// under the daemon, localhost ports otherwise. A config uses these for
+	// the app's public URLs (PUBLIC_URL = "${FLASHPOINT_WEB_URL}").
+	u := plan.URLs(name, opts.RouterPort)
+	base = append(base, "FLASHPOINT_API_URL="+u.API)
+	if u.Web != "" {
+		base = append(base, "FLASHPOINT_WEB_URL="+u.Web)
+	}
+	for _, n := range slices.Sorted(maps.Keys(u.Ports)) {
+		base = append(base, config.URLVar(n)+"="+u.Ports[n])
+	}
+	return append(base, "FLASHPOINT_NAME="+name)
+}
+
+func worktreeName(plan *config.Plan, opts Options) string {
+	if opts.Name != "" {
+		return opts.Name
+	}
+	return config.Name(plan.Root)
+}
+
+// Purge removes the project's compose containers and volumes. Call it once
+// the project has stopped.
+func Purge(plan *config.Plan, sink event.Sink, opts Options) error {
+	env, err := projectEnv(plan, opts)
+	if err != nil {
+		// Purging needs no values; the files' error stays theirs.
+		env = layer(shellEnv(opts), flashpointVars(plan, opts))
+	}
+	return newServices(plan, &logger{sink: sink}, env).Purge()
 }
 
 // multi sends events to several sinks.
@@ -215,30 +381,11 @@ func (m multi) Status(st event.Status) {
 	}
 }
 
-// apiEnv is the environment the server would have without flashpoint, then
-// the api.env_file files in order, then api.env from the config. A missing
-// env file is skipped. flashpoint sets no ports or URLs: the app keeps its
-// own configuration.
-func apiEnv(plan *config.Plan) ([]string, error) {
-	env := os.Environ()
-	for _, name := range plan.EnvFiles {
-		b, err := os.ReadFile(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		m, err := godotenv.UnmarshalBytes(b)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", rel(plan.Root, name), err)
-		}
-		for _, k := range slices.Sorted(maps.Keys(m)) {
-			env = append(env, k+"="+m[k])
-		}
-	}
-	vars := envMap(env)
-	return append(env, expandEnv(plan.Env, func(k string) string { return vars[k] })...), nil
+// apiEnv is the API's environment: the stack's (base), then api.env, which
+// expands ${VAR} against it.
+func apiEnv(plan *config.Plan, base []string) []string {
+	vars := envMap(base)
+	return append(slices.Clone(base), expandEnv(plan.Env, func(k string) string { return vars[k] })...)
 }
 
 // envMap resolves an environment list; a later entry wins, as for exec.
@@ -269,14 +416,18 @@ func envDiff(a, b []string) []string {
 	return out
 }
 
-func webEnv(plan *config.Plan, color bool) []string {
-	env := append(os.Environ(), expandEnv(plan.Web.Env, os.Getenv)...)
+func webEnv(plan *config.Plan, base []string, color bool) []string {
+	vars := envMap(base)
+	env := append(slices.Clone(base), expandEnv(plan.Web.Env, func(k string) string { return vars[k] })...)
 	if color {
 		// The dev server's stdout is a pipe; keep its colours for the TUI.
 		env = append(env, "FORCE_COLOR=1")
 	}
 	return env
 }
+
+// ExpandEnv is expandEnv for callers outside the runner.
+func ExpandEnv(kvs []string, getenv func(string) string) []string { return expandEnv(kvs, getenv) }
 
 // expandEnv expands $VAR, ${VAR} and ${VAR:-default} in each KEY=value
 // against the caller's environment, so a config value can be a default
@@ -322,14 +473,6 @@ func envPatterns(plan *config.Plan) []string {
 		out = append(out, filepath.ToSlash(rel(plan.Root, name)))
 	}
 	return out
-}
-
-func binName(plan *config.Plan) string {
-	name := filepath.Base(filepath.Join(plan.Root, plan.Main))
-	if name == "." || name == "/" {
-		name = "server"
-	}
-	return name
 }
 
 func rel(root, p string) string {

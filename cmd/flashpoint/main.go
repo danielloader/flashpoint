@@ -44,14 +44,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == proc.ShimArg {
 		os.Exit(proc.RunShim(os.Args[2:]))
 	}
-	if len(os.Args) > 1 && os.Args[1] == "reload" {
-		os.Exit(reload(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "logs" {
-		os.Exit(logs(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "status" {
-		os.Exit(status(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 {
+		if cmd, ok := subcommands[os.Args[1]]; ok {
+			os.Exit(cmd(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -65,10 +61,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		noTUI    = fs.Bool("no-tui", false, "print labelled lines instead of the TUI (the default when not on a terminal or under CI)")
 		showVers = fs.Bool("version", false, "print the version and exit")
 	)
-	fs.StringVar(&o.Main, "main", "", "the main `package` to build, e.g. ./cmd/server")
-	fs.Func("api-port", "the `port` your Go server listens on (default 8080)", portFlag(&o.APIPort))
-	fs.Func("web-port", "the `port` your Vite dev server listens on (default 5173)", portFlag(&o.WebPort))
-	fs.StringVar(&o.WebDir, "web-dir", "", "the Vite app's `dir` (default: found by its vite.config)")
+	fs.Func("api-port", "the `port` your API server listens on (overrides api.port)", portFlag(&o.APIPort))
+	fs.Func("web-port", "the `port` your web dev server listens on (overrides web.port)", portFlag(&o.WebPort))
 	fs.BoolVar(&o.NoWeb, "no-web", false, "run the API only")
 	fs.StringVar(&o.Logs.Dir, "log-dir", "", "write api.log, web.log, flashpoint.log and all.log in `dir` (agents: .flashpoint/logs)")
 	fs.StringVar(&o.Logs.API, "log-api", "", "tee the API's output to `path`")
@@ -84,19 +78,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	})
 	watchFiles := fs.Bool("watch", true, "rebuild on file changes; with --watch=false, only on SIGUSR1 or `flashpoint reload`")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, `flashpoint: hot reload for a Go HTTP server and a Vite app.
+		fmt.Fprintf(stderr, `flashpoint: hot reload for an API server and a web dev server.
 
 Usage:
   flashpoint [flags] [-- server args]
   flashpoint reload [--wait] [--timeout 60s]   rebuild the running instance
   flashpoint logs api|web|flashpoint|all [-n 100] [--since-build]
   flashpoint status [--json]
+  flashpoint http [on|off|status|show id] [--failed] [--since-build] [-f]
+                                               the API's captured requests ([http] proxy = true)
+
+  flashpoint up [--name n] [--wait]            run this worktree under the daemon
+  flashpoint down [name...] [--all]            stop worktrees under the daemon
+  flashpoint ls [--json]                       list the daemon's worktrees
+  flashpoint logs [stream] --all [-f]          every worktree's logs, labelled
+  flashpoint dash [name]                       the dashboard (q detaches)
+  flashpoint daemon [stop]                     run the daemon, or stop it
+  flashpoint test [-- command]                 run the tests once a test slot is free
 
 Flags:
 `)
 		fs.PrintDefaults()
 		fmt.Fprintf(stderr, `
-Configuration lives in an optional %s at the project root.
+Configuration lives in %s at the project root.
 Docs: https://github.com/danielloader/flashpoint
 `, config.FileName)
 	}
@@ -137,13 +141,13 @@ Docs: https://github.com/danielloader/flashpoint
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
-	file, _, err := config.Load(root)
+	file, err := config.Load(root)
 	if err != nil {
 		return fail(stderr, exitUsage, err)
 	}
 	plan, err := config.Resolve(root, file, o)
 	if err != nil {
-		return fail(stderr, exitError, err)
+		return fail(stderr, exitUsage, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -274,8 +278,10 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("C", ".", "the project, as for flashpoint")
 	n := fs.Int("n", 100, "lines to print; 0 prints all that are kept")
 	since := fs.Bool("since-build", false, "only lines since the last build started")
+	all := fs.Bool("all", false, "every worktree the daemon runs, labelled (needs flashpoint up)")
+	follow := fs.Bool("f", false, "keep printing new lines (needs flashpoint up)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n       flashpoint logs [api|web|flashpoint|all] [--all] [-f] [-n 100]\n\n")
 		fs.PrintDefaults()
 	}
 	// The stream may come before or after the flags.
@@ -291,6 +297,16 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	}
 	if stream == "" && fs.NArg() > 0 {
 		stream = fs.Arg(0)
+	}
+	if *all || *follow {
+		if *since {
+			return fail(stderr, exitUsage, errors.New("--since-build does not combine with --all or -f"))
+		}
+		n := *n
+		if n == 0 {
+			n = -1
+		}
+		return followLogs(stream, *dir, *all, *follow, n, stdout, stderr)
 	}
 	if stream == "" {
 		fs.Usage()
@@ -322,8 +338,19 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+type command func(args []string, stdout, stderr io.Writer) int
+
+var subcommands map[string]command
+
+func init() {
+	subcommands = map[string]command{
+		"reload": reload, "logs": logs, "status": status,
+		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
+	}
+}
+
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status"}
+var commands = []string{"reload", "logs", "status", "http", "up", "down", "ls", "dash", "daemon", "test"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {

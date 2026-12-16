@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,73 +43,22 @@ func TestBase(t *testing.T) {
 	}
 }
 
-const listed = `
-{"ImportPath":"fmt","Dir":"/go/src/fmt","Standard":true,"GoFiles":["print.go"]}
-{"ImportPath":"github.com/x/dep","Dir":"/mod/github.com/x/dep@v1.0.0","Module":{"Path":"github.com/x/dep","Version":"v1.0.0","Dir":"/mod/github.com/x/dep@v1.0.0"},"GoFiles":["dep.go"]}
-{"ImportPath":"github.com/x/patched","Dir":"/src/patched","Module":{"Path":"github.com/x/patched","Version":"v1.2.0","Replace":{"Path":"../patched","Dir":"/src/patched","GoMod":"/src/patched/go.mod"}},"GoFiles":["p.go"]}
-{"ImportPath":"example.com/app/internal/web","Dir":"/src/app/internal/web","Module":{"Path":"example.com/app","Main":true,"Dir":"/src/app","GoMod":"/src/app/go.mod"},"GoFiles":["web.go"],"EmbedFiles":["static/index.html"]}
-{"ImportPath":"example.com/app","Dir":"/src/app","Module":{"Path":"example.com/app","Main":true,"Dir":"/src/app","GoMod":"/src/app/go.mod"},"GoFiles":["main.go"]}
-`
-
-func TestParseKeepsOnlyLocalModules(t *testing.T) {
-	s, err := parse(strings.NewReader(listed), "/src/app")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range []string{
-		"/src/app/main.go",
-		"/src/app/internal/web/web.go",
-		"/src/app/internal/web/static/index.html",
-		"/src/app/go.mod",
-		"/src/app/go.sum",
-		"/src/patched/p.go",
-		"/src/patched/go.mod",
-	} {
-		if !s.Files[f] {
-			t.Errorf("missing %s", f)
-		}
-	}
-	for _, f := range []string{"/go/src/fmt/print.go", "/mod/github.com/x/dep@v1.0.0/dep.go"} {
-		if s.Files[f] {
-			t.Errorf("should not watch %s", f)
-		}
-	}
-	if !s.Dirs["/src/app/internal/web/static"] {
-		t.Error("embed dir not watched")
-	}
-	if s.Packages != 3 {
-		t.Errorf("packages = %d", s.Packages)
-	}
-	if !s.Imports["github.com/x/dep"] {
-		t.Error("imports should list every package")
-	}
-}
-
 func TestRelevant(t *testing.T) {
-	s, _ := parse(strings.NewReader(listed), "/src/app")
-	opts := Options{Root: "/src/app", Include: []string{"config/**/*.yaml"}, Exclude: []string{"internal/web/static/**"}}
+	opts := Options{Root: "/src/app", Include: []string{"**/*.go", "go.mod", "config/**/*.yaml"}, Exclude: []string{"internal/gen/**", "**/*_test.go"}}
 	cases := map[string]bool{
-		"/src/app/main.go":                        true,
-		"/src/app/new.go":                         true, // a new file in a package
-		"/src/app/main_test.go":                   false,
-		"/src/app/.!1234!main.go":                 false, // sed -i's temp file
-		"/src/app/_scratch.go":                    false,
-		"/src/app/README.md":                      false,
-		"/src/app/config/dev/app.yaml":            true,
-		"/src/app/internal/web/static/index.html": false, // excluded
-		"/src/app/web/src/App.tsx":                false,
+		"/src/app/main.go":             true,
+		"/src/app/internal/x/new.go":   true,
+		"/src/app/go.mod":              true,
+		"/src/app/main_test.go":        false, // excluded
+		"/src/app/internal/gen/api.go": false, // excluded
+		"/src/app/README.md":           false,
+		"/src/app/config/dev/app.yaml": true,
+		"/src/app/web/src/App.tsx":     false,
 	}
 	for name, want := range cases {
-		if got := relevant(s, opts, name); got != want {
+		if got := relevant(opts, name); got != want {
 			t.Errorf("relevant(%s) = %v", name, got)
 		}
-	}
-}
-
-func TestListFlags(t *testing.T) {
-	got := listFlags([]string{"-tags=dev", "-ldflags", "-X a=b", "-mod", "vendor", "-race"})
-	if want := []string{"-tags=dev", "-mod", "vendor"}; !slices.Equal(got, want) {
-		t.Fatalf("got %q", got)
 	}
 }
 
@@ -180,17 +128,21 @@ func write(t *testing.T, path, body string) {
 
 func TestWatcherEndToEnd(t *testing.T) {
 	root, _ := filepath.EvalSymlinks(t.TempDir())
-	write(t, filepath.Join(root, "go.mod"), "module example.com/w\n\ngo 1.26\n")
-	write(t, filepath.Join(root, "main.go"), "package main\n\nimport _ \"example.com/w/lib\"\n\nfunc main() {}\n")
+	write(t, filepath.Join(root, "main.go"), "package main\n")
 	write(t, filepath.Join(root, "lib", "lib.go"), "package lib\n")
-	write(t, filepath.Join(root, "other", "other.go"), "package other\n")
-	w, set, err := New(Options{Root: root, Main: ".", Debounce: 30 * time.Millisecond})
+	write(t, filepath.Join(root, "node_modules", "x", "x.go"), "package x\n")
+	w, dirs, err := New(Options{
+		Root:     root,
+		Include:  []string{"**/*.go"},
+		Exclude:  []string{"**/*_test.go"},
+		Debounce: 30 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if set.Packages != 2 {
-		t.Fatalf("packages = %d", set.Packages)
+	if dirs != 2 {
+		t.Fatalf("watching %d directories, want the root and lib/", dirs)
 	}
 	expect := func(want ...string) {
 		t.Helper()
@@ -211,9 +163,12 @@ func TestWatcherEndToEnd(t *testing.T) {
 	write(t, filepath.Join(root, "lib", "lib.go"), "package lib\n\nvar X = 1\n")
 	expect("lib/lib.go")
 	write(t, filepath.Join(root, "lib", "lib_test.go"), "package lib\n")
-	write(t, filepath.Join(root, "other", "other.go"), "package other\n\nvar Y = 1\n")
+	write(t, filepath.Join(root, "node_modules", "x", "x.go"), "package x\n\nvar Y = 1\n")
 	write(t, filepath.Join(root, "notes.txt"), "x")
 	expect()
-	write(t, filepath.Join(root, "lib", "more.go"), "package lib\n")
-	expect("lib/more.go")
+	// A directory created after the start is watched once it appears.
+	os.Mkdir(filepath.Join(root, "fresh"), 0o755)
+	time.Sleep(100 * time.Millisecond)
+	write(t, filepath.Join(root, "fresh", "f.go"), "package fresh\n")
+	expect("fresh/f.go")
 }

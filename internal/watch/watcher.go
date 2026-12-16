@@ -1,3 +1,4 @@
+// Package watch reports saves to the files that match the config's globs.
 package watch
 
 import (
@@ -13,13 +14,11 @@ import (
 
 // Options configure a Watcher.
 type Options struct {
-	Root       string
-	Main       string
-	BuildFlags []string
-	Include    []string // extra globs, relative to Root
-	Exclude    []string // globs never to rebuild for
-	Debounce   time.Duration
-	OnError    func(error)
+	Root     string
+	Include  []string // globs relative to Root whose changes count
+	Exclude  []string // globs never to count, even when Include matches
+	Debounce time.Duration
+	OnError  func(error)
 }
 
 // Watcher sends a batch of changed files on Changes after each quiet spell.
@@ -30,58 +29,44 @@ type Watcher struct {
 	fs     *fsnotify.Watcher
 	events chan string
 
-	mu  sync.Mutex
-	set *Set
+	mu   sync.Mutex
+	dirs map[string]bool
 }
 
-// New lists the build and starts watching it.
-func New(opts Options) (*Watcher, *Set, error) {
+// New starts watching every directory an Include pattern can match in. It
+// returns the number of directories watched.
+func New(opts Options) (*Watcher, int, error) {
 	fw, err := fsnotify.NewWatcher()
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	if opts.OnError == nil {
 		opts.OnError = func(error) {}
 	}
-	w := &Watcher{opts: opts, fs: fw, events: make(chan string, 256)}
-	set, err := w.Relist()
-	if err != nil {
-		fw.Close()
-		return nil, nil, err
-	}
+	w := &Watcher{opts: opts, fs: fw, events: make(chan string, 256), dirs: map[string]bool{}}
+	n := w.Rescan()
 	w.Changes = Debounce(w.events, opts.Debounce)
 	go w.run()
-	return w, set, nil
+	return w, n, nil
 }
 
-// Relist asks go list again, after a build, so a new import or go:embed is
-// watched from then on. A directory that dropped out stays watched; it costs
-// nothing but a few file descriptors.
-func (w *Watcher) Relist() (*Set, error) {
-	set, err := List(w.opts.Root, w.opts.Main, w.opts.BuildFlags)
-	if err != nil {
-		return nil, err
-	}
+// Rescan walks the patterns again, so a directory created or recreated
+// since (a branch switch does both) is watched. It returns the number of
+// directories watched.
+func (w *Watcher) Rescan() int {
 	for _, pattern := range w.opts.Include {
-		w.globDirs(set, pattern)
-	}
-	for d := range set.Dirs {
-		// A no-op for a directory already watched; re-adding covers one that
-		// was removed and recreated, as a branch switch does.
-		if err := w.fs.Add(d); err != nil && !os.IsNotExist(err) {
-			w.opts.OnError(err)
-		}
+		w.addTree(filepath.Join(w.opts.Root, filepath.FromSlash(base(pattern))), pattern)
 	}
 	w.mu.Lock()
-	w.set = set
-	w.mu.Unlock()
-	return set, nil
+	defer w.mu.Unlock()
+	return len(w.dirs)
 }
 
-// globDirs adds every directory an include pattern could match in.
-func (w *Watcher) globDirs(set *Set, pattern string) {
-	start := filepath.Join(w.opts.Root, filepath.FromSlash(base(pattern)))
+// addTree watches start and, as far as pattern can reach, the directories
+// below it.
+func (w *Watcher) addTree(start, pattern string) {
 	recursive := strings.Contains(pattern, "**")
+	depth := strings.Count(pattern, "/")
 	filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
@@ -89,20 +74,49 @@ func (w *Watcher) globDirs(set *Set, pattern string) {
 		if p != start && skipDir(d.Name()) {
 			return filepath.SkipDir
 		}
-		set.Dirs[p] = true
-		if !recursive && p != start {
+		if m := rel(w.opts.Root, p); p != w.opts.Root && w.excluded(m+"/") {
+			return filepath.SkipDir
+		}
+		w.add(p)
+		if !recursive && p != start && strings.Count(rel(w.opts.Root, p), "/")+1 >= depth {
 			// One level of wildcard directories is enough for a/*/b-style
 			// patterns; deeper needs "**".
-			if strings.Count(rel(w.opts.Root, p), "/")+1 >= strings.Count(pattern, "/") {
-				return filepath.SkipDir
-			}
+			return filepath.SkipDir
 		}
 		return nil
 	})
 }
 
+func (w *Watcher) add(dir string) {
+	// Re-adding is a no-op for a directory already watched, and covers one
+	// that was removed and recreated.
+	if err := w.fs.Add(dir); err != nil {
+		if !os.IsNotExist(err) {
+			w.opts.OnError(err)
+		}
+		return
+	}
+	w.mu.Lock()
+	w.dirs[dir] = true
+	w.mu.Unlock()
+}
+
+// created watches a new directory if a pattern can match under it.
+func (w *Watcher) created(dir string) {
+	if skipDir(filepath.Base(dir)) {
+		return
+	}
+	r := rel(w.opts.Root, dir)
+	for _, pattern := range w.opts.Include {
+		b := base(pattern)
+		if b == "" || r == b || strings.HasPrefix(r, b+"/") {
+			w.addTree(dir, pattern)
+		}
+	}
+}
+
 func skipDir(name string) bool {
-	return name == "node_modules" || name == "vendor" || strings.HasPrefix(name, ".")
+	return name == "node_modules" || strings.HasPrefix(name, ".")
 }
 
 func rel(root, p string) string {
@@ -113,28 +127,34 @@ func rel(root, p string) string {
 	return filepath.ToSlash(r)
 }
 
-// Relevant reports whether a change to name should trigger a build.
-func (w *Watcher) Relevant(name string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return relevant(w.set, w.opts, name)
+// excluded reports whether an Exclude pattern matches name; a name ending in
+// "/" is a directory, excluded when a "dir/**" pattern covers it.
+func (w *Watcher) excluded(name string) bool {
+	for _, p := range w.opts.Exclude {
+		if strings.HasSuffix(name, "/") {
+			if strings.HasSuffix(p, "/**") && Match(strings.TrimSuffix(p, "/**"), strings.TrimSuffix(name, "/")) {
+				return true
+			}
+			continue
+		}
+		if Match(p, name) {
+			return true
+		}
+	}
+	return false
 }
 
-func relevant(set *Set, opts Options, name string) bool {
+// Relevant reports whether a change to name should trigger a build.
+func (w *Watcher) Relevant(name string) bool {
+	return relevant(w.opts, name)
+}
+
+func relevant(opts Options, name string) bool {
 	r := rel(opts.Root, name)
 	for _, p := range opts.Exclude {
 		if Match(p, r) {
 			return false
 		}
-	}
-	if set.Files[name] {
-		return true
-	}
-	// A new source file, unless it is one go build ignores: tests, and names
-	// starting with "." or "_" (which also covers most editors' temp files).
-	if base := filepath.Base(name); set.PkgDirs[filepath.Dir(name)] && strings.HasSuffix(base, ".go") &&
-		!strings.HasSuffix(base, "_test.go") && !strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_") {
-		return true
 	}
 	for _, p := range opts.Include {
 		if Match(p, r) {
@@ -152,6 +172,12 @@ func (w *Watcher) run() {
 			if !ok {
 				return
 			}
+			if ev.Op.Has(fsnotify.Create) {
+				if st, err := os.Stat(ev.Name); err == nil && st.IsDir() {
+					w.created(ev.Name)
+					continue
+				}
+			}
 			if ev.Op == fsnotify.Chmod || !w.Relevant(ev.Name) {
 				continue
 			}
@@ -165,5 +191,5 @@ func (w *Watcher) run() {
 	}
 }
 
-// Close stops watching; Changes closes once the last batch is out.
+// Close stops watching.
 func (w *Watcher) Close() error { return w.fs.Close() }

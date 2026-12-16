@@ -2,8 +2,6 @@ package runner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/logfile"
+	"github.com/danielloader/flashpoint/internal/sock"
 )
 
 // StateDirName is the per-project directory for the pidfile and the control
@@ -56,9 +56,10 @@ type control struct {
 	ln                      net.Listener
 	sigs                    chan os.Signal
 	requests                chan request
+	http                    http.Handler // the capture proxy's routes, if any
 }
 
-func openControl(root string) (*control, error) {
+func openControl(root string, signals bool) (*control, error) {
 	dir := filepath.Join(root, StateDirName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -79,14 +80,16 @@ func openControl(root string) (*control, error) {
 	if err := os.WriteFile(c.pidfile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	c.sock = socketPath(dir)
-	os.Remove(c.sock)
-	ln, err := net.Listen("unix", c.sock)
+	var err error
+	if c.sock, err = sock.Path(dir, "ctl"); err != nil {
+		os.Remove(c.pidfile)
+		return nil, fmt.Errorf("control socket: %w", err)
+	}
+	ln, err := sock.Listen(c.sock)
 	if err != nil {
 		os.Remove(c.pidfile)
 		return nil, fmt.Errorf("control socket: %w", err)
 	}
-	os.Chmod(c.sock, 0o600)
 	c.ln = ln
 	if link := filepath.Join(dir, "ctl"); link != c.sock {
 		// connect(2) follows a symlink, and the link's own path is short
@@ -96,20 +99,10 @@ func openControl(root string) (*control, error) {
 		os.Symlink(c.sock, link)
 	}
 	os.WriteFile(c.addrFile, []byte(c.sock+"\n"), 0o644)
-	signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
-	return c, nil
-}
-
-// socketPath is .flashpoint/ctl, unless that is longer than a unix socket
-// path may be (104 bytes on macOS); then a hashed name in the temp dir.
-// ctl.addr records which.
-func socketPath(dir string) string {
-	p := filepath.Join(dir, "ctl")
-	if len(p) < 100 {
-		return p
+	if signals {
+		signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
 	}
-	sum := sha256.Sum256([]byte(dir))
-	return filepath.Join(os.TempDir(), "flashpoint-"+hex.EncodeToString(sum[:])[:12]+".sock")
+	return c, nil
 }
 
 func (c *control) serve(ctx context.Context, status func() event.Status, logs *logfile.Sink) {
@@ -144,6 +137,8 @@ func (c *control) serve(ctx context.Context, status func() event.Status, logs *l
 //	POST /reload[?wait=1]   rebuild; with wait, 200 when ready, 422 on failure
 //	POST /restart-web       restart the dev server
 //	GET  /status            both processes' states, URLs and the last build
+//	GET  /logs/{stream}     the tail of a log stream
+//	/http...                the HTTP capture (see capture.Proxy.Handler)
 func (c *control) handler(ctx context.Context, send func(request) bool, status func() event.Status, logs *logfile.Sink) http.Handler {
 	mux := http.NewServeMux()
 	queue := func(w http.ResponseWriter, r *http.Request, kind reqKind) {
@@ -182,6 +177,12 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 		d.Logs = logs.Paths()
 		writeJSON(w, http.StatusOK, d)
 	})
+	capt := c.http
+	if capt == nil {
+		capt = http.HandlerFunc(capture.Off)
+	}
+	mux.Handle("/http", capt)
+	mux.Handle("/http/", capt)
 	mux.HandleFunc("GET /logs/{stream}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		since := r.URL.Query().Get("since_build")
@@ -219,6 +220,8 @@ type StatusDoc struct {
 		ReadyMs  int64  `json:"readyMs"`
 		Watching bool   `json:"watching"`
 	} `json:"api"`
+	// HTTP is "on" or "off" with a capture proxy, absent without one.
+	HTTP       string            `json:"http,omitempty"`
 	ProbeDials int64             `json:"probeDials"`
 	Logs       map[string]string `json:"logs,omitempty"`
 	Web        *WebStatus        `json:"web,omitempty"`
@@ -231,12 +234,18 @@ type WebStatus struct {
 	URL    string `json:"url"`
 }
 
+// StatusOf is the status document for s.
+func StatusOf(s event.Status) StatusDoc { return statusJSON(s) }
+
 func statusJSON(s event.Status) StatusDoc {
 	var d StatusDoc
 	d.API.State, d.API.Detail, d.API.Serving, d.API.URL = s.API.String(), s.APIDetail, s.Serving, s.APIURL
 	d.API.Watching = s.Watching
 	d.API.BuildMs, d.API.ReadyMs = s.LastBuild.Milliseconds(), s.LastReady.Milliseconds()
 	d.ProbeDials = s.ProbeDials
+	if s.HTTP != event.HTTPNone {
+		d.HTTP = s.HTTP.String()
+	}
 	if s.Web != event.WebNone {
 		d.Web = &WebStatus{s.Web.String(), s.WebDetail, s.WebURL}
 	}
@@ -260,6 +269,9 @@ func (d StatusDoc) Text() string {
 			web += "  " + d.Web.Detail
 		}
 		b.WriteString(web + "\n")
+	}
+	if d.HTTP != "" {
+		fmt.Fprintf(&b, "http capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)
 	}
 	if !d.API.Watching {
 		b.WriteString("file watching is off; flashpoint reload rebuilds\n")
@@ -306,8 +318,11 @@ func Client(root string) (*http.Client, error) {
 	if err != nil {
 		return nil, ErrNotRunning
 	}
-	sock := strings.TrimSpace(string(addr))
-	if c, err := net.DialTimeout("unix", sock, 2*time.Second); err != nil {
+	path := strings.TrimSpace(string(addr))
+	if err := sock.Check(path); err != nil {
+		return nil, err
+	}
+	if c, err := net.DialTimeout("unix", path, 2*time.Second); err != nil {
 		return nil, ErrNotRunning
 	} else {
 		c.Close()
@@ -315,7 +330,7 @@ func Client(root string) (*http.Client, error) {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			return d.DialContext(ctx, "unix", path)
 		},
 	}}, nil
 }
