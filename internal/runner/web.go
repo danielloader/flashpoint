@@ -97,6 +97,19 @@ func (w *webServer) stop() {
 	p.Stop()
 }
 
+// environ and setEnv read and replace the environment the next start uses.
+func (w *webServer) environ() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.env
+}
+
+func (w *webServer) setEnv(env []string) {
+	w.mu.Lock()
+	w.env = env
+	w.mu.Unlock()
+}
+
 func (w *webServer) restart(ctx context.Context) {
 	w.log.infof(event.Web, "restarting")
 	w.stop()

@@ -41,7 +41,7 @@ type Plan struct {
 	// Args follow "--" on the command line and are appended to Run.
 	Args     []string
 	Env      []string
-	EnvFiles []string // absolute
+	EnvFiles []string // absolute, read in order for every process
 	// APIPort is the public API port, $FLASHPOINT_API_PORT. APIListen is
 	// where the app itself listens, $FLASHPOINT_API_LISTEN: the same port,
 	// unless the HTTP proxy holds APIPort.
@@ -231,7 +231,7 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	if err := resolveHTTP(p, f.HTTP, o.Allocate); err != nil {
 		return nil, err
 	}
-	for _, name := range f.API.EnvFile {
+	for _, name := range f.EnvFiles {
 		if !filepath.IsAbs(name) {
 			name = filepath.Join(root, name)
 		}

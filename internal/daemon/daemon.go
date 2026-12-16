@@ -269,6 +269,9 @@ func nameFor(root string) string { return config.Name(root) }
 // the same environment changes nothing; with a different one, the stack
 // restarts with it.
 func (d *Daemon) Up(r UpRequest) (Info, error) {
+	// Only what passes to a stack is kept, so the registry holds no
+	// secret from an agent's shell (older clients sent everything).
+	r.Env = config.Passthrough(r.Env)
 	root, err := config.FindRoot(r.Root)
 	if err != nil {
 		return Info{}, &UpError{"config", err}

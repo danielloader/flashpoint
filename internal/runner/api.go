@@ -102,7 +102,10 @@ type apiServer struct {
 	plan     *config.Plan
 	log      *logger
 	bin      string
-	base     []string // the project's environment, before env files and api.env
+	base     []string       // the stack's environment: shell minimum, env files, FLASHPOINT_*
+	shell    []string       // what passes from the shell
+	vars     []string       // flashpoint's variables
+	onBase   func([]string) // told of a new base after an env file change
 	env      []string
 	envFiles []string // relative to the root, as the watcher names them
 	started  bool
@@ -310,16 +313,22 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 	return Result{OK: true, State: "ready", BuildMs: tb.Milliseconds(), Detail: msg, took: total}
 }
 
-// reloadEnv re-reads the env files and returns the names of the variables
-// that changed. If one no longer parses, the old environment stays.
+// reloadEnv re-reads the env files and returns the names of the API's
+// variables that changed. If one no longer parses, the old environment
+// stays.
 func (a *apiServer) reloadEnv() []string {
-	env, err := apiEnv(a.plan, a.base)
+	files, err := envFiles(a.plan)
 	if err != nil {
 		a.log.errorf(event.API, "%v; keeping the previous environment", err)
 		return nil
 	}
+	base := layer(a.shell, files, a.vars)
+	env := apiEnv(a.plan, base)
 	changed := envDiff(a.env, env)
-	a.env = env
+	if len(envDiff(a.base, base)) > 0 && a.onBase != nil {
+		a.onBase(base)
+	}
+	a.base, a.env = base, env
 	return changed
 }
 

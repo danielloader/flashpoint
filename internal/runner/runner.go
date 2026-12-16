@@ -65,7 +65,10 @@ type Options struct {
 // Run supervises the project until ctx ends. It returns an error only for a
 // failure to start, such as a port already in use (a *PortError).
 func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Control, opts Options) error {
-	base := projectEnv(plan, opts)
+	base, err := projectEnv(plan, opts)
+	if err != nil {
+		return err
+	}
 	tee, err := logfile.New(logfile.Options{
 		Paths:      plan.Logs.Paths,
 		Timestamps: plan.Logs.Timestamps,
@@ -136,6 +139,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		svc:    newServices(plan, log, base),
 		gate:   opts.BuildGate,
 		base:   base,
+		shell:  shellEnv(opts),
+		vars:   flashpointVars(plan, opts),
 		exited: make(chan *proc.Proc, 4),
 		tail:   &tail{},
 		dials:  &apiDials,
@@ -144,9 +149,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if err := checkFree("API", plan.APIPort); err != nil {
 		return err
 	}
-	if api.env, err = apiEnv(plan, base); err != nil {
-		return err
-	}
+	api.env = apiEnv(plan, base)
 	front, stopFront, err := startFront(plan, log)
 	if err != nil {
 		return err
@@ -174,6 +177,16 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 			log.errorf(event.Web, "no node_modules in %s; install its dependencies first", rel(plan.Root, plan.Web.Dir))
 		}
 		web.start(ctx)
+		// An env file change reaches the web server too: it restarts when
+		// its environment changed.
+		api.onBase = func(base []string) {
+			env := webEnv(plan, base, opts.Color)
+			if changed := envDiff(web.environ(), env); len(changed) > 0 {
+				log.infof(event.Web, "environment changed (%s)", strings.Join(changed, ", "))
+				web.setEnv(env)
+				go web.restart(ctx)
+			}
+		}
 	}
 
 	// The containers start while the first build runs; the API's first
@@ -259,11 +272,58 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 // variables: the ports, for the config to pass on (PORT =
 // "${FLASHPOINT_API_PORT}"; flashpoint does not set the app's port itself),
 // and the worktree's name.
-func projectEnv(plan *config.Plan, opts Options) []string {
-	base := slices.Clone(opts.Env)
-	if opts.Env == nil {
-		base = os.Environ()
+func projectEnv(plan *config.Plan, opts Options) ([]string, error) {
+	files, err := envFiles(plan)
+	if err != nil {
+		return nil, err
 	}
+	return layer(shellEnv(opts), files, flashpointVars(plan, opts)), nil
+}
+
+// layer joins environments; a later entry wins, as for exec.
+func layer(envs ...[]string) []string {
+	var out []string
+	for _, e := range envs {
+		out = append(out, e...)
+	}
+	return out
+}
+
+// shellEnv is what passes from the shell: only what tools need to run (see
+// config.Passes). The stack's values come from its env files and config.
+func shellEnv(opts Options) []string {
+	if opts.Env == nil {
+		return config.Passthrough(os.Environ())
+	}
+	return config.Passthrough(opts.Env)
+}
+
+// envFiles reads the env files in order; a missing one is skipped.
+func envFiles(plan *config.Plan) ([]string, error) {
+	var env []string
+	for _, name := range plan.EnvFiles {
+		b, err := os.ReadFile(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		m, err := godotenv.UnmarshalBytes(b)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rel(plan.Root, name), err)
+		}
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			env = append(env, k+"="+m[k])
+		}
+	}
+	return env, nil
+}
+
+// flashpointVars are flashpoint's own variables, which no env file can
+// override.
+func flashpointVars(plan *config.Plan, opts Options) []string {
+	var base []string
 	// With the HTTP proxy on, the proxy holds the API port and the app
 	// listens on FLASHPOINT_API_LISTEN; without it the two are the same.
 	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort), "FLASHPOINT_API_LISTEN="+strconv.Itoa(plan.APIListen))
@@ -298,7 +358,12 @@ func worktreeName(plan *config.Plan, opts Options) string {
 // Purge removes the project's compose containers and volumes. Call it once
 // the project has stopped.
 func Purge(plan *config.Plan, sink event.Sink, opts Options) error {
-	return newServices(plan, &logger{sink: sink}, projectEnv(plan, opts)).Purge()
+	env, err := projectEnv(plan, opts)
+	if err != nil {
+		// Purging needs no values; the files' error stays theirs.
+		env = layer(shellEnv(opts), flashpointVars(plan, opts))
+	}
+	return newServices(plan, &logger{sink: sink}, env).Purge()
 }
 
 // multi sends events to several sinks.
@@ -316,30 +381,11 @@ func (m multi) Status(st event.Status) {
 	}
 }
 
-// apiEnv is the environment the server would have without flashpoint (base),
-// then the api.env_file files in order, then api.env from the config. A
-// missing env file is skipped. flashpoint sets no ports or URLs: the app
-// keeps its own configuration.
-func apiEnv(plan *config.Plan, base []string) ([]string, error) {
-	env := slices.Clone(base)
-	for _, name := range plan.EnvFiles {
-		b, err := os.ReadFile(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		m, err := godotenv.UnmarshalBytes(b)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", rel(plan.Root, name), err)
-		}
-		for _, k := range slices.Sorted(maps.Keys(m)) {
-			env = append(env, k+"="+m[k])
-		}
-	}
-	vars := envMap(env)
-	return append(env, expandEnv(plan.Env, func(k string) string { return vars[k] })...), nil
+// apiEnv is the API's environment: the stack's (base), then api.env, which
+// expands ${VAR} against it.
+func apiEnv(plan *config.Plan, base []string) []string {
+	vars := envMap(base)
+	return append(slices.Clone(base), expandEnv(plan.Env, func(k string) string { return vars[k] })...)
 }
 
 // envMap resolves an environment list; a later entry wins, as for exec.

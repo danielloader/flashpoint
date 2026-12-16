@@ -58,7 +58,7 @@ func project(t *testing.T, parent, name string) string {
 		".git":    "gitdir: /elsewhere\n",
 		"go.mod":  "module example.com/" + strings.ReplaceAll(name, "-", "") + "\n\ngo 1.26.0\n",
 		"main.go": greeter,
-		"flashpoint.toml": "[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = \"auto\"\n" +
+		"flashpoint.toml": "env_files = [\".env.worktree\"]\n\n[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = \"auto\"\n" +
 			"env = { PORT = \"${FLASHPOINT_API_PORT}\" }\n\n[watch]\ndebounce = \"50ms\"\n",
 	}
 	for f, body := range files {
@@ -139,14 +139,21 @@ func greeting(t *testing.T, port int) string {
 	return v.Greeting
 }
 
-func env(greeting string) []string {
+// env is a shell's environment; greeting goes to the worktree's own env
+// file at root, where the stack reads it. The shell's GREETING, a planted
+// secret, must not reach the stack.
+func env(t *testing.T, root, greeting string) []string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(root, ".env.worktree"), []byte("GREETING="+greeting+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var out []string
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "GREETING=") {
 			out = append(out, kv)
 		}
 	}
-	return append(out, "GREETING="+greeting)
+	return append(out, "GREETING=from-the-shell")
 }
 
 func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
@@ -161,11 +168,11 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	// Two worktrees with the same directory name get distinct names.
 	a := project(t, filepath.Join(src, "one"), "feat-auth")
 	b := project(t, filepath.Join(src, "two"), "feat-auth")
-	ina, err := h.c.Up(UpRequest{Root: a, Env: env("alpha")})
+	ina, err := h.c.Up(UpRequest{Root: a, Env: env(t, a, "alpha")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inb, err := h.c.Up(UpRequest{Root: b, Env: env("beta")})
+	inb, err := h.c.Up(UpRequest{Root: b, Env: env(t, b, "beta")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,12 +192,12 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	}
 
 	// The same request again changes nothing.
-	again, err := h.c.Up(UpRequest{Root: a, Env: env("alpha")})
+	again, err := h.c.Up(UpRequest{Root: a, Env: env(t, a, "alpha")})
 	if err != nil || again.Name != ina.Name || again.APIPort != ina.APIPort {
 		t.Fatalf("re-up: %+v, %v", again, err)
 	}
 	// A name another worktree holds is refused.
-	if _, err := h.c.Up(UpRequest{Root: b, Name: "feat-auth", Env: env("beta")}); err == nil {
+	if _, err := h.c.Up(UpRequest{Root: b, Name: "feat-auth", Env: env(t, b, "beta")}); err == nil {
 		t.Fatal("took a name in use")
 	}
 

@@ -9,36 +9,44 @@ import (
 	"github.com/danielloader/flashpoint/internal/config"
 )
 
-func TestAPIEnvLayers(t *testing.T) {
+// The stack's environment is its env files and config. The shell gives
+// only what tools need: a secret in an agent's shell stays there.
+func TestEnvLayers(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("FROM_SHELL", "shell")
-	t.Setenv("OVERRIDDEN", "shell")
-	os.WriteFile(filepath.Join(root, ".env"), []byte("OVERRIDDEN=file\nexport QUOTED=\"a b\" # note\nLATER=first\n"), 0o644)
-	os.WriteFile(filepath.Join(root, ".env.local"), []byte("LATER=second\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".env"), []byte("SHARED=base\nOVERRIDDEN=env\nexport QUOTED=\"a b\" # note\nFLASHPOINT_NAME=forged\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".env.local"), []byte("OVERRIDDEN=local\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".env.worktree"), []byte("OVERRIDDEN=worktree\nDB=app_feat\n"), 0o644)
 	plan := &config.Plan{
 		Root:     root,
-		EnvFiles: []string{filepath.Join(root, ".env"), filepath.Join(root, ".env.missing"), filepath.Join(root, ".env.local")},
-		Env:      []string{"DERIVED=${LATER:-none}"},
+		APIPort:  8080,
+		EnvFiles: []string{filepath.Join(root, ".env"), filepath.Join(root, ".env.local"), filepath.Join(root, ".env.missing"), filepath.Join(root, ".env.worktree")},
+		Env:      []string{"DATABASE_URL=postgres://localhost/${DB:-none}"},
 	}
-	env, err := apiEnv(plan, os.Environ())
+	opts := Options{Name: "feat", Env: []string{"PATH=/bin", "GOFLAGS=-mod=mod", "AWS_SECRET_ACCESS_KEY=shh", "OVERRIDDEN=shell"}}
+	base, err := projectEnv(plan, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := envMap(env)
+	got := envMap(apiEnv(plan, base))
 	for k, want := range map[string]string{
-		"FROM_SHELL": "shell",
-		"OVERRIDDEN": "file",
-		"QUOTED":     "a b",
-		"LATER":      "second",
-		"DERIVED":    "second",
+		"PATH":            "/bin",
+		"GOFLAGS":         "-mod=mod",
+		"SHARED":          "base",
+		"OVERRIDDEN":      "worktree", // the last file wins
+		"QUOTED":          "a b",
+		"DATABASE_URL":    "postgres://localhost/app_feat",
+		"FLASHPOINT_NAME": "feat", // flashpoint's own variables beat the files
 	} {
 		if got[k] != want {
 			t.Errorf("%s = %q, want %q", k, got[k], want)
 		}
 	}
+	if v, ok := got["AWS_SECRET_ACCESS_KEY"]; ok {
+		t.Errorf("a shell secret reached the stack: %q", v)
+	}
 
-	os.WriteFile(filepath.Join(root, ".env.local"), []byte("LATER='unterminated\n"), 0o644)
-	if _, err := apiEnv(plan, os.Environ()); err == nil {
+	os.WriteFile(filepath.Join(root, ".env.local"), []byte("OVERRIDDEN='unterminated\n"), 0o644)
+	if _, err := projectEnv(plan, opts); err == nil {
 		t.Fatal("want a parse error")
 	}
 }

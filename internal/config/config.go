@@ -47,6 +47,11 @@ type File struct {
 	Compose []Compose `toml:"compose"`
 	// Test is what `flashpoint test` runs.
 	Test Test `toml:"test"`
+	// EnvFiles are dotenv files, relative to the project root, read in
+	// order with the last value winning, e.g. [".env", ".env.local",
+	// ".env.worktree"]. A missing file is skipped. Every process of the
+	// stack gets them: the build, the API, the web server and compose.
+	EnvFiles []string `toml:"env_files"`
 	// HTTP puts a capturing reverse proxy in front of the API.
 	HTTP HTTP `toml:"http"`
 }
@@ -174,9 +179,6 @@ type API struct {
 	// itself. Required.
 	Port any               `toml:"port"`
 	Env  map[string]string `toml:"env"`
-	// EnvFile are dotenv files, relative to the project root, loaded in
-	// order before Env. A change to one restarts the server.
-	EnvFile []string `toml:"env_file"`
 	// ReadyTimeout is how long a new server may take to accept on Port
 	// before flashpoint says it is not listening there.
 	ReadyTimeout Duration `toml:"ready_timeout"`
@@ -255,6 +257,7 @@ var removed = map[string]string{
 	"api.build_flags": `put the flags in api.build, e.g. "go build -tags=dev -o $OUT ./cmd/server"`,
 	"api.args":        `put the arguments in api.run, e.g. "$OUT -v"`,
 	"watch.include":   `list every pattern that should rebuild the API in api.watch`,
+	"api.env_file":    `use env_files at the top level, which every process of the stack gets: env_files = [".env", ".env.local", ".env.worktree"]`,
 }
 
 // ErrNoConfig means no flashpoint.toml was found.

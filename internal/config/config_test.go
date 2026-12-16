@@ -74,6 +74,7 @@ func TestParseExplainsRemovedKeys(t *testing.T) {
 		"[api]\nbuild_flags = [\"-race\"]\n": "put the flags in api.build",
 		"[api]\nargs = [\"-v\"]\n":           "api.run",
 		"[watch]\ninclude = [\"*.sql\"]\n":   "api.watch",
+		"[api]\nenv_file = [\".env\"]\n":     "env_files at the top level",
 	} {
 		_, err := Parse([]byte(key))
 		if err == nil || !strings.Contains(err.Error(), "no longer supported") || !strings.Contains(err.Error(), want) {
@@ -314,7 +315,7 @@ func TestParseDottedPorts(t *testing.T) {
 func TestResolveEnvFiles(t *testing.T) {
 	root := project(t)
 	f := complete()
-	f.API.EnvFile = []string{".env", "/etc/app.env"}
+	f.EnvFiles = []string{".env", "/etc/app.env"}
 	p, err := Resolve(root, f, Overrides{})
 	if err != nil {
 		t.Fatal(err)

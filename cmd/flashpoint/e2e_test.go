@@ -653,7 +653,7 @@ func TestEnvFileChangeRestartsWithoutBuilding(t *testing.T) {
 	root := project(t, apiPort, webPort)
 	edit(t, root, `"message": message,`, `"message": os.Getenv("GREETING"),`)
 	edit(t, root, `const message = "Hello from Go"`, ``)
-	writeConfig(t, root, "[api]\n"+apiCmds+"port = 8520\nenv_file = [\".env\"]\nenv = { PORT = \"8520\" }\n\n[web]\nport = 5520\ncommand = \"exec "+stubWebBin+" 5520\"\n\n[watch]\ndebounce = \"50ms\"\n")
+	writeConfig(t, root, "env_files = [\".env\"]\n\n[api]\n"+apiCmds+"port = 8520\nenv = { PORT = \"8520\" }\n\n[web]\nport = 5520\ncommand = \"exec "+stubWebBin+" 5520\"\n\n[watch]\ndebounce = \"50ms\"\n")
 	envPath := filepath.Join(root, ".env")
 	os.WriteFile(envPath, []byte("GREETING=first\n"), 0o644)
 	r := start(t, root)
@@ -674,6 +674,10 @@ func TestEnvFileChangeRestartsWithoutBuilding(t *testing.T) {
 	out := r.output()
 	if !strings.Contains(out, ".env changed (GREETING); restarting") || !strings.Contains(out, "(restart only)") {
 		t.Fatal("no env restart in the log")
+	}
+	// Every process of the stack gets the env files: the web server too.
+	if !strings.Contains(out, "web ▸ environment changed (GREETING)") {
+		t.Fatal("the web server did not get the new environment")
 	}
 	if strings.Count(out, "; building") > 0 {
 		t.Fatal("an env change rebuilt the server")

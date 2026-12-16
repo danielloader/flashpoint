@@ -98,6 +98,8 @@ Colour is used only on a terminal, and `NO_COLOR` turns it off.
 flashpoint reads `flashpoint.toml` at the project root, the nearest directory at or above the current one that has one. The search stops at the git root, and flashpoint refuses a config owned by another user, because it runs the commands in it. The log's first lines name the config in use. Without one, flashpoint exits and says so. Unknown keys are rejected so a typo is caught, and every missing required key is named at once.
 
 ```toml
+env_files = [".env", ".env.local", ".env.worktree"]  # read in order, last wins; every process gets them
+
 [api]                        # required
 build = "go build -tags=dev -buildvcs=false -ldflags=-w -o $OUT ./cmd/server"
                              # optional; runs under sh -c in the project root
@@ -105,8 +107,7 @@ run = "$OUT -v"              # required; runs under sh -c (args after -- are app
 watch = ["**/*.go", "go.mod", "go.sum", "config/**/*.yaml"]
                              # required while watching; changes rebuild and restart
 port = 8080                  # required; the port your server listens on, or "auto"
-env = { LOG_LEVEL = "debug", DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}" }
-env_file = [".env", ".env.local"]  # loaded in order; a change restarts the server
+env = { LOG_LEVEL = "debug", DATABASE_URL = "postgres://localhost/${DB_NAME:-dev}" }
 ready_timeout = "15s"        # then: "API not listening on :8080"
 stop_signal = "SIGINT"       # sent to stop the old server
 stop_timeout = "10s"         # then SIGKILL
@@ -198,7 +199,14 @@ Older configs used `api.main`, `api.build_flags`, `api.args` and `watch.include`
 
 ### Environment
 
-flashpoint passes its own environment through, plus `api.env` and `web.env` from the config. Values in those expand `$VAR`, `${VAR}` and `${VAR:-default}` against the environment flashpoint was started with (for `api.env`, after the env files below). That means `DATABASE_URL = "${DATABASE_URL:-postgres://localhost/dev}"` is a default the caller can override, and `DEV_APP_URL = "http://localhost:${WEB_PORT:-5173}"` follows the caller's port. A plain value, with no `$`, always overrides the caller's.
+A stack's environment comes from its env files and its config, not from the shell that started it. The same worktree gets the same values from any terminal, and a secret in an agent's shell never reaches its stack.
+
+Each process starts from these layers, with later ones winning:
+
+1. **From the shell, only what tools need to run:** `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `TERM`, `TZ`, the locale (`LANG`, `LC_*`), `SSH_AUTH_SOCK`, `XDG_*`, Go's settings (`GO*`, `CGO_*`), Node's (`NODE_*`, `NVM_*`, `npm_config_*`), version managers' (`ASDF_*`, `MISE_*`) and Docker's (`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, …). A worktree that pins a Node or Go version through nvm or asdf keeps it.
+2. **The env files,** in order (below).
+3. **flashpoint's own variables** (below), which no file can override.
+4. **The process's own entries:** `api.env`, `web.env` or `[[compose]] env`. Their values expand `$VAR`, `${VAR}` and `${VAR:-default}` against the layers above, so `DATABASE_URL = "postgres://localhost/${DB_NAME:-dev}"` takes `DB_NAME` from an env file, or `dev` without one.
 
 flashpoint never sets your app's port. It adds a few variables the config can use:
 
@@ -224,9 +232,21 @@ env = { API_TARGET = "http://127.0.0.1:${FLASHPOINT_API_PORT}" }   # for Vite's 
 
 ### Env files
 
-`api.env_file` lists dotenv files, relative to the project root, that the API server gets on top of flashpoint's environment, with later files winning and `api.env` applied last. A missing file is skipped. A value in an env file overrides the same variable in your shell, so editing the file always takes effect.
+`env_files` lists dotenv files, relative to the project root. They're read in order, a later file wins, and a missing file is skipped, as most tools that take several `.env` files do. Every process of the stack gets the result: the build, the API, the web server and compose.
 
-A running process's environment can't be changed from outside, so flashpoint restarts the server when an env file changes. It does not rebuild, because the binary is the same. The log names the variables that changed, never their values: `api ▸ .env changed (DATABASE_URL); restarting`. If no value changed (say, a comment edit), nothing restarts. If a file no longer parses, the error is logged and the server keeps its previous environment. `flashpoint reload` re-reads the files as well. The web dev server needs none of this: Vite loads and watches its own `.env` files.
+A common chain is `[".env", ".env.local", ".env.worktree"]`:
+- `.env` holds the project's committed defaults.
+- `.env.local` holds your machine's own values, gitignored.
+- `.env.worktree` holds one worktree's own values, such as its database name or a feature flag, also gitignored.
+
+A running process's environment can't be changed from outside, so flashpoint restarts the API when an env file changes, without rebuilding, since the binary is the same. The web server restarts as well if its environment changed.
+- **Logging:** the log names the variables that changed, never their values: `api ▸ .env.worktree changed (DATABASE_URL); restarting`.
+- **No change:** if no value changed (say, a comment edit), nothing restarts.
+- **Errors:** if a file no longer parses, the error is logged and the stack keeps its previous environment.
+- **Reload:** `flashpoint reload` re-reads the files as well.
+- **Compose:** stacks read the files when they start, so a change reaches containers at the next `up`.
+
+Older configs used `api.env_file`, which only the API got. flashpoint now rejects it and names `env_files` instead.
 
 ### Flags
 
@@ -425,7 +445,7 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
 
 **The dashboard** opens on a table of every worktree: the API and web state, the last build and the URL. A failed build shows its first compiler error under its row, and a build waiting for a free slot shows as queued. `enter` opens a worktree's logs, in the same tabs as the standalone TUI, and `[` and `]` move between worktrees. `a` shows every worktree's logs together. `r`, `w` and `o` rebuild, restart the web server and open the app, and `d` twice stops a worktree. `q` and Ctrl-C only detach: the stacks keep running.
 
-**The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, with their ports, so a restarted daemon brings them back on the same URLs. `flashpoint daemon stop` returns once every stack has stopped. For now, `up` gives a stack the whole environment of the shell that ran it, as standalone flashpoint does, and the registry stores that environment, so the directory is private to you.
+**The daemon** keeps its socket, its log (`daemon.log`) and its registry in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`). The registry lists the worktrees that are up, with their ports, so a restarted daemon brings them back on the same URLs. `flashpoint daemon stop` returns once every stack has stopped. `up` sends only the shell variables that reach a stack (see [Environment](#environment)), so the registry holds no secrets. The directory is still private to you.
 
 ## How it works
 

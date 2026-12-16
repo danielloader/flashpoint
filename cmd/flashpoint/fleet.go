@@ -172,9 +172,9 @@ func up(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitError, err)
 	}
 	warnStale(c, stderr)
-	// For now the stack gets this shell's whole environment, as standalone
-	// flashpoint would.
-	in, err := c.Up(daemon.UpRequest{Root: root, Name: *name, Env: os.Environ()})
+	// Only what tools need passes from this shell (PATH, Go's and Node's
+	// settings); the stack's values come from its env files and config.
+	in, err := c.Up(daemon.UpRequest{Root: root, Name: *name, Env: config.Passthrough(os.Environ())})
 	var ae *daemon.APIError
 	switch {
 	case errors.As(err, &ae) && ae.Code == "port":

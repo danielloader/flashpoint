@@ -151,7 +151,9 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 			"main.go": greeter,
 			// The app maps the caller's APP_PORT onto its own PORT; flashpoint
 			// is told the port, as today.
-			"flashpoint.toml": fmt.Sprintf("[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = %d\nenv = { PORT = \"${APP_PORT}\" }\n\n[web]\nenabled = false\n\n[watch]\ndebounce = \"50ms\"\n", port),
+			// Each worktree's own values, in its own env file.
+			".env.worktree":   fmt.Sprintf("GREETING=%s\nAPP_PORT=%d\n", name, port),
+			"flashpoint.toml": fmt.Sprintf("env_files = [\".env\", \".env.worktree\"]\n\n[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = %d\nenv = { PORT = \"${APP_PORT}\" }\n\n[web]\nenabled = false\n\n[watch]\ndebounce = \"50ms\"\n", port),
 		}
 		for f, body := range files {
 			if err := os.WriteFile(filepath.Join(root, f), []byte(body), 0o644); err != nil {
@@ -167,7 +169,8 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := &wt{name: name, root: root, port: port, sink: &readySink{ready: make(chan struct{}, 1)}, done: make(chan error, 1)}
-		env := append(without(os.Environ(), "GREETING", "APP_PORT"), "GREETING="+name, fmt.Sprintf("APP_PORT=%d", port))
+		// The shell's GREETING must not reach the stack.
+		env := append(without(os.Environ(), "GREETING", "APP_PORT"), "GREETING=from-the-shell")
 		go func() { w.done <- Run(ctx, plan, w.sink, nil, Options{Env: env, NoSignals: true}) }()
 		trees = append(trees, w)
 	}
