@@ -454,16 +454,30 @@ Give each server its own port with `port = "auto"`, and name any more that your 
 | `<service>.<name>.localhost:5432` | its Postgres, for `psql` and database clients |
 | `http://localhost:8000` | a page listing every worktree and its links |
 
-`flashpoint status` in a worktree lists its own. The gateway behind them is one [Traefik](https://traefik.io) container that the daemon starts, tells what to route, and removes when it stops. It joins each stack's network, and needs no access to the Docker socket.
+`flashpoint status` in a worktree lists its own. The gateway behind them is one [Traefik](https://traefik.io) container that the daemon starts, tells what to route, and removes when it stops. It works the same on macOS and Linux, listens on loopback only, and needs no access to the Docker socket.
 
 - **Names are for people, addresses for processes.** Browsers, curl and `psql` on macOS find `*.localhost` by themselves or through your network's DNS, but a program can't count on it. So the stack's own processes use `FLASHPOINT_ADDR_<SERVICE>` and `FLASHPOINT_API_ENDPOINT`, which need no lookup.
 - **Cookies:** browsers keep cookies per hostname but not per port. So worktrees on `localhost:<port>` overwrite each other's sign-in, and worktrees on their own hostnames don't. Point the app's public URL at its hostname to get this: `PUBLIC_URL = "${FLASHPOINT_WEB_URL}"`.
-- **Dev servers must listen on `127.0.0.1`.** Vite listens on `::1` alone by default, which a container can't reach: add `--host 127.0.0.1`. flashpoint says so when it finds one.
+- **Dev servers must listen on `127.0.0.1`,** as on macOS a container can't reach `::1`, where Vite listens by default: add `--host 127.0.0.1`. flashpoint says so when it finds one.
 - **An API restart drops no request.** While nothing listens, the gateway tries again until the new server answers.
 - **Databases:** Postgres says which host it wants when it uses TLS, so every worktree's can share 5432: ask for `sslmode=require` (the certificate is Traefik's own). If 5432 is taken, the gateway uses 15432 or 25432. MySQL, Redis and the like can't say, so they're reached on their own port, which `flashpoint status` shows.
 - **OIDC providers:** a provider may need each worktree's callback registered, since many accept any `localhost` port but not a subdomain. Dex is one. `${FLASHPOINT_WEB_URL}` in the compose file fills it in.
 - **Changing the ports:** `flashpoint daemon --router-port N` (or `$FLASHPOINT_ROUTER_PORT`) and `--postgres-port N`. `--router-port 0` turns the gateway off.
-- **Without it,** on Linux for now, without Docker, or with port 8000 taken, everything still runs: each server is on its own `localhost` port, the URL variables say so, and only HTTP capture is missing.
+- **Without it,** when there is no Docker, port 8000 is taken, or Docker on Linux runs in a virtual machine (Docker Desktop, some WSL setups), everything still runs: each server is on its own `localhost` port, the URL variables say so, and only HTTP capture is missing.
+
+**In CI** the same commands bring a stack up for browser or API tests. On a GitHub Actions `ubuntu` runner, which has Docker:
+
+```yaml
+- run: go install github.com/danielloader/flashpoint/cmd/flashpoint@latest
+- run: flashpoint up --name ci --wait --timeout 5m
+- run: curl -f http://api.ci.localhost:8000/healthz
+- if: failure()
+  run: flashpoint logs all -n 0
+- if: always()
+  run: flashpoint down --purge
+```
+
+`curl` and browsers find `*.localhost` by themselves; for other clients, take an address from `flashpoint env`.
 
 **Tests share a queue.** Integration tests that start containers are heavy, and a machine runs only a couple of suites well at once. `flashpoint test` runs `[test] command` only while it holds one of the daemon's test slots (two by default: `flashpoint daemon --tests N` or `$FLASHPOINT_TEST_SLOTS`). Runs are served first come, first served.
 

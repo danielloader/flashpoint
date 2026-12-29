@@ -25,8 +25,8 @@ func dialable(ctx context.Context, d *dialCounter, port int) bool {
 	return dialHost(ctx, d, "localhost", port)
 }
 
-// onIPv4 reports whether something accepts on 127.0.0.1:port. The gateway
-// runs in Docker, which reaches this machine over IPv4 only.
+// onIPv4 reports whether something accepts on 127.0.0.1:port. On macOS
+// the gateway reaches this machine over IPv4 only.
 func onIPv4(ctx context.Context, d *dialCounter, port int) bool {
 	return dialHost(ctx, d, "127.0.0.1", port)
 }

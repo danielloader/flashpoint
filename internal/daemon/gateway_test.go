@@ -21,14 +21,14 @@ func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	d.gw = &gateway{d: d, token: "secret", ln: ln, ports: config.Gateway{Web: 8000, Postgres: 5432}}
+	d.gw = &gateway{d: d, token: "secret", ln: ln, host: "host.docker.internal", ports: config.Gateway{Web: 8000, Postgres: 5432}}
 	rec := capture.New(capture.Options{})
 	d.wts["demo"] = &worktree{Name: "demo", Root: "/src/demo", rec: rec, plan: &config.Plan{
 		APIPort: 41000, Web: &config.WebPlan{Port: 41001}, Ports: map[string]int{"portal_web": 41002},
 		Services: []config.Service{
-			{Project: "p", Name: "postgres", Target: 5432, Kind: config.PostgresPort, Main: true, Port: 41004},
-			{Project: "p", Name: "dex", Target: 5556, Kind: config.HTTPPort, Main: true, Port: 41005},
-			{Project: "p", Name: "redis", Target: 6379, Kind: config.TCPPort, Main: true, Port: 41003},
+			{Name: "postgres", Target: 5432, Kind: config.PostgresPort, Main: true, Port: 41004},
+			{Name: "dex", Target: 5556, Kind: config.HTTPPort, Main: true, Port: 41005},
+			{Name: "redis", Target: 6379, Kind: config.TCPPort, Main: true, Port: 41003},
 		},
 	}}
 	d.wts["apionly"] = &worktree{Name: "apionly", plan: &config.Plan{APIPort: 41010}}
@@ -81,7 +81,7 @@ func TestRoutes(t *testing.T) {
 		"Host(`demo.localhost`)":                                "http://host.docker.internal:41001",
 		"Host(`api.demo.localhost`)":                            "http://host.docker.internal:41000",
 		"Host(`portal-web.demo.localhost`)":                     "http://host.docker.internal:41002",
-		"Host(`dex.demo.localhost`)":                            "http://p-dex-1:5556",
+		"Host(`dex.demo.localhost`)":                            "http://host.docker.internal:41005",
 		"Host(`apionly.localhost`)":                             "http://host.docker.internal:41010",
 		"Host(`127.0.0.1`) && PathPrefix(`/_flashpoint/demo/`)": "http://host.docker.internal:41000",
 	} {
@@ -90,7 +90,7 @@ func TestRoutes(t *testing.T) {
 		}
 	}
 	pg := c.TCP.Routers["demo--postgres"]
-	if pg.Rule != "HostSNI(`postgres.demo.localhost`)" || c.TCP.Services[pg.Service].LoadBalancer.Servers[0].Address != "p-postgres-1:5432" {
+	if pg.Rule != "HostSNI(`postgres.demo.localhost`)" || c.TCP.Services[pg.Service].LoadBalancer.Servers[0].Address != "host.docker.internal:41004" {
 		t.Errorf("postgres: %+v", c.TCP)
 	}
 	if len(c.TCP.Routers) != 1 {
@@ -145,5 +145,29 @@ func TestGatewayListener(t *testing.T) {
 	// header, and must not pass for that version's own route.
 	if w := ask(g, "GET", genHost(0), "/secret/ping", ""); w.Body.String() != "" {
 		t.Errorf("ping answered %q without the version's route", w.Body)
+	}
+}
+
+// On Linux Traefik shares this machine's network: it must listen on
+// loopback alone, and publish nothing.
+func TestGatewayPerPlatform(t *testing.T) {
+	g, _ := testGateway(t)
+	g.reach("linux")
+	g.ipv6 = true
+	file := string(g.compose())
+	for _, want := range []string{`"network_mode": "host"`, "web.address=127.0.0.1:8000", "web6.address=[::1]:8000", "postgres.address=127.0.0.1:5432", "endpoint=http://localhost:"} {
+		if !strings.Contains(file, want) {
+			t.Errorf("linux lacks %s:\n%s", want, file)
+		}
+	}
+	if strings.Contains(file, `"ports"`) || strings.Contains(file, "address=:") {
+		t.Errorf("linux listens beyond loopback:\n%s", file)
+	}
+	g.reach("darwin")
+	file = string(g.compose())
+	for _, want := range []string{`"127.0.0.1:8000:8000"`, "web.address=:8000", "endpoint=http://host.docker.internal:", "host.docker.internal:host-gateway"} {
+		if !strings.Contains(file, want) {
+			t.Errorf("darwin lacks %s:\n%s", want, file)
+		}
 	}
 }

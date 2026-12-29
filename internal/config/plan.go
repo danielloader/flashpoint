@@ -131,10 +131,8 @@ type ComposePlan struct {
 	Project  string
 	Env      []string
 	// Override is a compose file flashpoint wrote for this stack, which `up`
-	// adds after Files; "" for none. Networks are the networks its routed
-	// services are on.
+	// adds after Files; "" for none.
 	Override string
-	Networks []string
 	// Names are the stack's services, for reading their logs.
 	Names []string
 }

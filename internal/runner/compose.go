@@ -28,8 +28,8 @@ type services struct {
 	log  *logger
 	base []string // the project's environment, with flashpoint's variables
 	root string
-	// attach, when set, is called once every stack is up: the daemon joins
-	// its gateway to their networks and waits until the routes work.
+	// attach, when set, is called once every stack is up, and waits until
+	// the gateway has their routes.
 	attach func(context.Context) error
 	mu     sync.Mutex
 	up     bool

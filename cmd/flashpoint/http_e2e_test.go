@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,9 +99,6 @@ func pgHasDatabase(addr, db string) (bool, error) {
 // file, unedited, in both; each server at its own hostname on shared ports;
 // HTTP capture; and an API restart that drops no request.
 func TestGateway(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("the gateway runs on macOS only")
-	}
 	dockerReady(t)
 	state, _ := filepath.EvalSymlinks(t.TempDir())
 	src, _ := filepath.EvalSymlinks(t.TempDir())

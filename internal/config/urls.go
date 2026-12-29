@@ -12,6 +12,8 @@ import (
 type Gateway struct {
 	Web      int // http://<name>.localhost:<Web>
 	Postgres int // <service>.<name>.localhost:<Postgres>, by TLS server name
+	// IPv4Only is whether it reaches this machine on 127.0.0.1 but not ::1.
+	IPv4Only bool
 }
 
 // On reports whether there is a gateway.
@@ -27,11 +29,10 @@ const (
 
 // Service is one port of a compose service.
 type Service struct {
-	Project string
-	Name    string // the compose service
-	Target  int    // the port in the container
-	UDP     bool
-	Kind    string // HTTPPort, PostgresPort or TCPPort
+	Name   string // the compose service
+	Target int    // the port in the container
+	UDP    bool
+	Kind   string // HTTPPort, PostgresPort or TCPPort
 	// Main is the service's first port, reached by the service's name alone.
 	Main bool
 	// Port is its port on localhost; 0 for none.
@@ -52,10 +53,6 @@ func (s Service) Label() string {
 
 // Var is the ending of its variables' names: FLASHPOINT_ADDR_<Var>.
 func (s Service) Var() string { return strings.ToUpper(strings.ReplaceAll(s.Label(), "-", "_")) }
-
-// Container is the container's name, which compose derives from the project
-// and the service.
-func (s Service) Container() string { return s.Project + "-" + s.Name + "-1" }
 
 // Addr is where a process on this machine reaches it, as host:port, or ""
 // if it cannot. It is never a *.localhost name: browsers and curl resolve

@@ -430,7 +430,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 			// are its routes served.
 			d.mu.Lock()
 			d.mu.Unlock() //nolint:staticcheck // waiting, not guarding
-			return d.gw.attach(ctx, w.networks())
+			return d.gw.settle(ctx)
 		}
 	}
 	go func() {
@@ -457,15 +457,6 @@ func (d *Daemon) gateway() config.Gateway {
 		return config.Gateway{}
 	}
 	return d.gw.ports
-}
-
-// networks are the compose networks the gateway joins for w.
-func (w *worktree) networks() []string {
-	var out []string
-	for _, c := range w.plan.Compose {
-		out = append(out, c.Networks...)
-	}
-	return out
 }
 
 // allocate gives key the port it had last time (prefer[key]) if that is
@@ -531,9 +522,6 @@ func (d *Daemon) gate(ctx context.Context, queued func()) (func(), bool) {
 func (d *Daemon) stop(w *worktree, reason string) {
 	w.cancel()
 	<-w.done
-	if d.gw != nil {
-		d.gw.detach(w.networks())
-	}
 	d.mu.Lock()
 	d.releasePorts(w.Name)
 	d.mu.Unlock()

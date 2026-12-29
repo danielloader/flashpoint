@@ -20,8 +20,8 @@ type webServer struct {
 	log   *logger
 	env   []string
 	dials *dialCounter
-	// gateway is whether the daemon's gateway must reach the server.
-	gateway bool
+	// ipv4 is whether the gateway reaches the server on 127.0.0.1 only.
+	ipv4 bool
 
 	mu sync.Mutex
 	p  *proc.Proc
@@ -75,7 +75,7 @@ func (w *webServer) monitor(ctx context.Context, p *proc.Proc) {
 			if dialable(ctx, w.dials, w.plan.Port) {
 				w.log.infof(event.Web, "ready on http://localhost:%d", w.plan.Port)
 				detail := ""
-				if w.gateway && !onIPv4(ctx, w.dials, w.plan.Port) {
+				if w.ipv4 && !onIPv4(ctx, w.dials, w.plan.Port) {
 					detail = ipv6Only(w.plan.Port) + " (Vite: add --host 127.0.0.1 to web.command)"
 					w.log.errorf(event.Web, "%s", detail)
 				}

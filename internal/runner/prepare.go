@@ -26,7 +26,6 @@ type composeModel struct {
 		NetworkMode   string            `json:"network_mode"`
 		Labels        map[string]string `json:"labels"`
 		Expose        []string          `json:"expose"`
-		Networks      map[string]any    `json:"networks"`
 		Ports         []struct {
 			Target    int    `json:"target"`
 			Published string `json:"published"`
@@ -92,7 +91,7 @@ func Prepare(ctx context.Context, plan *config.Plan, opts Options, allocate func
 		if err != nil {
 			return fmt.Errorf("compose project %s: %w", st.project, err)
 		}
-		services, err := m.services(st.project)
+		services, err := m.services()
 		if err != nil {
 			return err
 		}
@@ -118,7 +117,6 @@ func Prepare(ctx context.Context, plan *config.Plan, opts Options, allocate func
 			return err
 		}
 		c := &plan.Compose[i]
-		c.Networks = m.networks(st.project, services)
 		c.Override = filepath.Join(dir, "compose."+strconv.Itoa(i)+".yaml")
 		if err := os.WriteFile(c.Override, m.override(st.project, services), 0o600); err != nil {
 			return err
@@ -151,7 +149,7 @@ func (st stack) model(ctx context.Context, root string) (*composeModel, error) {
 
 // services lists every port the stack's services publish, or expose when
 // they publish none, with each service's main port first.
-func (m *composeModel) services(project string) ([]config.Service, error) {
+func (m *composeModel) services() ([]config.Service, error) {
 	var out []config.Service
 	for _, name := range slices.Sorted(maps.Keys(m.Services)) {
 		s := m.Services[name]
@@ -185,7 +183,7 @@ func (m *composeModel) services(project string) ([]config.Service, error) {
 		}
 		for i := range ports {
 			p := &ports[i]
-			p.Project, p.Name, p.Main, p.Kind = project, name, i == main, portKind(p.Target, p.UDP)
+			p.Name, p.Main, p.Kind = name, i == main, portKind(p.Target, p.UDP)
 			if v := s.Labels[labelProtocol]; v != "" && p.Main {
 				if v != config.HTTPPort && v != config.PostgresPort && v != config.TCPPort {
 					return nil, fmt.Errorf("the compose service %s has the label %s=%s; use http, postgres or tcp", name, labelProtocol, v)
@@ -210,26 +208,6 @@ func btoi(b bool) int {
 // would share: volumes would hold one worktree's data for all of them.
 func fixedName(project string, n composeName) bool {
 	return !n.External && n.Name != "" && !strings.HasPrefix(n.Name, project+"_")
-}
-
-// networks are the networks the gateway must join to reach the services:
-// one per service is enough.
-func (m *composeModel) networks(project string, services []config.Service) []string {
-	seen := map[string]bool{}
-	for _, s := range services {
-		if s.Kind == config.TCPPort {
-			continue
-		}
-		for _, key := range slices.Sorted(maps.Keys(m.Services[s.Name].Networks)) {
-			n := m.Networks[key]
-			if fixedName(project, n) || n.Name == "" {
-				n.Name = project + "_" + key
-			}
-			seen[n.Name] = true
-			break
-		}
-	}
-	return slices.Sorted(maps.Keys(seen))
 }
 
 // override is the compose file that keeps this worktree's copy of the stack

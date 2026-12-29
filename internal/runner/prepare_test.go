@@ -28,15 +28,15 @@ func model(t *testing.T, s string) *composeModel {
 }
 
 func TestComposeServices(t *testing.T) {
-	got, err := model(t, awkward).services("p")
+	got, err := model(t, awkward).services()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var lines []string
 	for _, s := range got {
-		lines = append(lines, s.Label()+" "+s.Kind+" "+s.Container())
+		lines = append(lines, s.Label()+" "+s.Kind)
 	}
-	want := []string{"db postgres p-db-1", "dns tcp p-dns-1", "mail http p-mail-1", "mail-1025 tcp p-mail-1", "web-store http p-web_store-1"}
+	want := []string{"db postgres", "dns tcp", "mail http", "mail-1025 tcp", "web-store http"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("got  %q\nwant %q", lines, want)
 	}
@@ -47,7 +47,7 @@ func TestComposeServices(t *testing.T) {
 
 func TestComposeOverrideKeepsWorktreesApart(t *testing.T) {
 	m := model(t, awkward)
-	svcs, _ := m.services("p")
+	svcs, _ := m.services()
 	for i := range svcs {
 		svcs[i].Port = 41000 + i
 	}
@@ -66,9 +66,6 @@ func TestComposeOverrideKeepsWorktreesApart(t *testing.T) {
 	if strings.Contains(got, "mine") || strings.Contains(got, "shared") {
 		t.Errorf("renamed what was already apart, or shared on purpose:\n%s", got)
 	}
-	if n := m.networks("p", svcs); !slices.Equal(n, []string{"p_back", "p_default"}) {
-		t.Errorf("networks %q", n)
-	}
 }
 
 func TestComposeRefusesWhatCannotBeKeptApart(t *testing.T) {
@@ -77,7 +74,7 @@ func TestComposeRefusesWhatCannotBeKeptApart(t *testing.T) {
 		`{"services":{"a":{"labels":{"flashpoint.port":"1"},"expose":["2"]}}}`:           "no such port",
 		`{"services":{"a":{"labels":{"flashpoint.protocol":"grpcish"},"expose":["2"]}}}`: "use http, postgres or tcp",
 	} {
-		if _, err := model(t, in).services("p"); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := model(t, in).services(); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", in, err)
 		}
 	}

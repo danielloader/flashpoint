@@ -115,19 +115,19 @@ type apiServer struct {
 	started  bool
 	read     time.Time // when the last build began to read the sources
 
-	p       *proc.Proc
-	gate    func(context.Context, func()) (func(), bool)
-	svc     *services
-	sum     [sha256.Size]byte // of bin, when the build writes a file at $OUT
-	built   bool              // a build has succeeded, so a restart alone can run it
-	off     *offline
-	rec     *capture.Recorder // the HTTP capture, or nil
-	gateway bool              // the daemon's gateway must reach the API
-	exited  chan *proc.Proc
-	tail    *tail
-	dials   *dialCounter
-	builds  int
-	logs    map[string]string
+	p      *proc.Proc
+	gate   func(context.Context, func()) (func(), bool)
+	svc    *services
+	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
+	built  bool              // a build has succeeded, so a restart alone can run it
+	off    *offline
+	rec    *capture.Recorder // the HTTP capture, or nil
+	ipv4   bool              // the gateway reaches the API on 127.0.0.1 only
+	exited chan *proc.Proc
+	tail   *tail
+	dials  *dialCounter
+	builds int
+	logs   map[string]string
 }
 
 func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
@@ -324,7 +324,7 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		msg = fmt.Sprintf("ready in %s (restart only)", event.Seconds(total))
 	}
 	a.log.infof(event.API, "%s", msg)
-	if a.gateway && !onIPv4(ctx, a.dials, a.plan.APIPort) {
+	if a.ipv4 && !onIPv4(ctx, a.dials, a.plan.APIPort) {
 		a.log.errorf(event.API, "%s", ipv6Only(a.plan.APIPort))
 	}
 	a.log.update(func(s *event.Status) {

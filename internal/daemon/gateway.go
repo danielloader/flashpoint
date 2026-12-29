@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -39,9 +40,16 @@ import (
 // 127.0.0.1/_flashpoint/<name> for the API, as most programs cannot resolve
 // a *.localhost name without the network's help.
 //
-// Traefik fetches its routes from the daemon every second. Servers on this
-// machine it reaches through host.docker.internal; containers by name, as
-// the daemon joins it to each stack's network. It needs no Docker socket.
+// Traefik fetches its routes from the daemon every second. It reaches every
+// server, containers included, on the port it has on this machine, so it
+// needs neither the stacks' networks nor the Docker socket. How it reaches
+// this machine depends on where Docker runs:
+//
+//   - macOS: Docker is in a virtual machine, whose host.docker.internal
+//     leads to this machine's 127.0.0.1.
+//   - Linux: Docker is on this machine, but a container has a network of its
+//     own, from which 127.0.0.1 is out of reach. So Traefik shares this
+//     machine's network.
 type gateway struct {
 	d       *Daemon
 	project string // its compose project
@@ -49,12 +57,14 @@ type gateway struct {
 	token   string // in every path of the daemon's listener
 	ln      net.Listener
 	ports   config.Gateway
+	host    string       // this machine, as Traefik names it
+	shares  bool         // Traefik shares this machine's network
+	ipv6    bool         // this machine has ::1
 	gen     atomic.Int64 // the routes' version, which settle waits for
 }
 
 const (
 	traefikImage = "traefik:v3.8.3"
-	fromDocker   = "host.docker.internal"
 )
 
 // gatewayImage lets a machine use its own mirror of the image.
@@ -68,12 +78,8 @@ func gatewayImage() string {
 // openGateway starts Traefik. Without Docker, or with the port taken, it
 // returns an error and worktrees get localhost ports instead.
 func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
-	if runtime.GOOS != "darwin" {
-		// Docker on Linux cannot reach a server on this machine's
-		// 127.0.0.1, which is where dev servers listen.
-		return nil, errors.New("it runs on macOS only so far")
-	}
 	g := &gateway{d: d, project: "flashpoint-gateway", file: filepath.Join(d.opts.StateDir, "gateway.yaml"), token: rand.Text()}
+	g.reach(runtime.GOOS)
 	if d.opts.GatewayProject != "" {
 		g.project = d.opts.GatewayProject
 	}
@@ -85,7 +91,7 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 	if !runner.PortFree(d.opts.RouterPort) {
 		return nil, fmt.Errorf("port %d is in use; pick another with flashpoint daemon --router-port", d.opts.RouterPort)
 	}
-	g.ports = config.Gateway{Web: d.opts.RouterPort}
+	g.ports = config.Gateway{Web: d.opts.RouterPort, IPv4Only: !g.shares}
 	for _, p := range []int{d.opts.PostgresPort, 15432, 25432} {
 		if p > 0 && runner.PortFree(p) {
 			g.ports.Postgres = p
@@ -117,6 +123,18 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 	return g, nil
 }
 
+// reach decides how Traefik reaches this machine.
+func (g *gateway) reach(goos string) {
+	g.host, g.shares = "host.docker.internal", false
+	if goos == "linux" {
+		g.host, g.shares = "localhost", true
+	}
+	if ln, err := net.Listen("tcp", "[::1]:0"); err == nil {
+		ln.Close()
+		g.ipv6 = true
+	}
+}
+
 func (g *gateway) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -128,29 +146,55 @@ func (g *gateway) close() {
 
 // own is the daemon's listener as Traefik reaches it.
 func (g *gateway) own() string {
-	return "http://" + net.JoinHostPort(fromDocker, strconv.Itoa(g.ln.Addr().(*net.TCPAddr).Port))
+	return "http://" + net.JoinHostPort(g.host, strconv.Itoa(g.ln.Addr().(*net.TCPAddr).Port))
+}
+
+// entryPoints are the names of the port's entry points: one for each address
+// when Traefik listens on this machine itself.
+func (g *gateway) entryPoints(name string) []string {
+	if g.shares && g.ipv6 {
+		return []string{name, name + "6"}
+	}
+	return []string{name}
 }
 
 func (g *gateway) compose() []byte {
-	var ports []string
-	for _, ip := range []string{"127.0.0.1", "[::1]"} {
-		ports = append(ports, fmt.Sprintf("%q", fmt.Sprintf("%s:%d:8000", ip, g.ports.Web)), fmt.Sprintf("%q", fmt.Sprintf("%s:%d:5432", ip, g.ports.Postgres)))
+	args := []string{
+		"--providers.http.endpoint=" + g.own() + "/" + g.token + "/rules",
+		"--providers.http.pollinterval=1s",
+		"--providers.providersthrottleduration=100ms",
+		"--global.sendanonymoususage=false",
+		"--global.checknewversion=false",
 	}
-	return []byte(fmt.Sprintf(`# Written by flashpoint; do not edit.
-services:
-  traefik:
-    image: %q
-    command:
-      - --entrypoints.web.address=:8000
-      - --entrypoints.postgres.address=:5432
-      - --providers.http.endpoint=%s/%s/rules
-      - --providers.http.pollinterval=1s
-      - --providers.providersthrottleduration=100ms
-      - --global.sendanonymoususage=false
-      - --global.checknewversion=false
-    ports: [%s]
-    extra_hosts: ["%s:host-gateway"]
-`, gatewayImage(), g.own(), g.token, strings.Join(ports, ", "), fromDocker))
+	var ports []string
+	for _, e := range []struct {
+		name         string
+		inside, port int
+	}{{"web", 8000, g.ports.Web}, {"postgres", 5432, g.ports.Postgres}} {
+		if g.shares {
+			// This machine's own addresses, so nobody else can connect.
+			args = append(args, fmt.Sprintf("--entrypoints.%s.address=127.0.0.1:%d", e.name, e.port))
+			if g.ipv6 {
+				args = append(args, fmt.Sprintf("--entrypoints.%s6.address=[::1]:%d", e.name, e.port))
+			}
+			continue
+		}
+		args = append(args, fmt.Sprintf("--entrypoints.%s.address=:%d", e.name, e.inside))
+		ports = append(ports, fmt.Sprintf("127.0.0.1:%d:%d", e.port, e.inside))
+		if g.ipv6 {
+			ports = append(ports, fmt.Sprintf("[::1]:%d:%d", e.port, e.inside))
+		}
+	}
+	service := obj{"image": gatewayImage(), "command": args}
+	if g.shares {
+		service["network_mode"] = "host"
+	} else {
+		service["ports"] = ports
+		service["extra_hosts"] = []string{g.host + ":host-gateway"}
+	}
+	// JSON is YAML too.
+	b, _ := json.MarshalIndent(obj{"services": obj{"traefik": service}}, "", "  ")
+	return append([]byte("# Written by flashpoint; do not edit.\n"), b...)
 }
 
 // docker runs a docker command, whose output is only worth showing when it
@@ -167,27 +211,6 @@ func (g *gateway) docker(ctx context.Context, args ...string) error {
 		return fmt.Errorf("docker %s: %s", args[0], strings.TrimSpace(out.String()))
 	}
 	return nil
-}
-
-// attach joins the gateway to the networks, so it reaches their containers.
-func (g *gateway) attach(ctx context.Context, networks []string) error {
-	for _, n := range networks {
-		err := g.docker(ctx, "network", "connect", n, g.project+"-traefik-1")
-		if err != nil && !strings.Contains(err.Error(), "already exists") {
-			return err
-		}
-	}
-	return g.settle(ctx)
-}
-
-// detach leaves the networks: Docker does not remove one still in use.
-func (g *gateway) detach(networks []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	for _, n := range networks {
-		// It fails when the gateway or the network has already gone.
-		_ = g.docker(ctx, "network", "disconnect", "-f", n, g.project+"-traefik-1")
-	}
 }
 
 // settle returns once Traefik serves the routes as they are now. Every
@@ -257,7 +280,7 @@ type obj = map[string]any
 func (g *gateway) routes() obj {
 	d := g.d
 	server := func(url string) obj { return obj{"loadBalancer": obj{"servers": []obj{{"url": url}}}} }
-	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", fromDocker, port)) }
+	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.host, port)) }
 	// Read before the routes: they are then at least as new as it says.
 	gen := g.gen.Load()
 	routers := obj{
@@ -310,15 +333,14 @@ func (g *gateway) routes() obj {
 			add(config.RouteLabel(n), here(p))
 		}
 		for _, s := range w.plan.Services {
-			to := net.JoinHostPort(s.Container(), strconv.Itoa(s.Target))
 			switch s.Kind {
 			case config.HTTPPort:
-				add(s.Label(), server("http://"+to))
+				add(s.Label(), here(s.Port))
 			case config.PostgresPort:
 				id := name + "--" + s.Label()
 				// Traefik ends the TLS, with a certificate of its own.
-				tcpRouters[id] = obj{"entryPoints": []string{"postgres"}, "rule": "HostSNI(`" + config.RouteHost(name, s.Label()) + "`)", "service": id, "tls": obj{"options": "postgres"}}
-				tcpServices[id] = obj{"loadBalancer": obj{"servers": []obj{{"address": to}}}}
+				tcpRouters[id] = obj{"entryPoints": g.entryPoints("postgres"), "rule": "HostSNI(`" + config.RouteHost(name, s.Label()) + "`)", "service": id, "tls": obj{"options": "postgres"}}
+				tcpServices[id] = obj{"loadBalancer": obj{"servers": []obj{{"address": net.JoinHostPort(g.host, strconv.Itoa(s.Port))}}}}
 			}
 		}
 	}

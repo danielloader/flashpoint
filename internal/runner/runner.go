@@ -55,8 +55,7 @@ type Options struct {
 	// are then http://<name>.localhost:<port> and the like.
 	Gateway config.Gateway
 	// Attach is called once the compose stacks are up, before the API first
-	// starts: the daemon joins its gateway to their networks and returns
-	// when the services can be reached.
+	// starts, and returns when the gateway has their routes.
 	Attach func(context.Context) error
 	// Recorder keeps the HTTP exchanges the gateway reports; nil without a
 	// gateway. Captured is called after each `flashpoint http on|off` and
@@ -164,7 +163,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	api.env = apiEnv(plan, base)
 	api.svc.attach = opts.Attach
 	ctlr.svc, ctlr.vars = api.svc, api.vars
-	api.gateway = opts.Gateway.On()
+	api.ipv4 = opts.Gateway.IPv4Only
 	if rec := opts.Recorder; rec != nil {
 		defer rec.Close()
 		api.rec = rec
@@ -183,7 +182,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 
 	var web *webServer
 	if plan.Web != nil {
-		web = &webServer{plan: plan.Web, log: log, gateway: opts.Gateway.On(), env: webEnv(plan, base, opts.Color), dials: &webDials}
+		web = &webServer{plan: plan.Web, log: log, ipv4: opts.Gateway.IPv4Only, env: webEnv(plan, base, opts.Color), dials: &webDials}
 		_, pkg := os.Stat(filepath.Join(plan.Web.Dir, "package.json"))
 		if _, mods := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); pkg == nil && mods != nil {
 			log.errorf(event.Web, "no node_modules in %s; install its dependencies first", rel(plan.Root, plan.Web.Dir))
