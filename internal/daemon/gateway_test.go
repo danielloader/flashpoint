@@ -21,7 +21,7 @@ func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	d.gw = &gateway{d: d, token: "secret", ln: ln, host: "host.docker.internal", ports: config.Gateway{Web: 8000, Postgres: 5432}}
+	d.gw = &gateway{d: d, token: "secret", ln: ln, host: "host.docker.internal", either: "host.docker.internal", ports: config.Gateway{Web: 8000, Postgres: 5432}}
 	rec := capture.New(capture.Options{})
 	d.wts["demo"] = &worktree{Name: "demo", Root: "/src/demo", rec: rec, plan: &config.Plan{
 		APIPort: 41000, Web: &config.WebPlan{Port: 41001}, Ports: map[string]int{"portal_web": 41002},
@@ -155,7 +155,7 @@ func TestGatewayPerPlatform(t *testing.T) {
 	g.reach("linux")
 	g.ipv6 = true
 	file := string(g.compose())
-	for _, want := range []string{`"network_mode": "host"`, `WEB_ADDRESS": "127.0.0.1:8000"`, `WEB6_ADDRESS": "[::1]:8000"`, `POSTGRES_ADDRESS": "127.0.0.1:5432"`, `ENDPOINT": "http://localhost:`} {
+	for _, want := range []string{`"network_mode": "host"`, `WEB_ADDRESS": "127.0.0.1:8000"`, `WEB6_ADDRESS": "[::1]:8000"`, `POSTGRES_ADDRESS": "127.0.0.1:5432"`, `ENDPOINT": "http://127.0.0.1:`} {
 		if !strings.Contains(file, want) {
 			t.Errorf("linux lacks %s:\n%s", want, file)
 		}
@@ -165,6 +165,12 @@ func TestGatewayPerPlatform(t *testing.T) {
 	}
 	if strings.Contains(file, `"command"`) {
 		t.Error("the token would show in the machine's process list")
+	}
+	routes, _ := json.Marshal(g.routes())
+	for _, want := range []string{"http://localhost:41000", "http://localhost:41001", "http://127.0.0.1:41005", "127.0.0.1:41004"} {
+		if !strings.Contains(string(routes), want) {
+			t.Errorf("linux routes lack %s: %s", want, routes)
+		}
 	}
 	g.reach("darwin")
 	file = string(g.compose())

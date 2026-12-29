@@ -57,7 +57,8 @@ type gateway struct {
 	token   string // in every path of the daemon's listener
 	ln      net.Listener
 	ports   config.Gateway
-	host    string       // this machine, as Traefik names it
+	host    string       // this machine's 127.0.0.1, as Traefik names it
+	either  string       // this machine's 127.0.0.1 or ::1, for a dev server
 	shares  bool         // Traefik shares this machine's network
 	ipv6    bool         // this machine has ::1
 	gen     atomic.Int64 // the routes' version, which settle waits for
@@ -125,9 +126,11 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 
 // reach decides how Traefik reaches this machine.
 func (g *gateway) reach(goos string) {
-	g.host, g.shares = "host.docker.internal", false
+	g.host, g.either, g.shares = "host.docker.internal", "host.docker.internal", false
 	if goos == "linux" {
-		g.host, g.shares = "localhost", true
+		// What flashpoint knows to be on 127.0.0.1 is asked for there: on
+		// ::1, someone else could be listening on the same port.
+		g.host, g.either, g.shares = "127.0.0.1", "localhost", true
 	}
 	if ln, err := net.Listen("tcp", "[::1]:0"); err == nil {
 		ln.Close()
@@ -283,7 +286,8 @@ type obj = map[string]any
 func (g *gateway) routes() obj {
 	d := g.d
 	server := func(url string) obj { return obj{"loadBalancer": obj{"servers": []obj{{"url": url}}}} }
-	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.host, port)) }
+	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.either, port)) }
+	container := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.host, port)) }
 	// Read before the routes: they are then at least as new as it says.
 	gen := g.gen.Load()
 	routers := obj{
@@ -338,7 +342,7 @@ func (g *gateway) routes() obj {
 		for _, s := range w.plan.Services {
 			switch s.Kind {
 			case config.HTTPPort:
-				add(s.Label(), here(s.Port))
+				add(s.Label(), container(s.Port))
 			case config.PostgresPort:
 				id := name + "--" + s.Label()
 				// Traefik ends the TLS, with a certificate of its own.
