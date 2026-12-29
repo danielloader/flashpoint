@@ -22,6 +22,8 @@ type State struct {
 	// Unpushed is how many commits no remote has, whether or not the
 	// branch follows one there. It stays 0 in a repository with no remote.
 	Unpushed int `json:"unpushed"`
+	// Head is the last commit.
+	Head string `json:"head,omitempty"`
 }
 
 // Read asks git about the worktree at dir. ok is false when it cannot say:
@@ -31,7 +33,6 @@ func Read(ctx context.Context, dir string) (s State, ok bool) {
 	if err != nil {
 		return s, false
 	}
-	born := false
 	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
 		switch {
 		case strings.HasPrefix(l, "# branch.head "):
@@ -39,12 +40,14 @@ func Read(ctx context.Context, dir string) (s State, ok bool) {
 				s.Branch = ""
 			}
 		case strings.HasPrefix(l, "# branch.oid "):
-			born = l != "# branch.oid (initial)"
+			if s.Head = strings.TrimPrefix(l, "# branch.oid "); s.Head == "(initial)" {
+				s.Head = ""
+			}
 		case l != "" && !strings.HasPrefix(l, "#"):
 			s.Changed++
 		}
 	}
-	if !born {
+	if s.Head == "" {
 		return s, true
 	}
 	if refs, err := git(ctx, dir, "for-each-ref", "--count=1", "refs/remotes"); err != nil || refs == "" {
@@ -54,6 +57,13 @@ func Read(ctx context.Context, dir string) (s State, ok bool) {
 		s.Unpushed, _ = strconv.Atoi(strings.TrimSpace(n))
 	}
 	return s, true
+}
+
+// Within reports whether commit has everything the worktree's last commit
+// has.
+func Within(ctx context.Context, dir, commit string) bool {
+	_, err := git(ctx, dir, "merge-base", "--is-ancestor", "HEAD", commit)
+	return err == nil
 }
 
 // git runs a command that only reads. It takes no lock, so it never makes

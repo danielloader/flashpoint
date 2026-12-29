@@ -166,14 +166,15 @@ func TestClickTabAndLink(t *testing.T) {
 func TestStatusLinksAreHyperlinks(t *testing.T) {
 	m, _ := testModel()
 	st := stack(event.Ready, "")
-	st.Components[0].LastReady = 1400 * time.Millisecond
+	c := &st.Components[0]
+	c.LastBuild, c.LastReload, c.Since = 1400*time.Millisecond, 80*time.Millisecond, time.Now()
 	m.Update(statusMsg(st))
 	press(m, "2")
 	out := m.render()
 	if !strings.Contains(out, "\x1b]8;;http://api.alpha.localhost") {
 		t.Fatal("no OSC 8 link to the component")
 	}
-	if !strings.Contains(ansi.Strip(out), "rebuilt in 1.4s") {
+	if !strings.Contains(ansi.Strip(out), "build 1.4s · reload 80ms · just now") {
 		t.Fatal("no rebuild time")
 	}
 }

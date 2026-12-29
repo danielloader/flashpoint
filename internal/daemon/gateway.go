@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/config"
+	"github.com/danielloader/flashpoint/internal/pull"
 	"github.com/danielloader/flashpoint/internal/runner"
 )
 
@@ -394,6 +395,17 @@ var indexPage = template.Must(template.New("index").Funcs(template.FuncMap{
 		}
 		return "bad"
 	},
+	"pull": func(p *pull.Request) string {
+		switch {
+		case p.State == "merged":
+			return "push"
+		case p.State == "closed", p.Checks == "failing":
+			return "bad"
+		case p.Checks == "pending":
+			return "busy"
+		}
+		return "ok"
+	},
 	// Only flashpoint's own addresses, whose postgres:// html/template
 	// would otherwise refuse.
 	"href": func(address string) template.URL { return template.URL(address) },
@@ -403,26 +415,29 @@ var indexPage = template.Must(template.New("index").Funcs(template.FuncMap{
 <style>
 :root{color-scheme:light dark;--ink:#17202b;--dim:#5b6878;--bg:#f4f6f8;--card:#fff;--line:#dde3ea;--link:#0b5cad;--ok:#1a7f37;--busy:#b26a00;--bad:#c62f21;--push:#6f42c1;--miss:#fde8e6}
 @media (prefers-color-scheme:dark){:root{--ink:#e3e8ee;--dim:#93a1b1;--bg:#12171d;--card:#1a2129;--line:#35414e;--link:#6cb6ff;--ok:#3fb950;--busy:#e3a008;--bad:#f85149;--push:#b392f0;--miss:#3a1f1c}}
-body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:1040px;margin:40px auto;padding:0 16px;color:var(--ink);background:var(--bg)}
+body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:1160px;margin:40px auto;padding:0 16px;color:var(--ink);background:var(--bg)}
 h1{font-size:20px} h2{font-size:17px;margin:0} a{color:var(--link)} small{color:var(--dim)}
 header{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;margin:32px 0 2px}
 table{border-collapse:collapse;width:100%;background:var(--card);margin-top:8px} td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-td:first-child{width:21%} td:nth-child(2){width:13%} code,td a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
+td:first-child{width:19%} td:nth-child(2){width:21%} code,td a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
 .light{white-space:nowrap} .light::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:currentColor}
 .ok::before{color:var(--ok)} .busy::before{color:var(--busy)} .bad::before{color:var(--bad)} .push::before{color:var(--push)}
 .tag{border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:6px;font-size:12px;color:var(--dim)}
+.version,.version a{font-size:12px;font-weight:400;color:var(--dim)} .version a:not(:hover){text-decoration:none}
+.time{display:block;color:var(--dim);font-size:12px;margin-left:16px}
 .miss{background:var(--miss);padding:10px 14px;border-radius:6px}
 </style>
 <main>
-<h1>⚡ flashpoint{{if .One}} <small><a href="{{.Home}}">every worktree</a></small>{{end}}</h1>
+<h1>⚡ flashpoint{{with .Build.Shown}} <small class="version">{{if $.Build.Release}}<a href="{{$.Build.Release}}">{{.}}</a>{{else}}{{.}}{{end}}</small>{{end}}{{if .One}} <small><a href="{{.Home}}">every worktree</a></small>{{end}}</h1>
 {{if .Missing}}<p class="miss">Nothing answers at <code>{{.Host}}</code>.{{if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</p>{{end}}
 {{range .Rows}}<header><h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
 {{with .Git}}{{if .Changed}}<span class="light busy">{{.Changed}} uncommitted</span>{{end}}
 {{if .Unpushed}}<span class="light push">{{.Unpushed}} not pushed</span>{{end}}
 {{if not (or .Changed .Unpushed)}}<span class="light ok">committed and pushed</span>{{end}}
-{{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}</header>
+{{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}
+{{with .Pull}}<span class="light {{pull .}}">{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}</header>
 <small>{{.Root}}</small>
-<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
+<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span>{{with .Timing}}<span class="time">{{.}}</span>{{end}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
 {{end}}{{range .Status.Services}}<tr><td>{{.Name}}<span class="tag">container</span></td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .Link}}<a href="{{href .Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}</td></tr>
 {{end}}</table>
 {{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
@@ -455,8 +470,9 @@ func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 	page := struct {
 		Rows                  []Info
 		One, Home, Host, Name string
+		Build                 BuildInfo
 		Missing               bool
-	}{Rows: d.List(), Host: r.Host, Home: d.gateway().URL("localhost")}
+	}{Rows: d.List(), Build: d.opts.Build, Host: r.Host, Home: d.gateway().URL("localhost")}
 	if rest, ok := strings.CutSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost"); ok {
 		i := slices.IndexFunc(page.Rows, func(in Info) bool { return in.Name == rest })
 		if i >= 0 {

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/gitlock"
 	"github.com/danielloader/flashpoint/internal/gitstate"
+	"github.com/danielloader/flashpoint/internal/pull"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/sock"
 )
@@ -109,8 +111,9 @@ type Daemon struct {
 	gwErr error
 	ready chan struct{}
 
-	git  gitstate.Cache
-	gwMu sync.Mutex // guards gwErr, and is held while the gateway opens
+	git   gitstate.Cache
+	pulls pull.Cache
+	gwMu  sync.Mutex // guards gwErr, and is held while the gateway opens
 
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
@@ -157,6 +160,8 @@ type Info struct {
 	// Git is its uncommitted and unpushed work, in a listing; nil when git
 	// cannot say.
 	Git *gitstate.State `json:"git,omitempty"`
+	// Pull is its branch's pull request, once gh has found one.
+	Pull *pull.Request `json:"pull,omitempty"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -634,7 +639,14 @@ func (d *Daemon) List() []Info {
 		}
 	}
 	for i, g := range d.git.Read(roots) {
-		out[i].Git = g
+		out[i].Git, out[i].Pull = g, d.pulls.Read(roots[i], g)
+		if out[i].Pull.Merged() && g.Unpushed > 0 {
+			// Merged, often as one new commit, and its branch deleted: no
+			// remote has these commits, but the work is in.
+			in := *g
+			in.Unpushed = 0
+			out[i].Git = &in
+		}
 	}
 	return out
 }
@@ -842,4 +854,24 @@ func (d *Daemon) unlock(w *worktree) {
 	if err := gitlock.UnlockDir(w.lockDir); err != nil {
 		d.logf("%s: could not unlock the worktree: %v", w.Name, err)
 	}
+}
+
+// releaseTag is a version made by a release, not one built from a commit in
+// between ("v0.6.0-rc.3.0.20261229…") or from a changed checkout ("+dirty").
+var releaseTag = regexp.MustCompile(`^v?(\d+\.\d+\.\d+(-[a-z]+\.\d+)?)$`)
+
+// Release is the page of the release v was built from, or "".
+func (b BuildInfo) Release() string {
+	if m := releaseTag.FindStringSubmatch(b.Version); m != nil {
+		return "https://github.com/danielloader/flashpoint/releases/tag/v" + m[1]
+	}
+	return ""
+}
+
+// Shown is the version as people write it, with its v.
+func (b BuildInfo) Shown() string {
+	if b.Version != "" && b.Version[0] >= '0' && b.Version[0] <= '9' {
+		return "v" + b.Version
+	}
+	return b.Version
 }

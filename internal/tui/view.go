@@ -183,8 +183,8 @@ func (m *model) statusRow() string {
 		switch {
 		case c.State == event.Building && c.Serving:
 			put(sDim.Render("  the last build still runs"))
-		case c.LastReady > 0 && c.State == event.Ready && c.Rebuilt:
-			put(sDim.Render("  rebuilt in " + event.Seconds(c.LastReady)))
+		case c.State == event.Ready:
+			put(sDim.Render("  " + c.Timing(m.now)))
 		}
 	} else {
 		for i, c := range m.status.Components {

@@ -77,12 +77,57 @@ type Component struct {
 	Rebuilt   bool
 	LastBuild time.Duration
 	LastReady time.Duration // save to serving, for the last restart
+	// LastReload is the part of LastReady from stopping the old build until
+	// the new one answered: how long nothing did.
+	LastReload time.Duration
+	Since      time.Time // when State last changed
 	// ErrorSeq is the first line of the last failed build's output.
 	ErrorSeq uint64
 	// URL is where a person reaches it, and Local its own port; "" for one
 	// without an address.
 	URL   string
 	Local string
+}
+
+// Timing says how long the last build and reload took, and how long ago; or
+// how long what is under way has been.
+func Timing(state string, build, reload time.Duration, since, now time.Time) string {
+	if since.IsZero() {
+		return ""
+	}
+	var parts []string
+	switch state {
+	case "starting", "building", "queued":
+		return Seconds(max(0, now.Sub(since)))
+	case "ready", "build failed":
+		if build > 0 {
+			parts = append(parts, "build "+Seconds(build))
+		}
+		if reload > 0 {
+			parts = append(parts, "reload "+Seconds(reload))
+		}
+	}
+	return strings.Join(append(parts, Ago(now.Sub(since))), " · ")
+}
+
+// Timing is the component's.
+func (c Component) Timing(now time.Time) string {
+	return Timing(c.State.String(), c.LastBuild, c.LastReload, c.Since, now)
+}
+
+// Ago is a time in the past, roughly.
+func Ago(d time.Duration) string {
+	switch {
+	case d < 5*time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
 // Status is a snapshot of a worktree's stack.

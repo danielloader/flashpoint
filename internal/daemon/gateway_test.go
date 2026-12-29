@@ -45,6 +45,23 @@ func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
 	return g, rec
 }
 
+func TestBuildInfo(t *testing.T) {
+	const at = "https://github.com/danielloader/flashpoint/releases/tag/"
+	for v, want := range map[string][2]string{
+		"0.6.0-rc.5":        {"v0.6.0-rc.5", at + "v0.6.0-rc.5"}, // a release's binary
+		"v0.6.0-rc.5":       {"v0.6.0-rc.5", at + "v0.6.0-rc.5"}, // go install
+		"v1.2.3":            {"v1.2.3", at + "v1.2.3"},
+		"v0.6.0-rc.5+dirty": {"v0.6.0-rc.5+dirty", ""},
+		"v0.6.0-rc.3.0.20261229210000-aa10d1925555": {"v0.6.0-rc.3.0.20261229210000-aa10d1925555", ""},
+		"dev": {"dev", ""},
+		"":    {"", ""},
+	} {
+		if b := (BuildInfo{Version: v}); b.Shown() != want[0] || b.Release() != want[1] {
+			t.Errorf("%q: %q %q, want %q", v, b.Shown(), b.Release(), want)
+		}
+	}
+}
+
 func ask(g *gateway, method, host, path, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Host = host

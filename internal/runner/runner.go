@@ -197,7 +197,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 	svc.Stop()
 	log.update(func(s *event.Status) {
 		for i := range s.Components {
-			s.Components[i].State, s.Components[i].Serving = event.Offline, false
+			c := &s.Components[i]
+			c.State, c.Serving, c.Since = event.Offline, false, time.Now()
 		}
 	})
 	return nil
@@ -207,7 +208,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 func snapshot(plan *config.Plan, opts Options) ([]event.Component, []event.Service) {
 	var comps []event.Component
 	for _, c := range plan.Components {
-		e := event.Component{Name: c.Name, State: event.Starting, Rebuilt: c.Rebuilt()}
+		e := event.Component{Name: c.Name, State: event.Starting, Since: time.Now(), Rebuilt: c.Rebuilt()}
 		if c.Port > 0 {
 			e.Local = config.Local(c.Port)
 			e.URL = "http://" + e.Local

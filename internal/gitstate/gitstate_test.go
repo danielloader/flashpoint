@@ -25,6 +25,10 @@ func TestRead(t *testing.T) {
 		t.Setenv("GIT_DIR", "/nowhere")
 		s, ok := Read(t.Context(), wt)
 		os.Unsetenv("GIT_DIR")
+		if s.Head == "" {
+			t.Errorf("%s: no head", what)
+		}
+		s.Head = ""
 		if !ok || s != w {
 			t.Errorf("%s: %+v %v, want %+v", what, s, ok, w)
 		}
@@ -55,4 +59,7 @@ func TestRead(t *testing.T) {
 	want("pushed", State{Branch: "feat"})
 	run("-C", wt, "checkout", "-q", "--detach")
 	want("detached", State{})
+	if !Within(t.Context(), wt, "feat") || Within(t.Context(), wt, "main") || Within(t.Context(), wt, "nonsense") {
+		t.Error("Within: feat has this commit, and main does not")
+	}
 }

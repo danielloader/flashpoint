@@ -52,7 +52,6 @@ type wtView struct {
 	name   string
 	info   daemon.Info
 	status event.Status
-	ready  time.Time // when it last became ready
 	log    *model
 }
 
@@ -240,12 +239,7 @@ func (d *dashModel) apply(events []daemon.Event) {
 			delete(lines, e.Worktree)
 		case e.Status != nil:
 			w := d.ensure(e.Worktree)
-			was, _ := w.status.Overall()
-			known := len(w.status.Components) > 0
 			w.status = *e.Status
-			if now, _ := w.status.Overall(); now == event.Ready && was != event.Ready && known {
-				w.ready = d.now
-			}
 			w.log.Update(statusMsg(w.status))
 		case e.Line != nil:
 			d.ensure(e.Worktree)
@@ -486,8 +480,8 @@ func (d *dashModel) overview() string {
 		nameW = max(nameW, len(n))
 		compW = max(compW, lipgloss.Width(d.componentCells(d.wts[n])))
 	}
-	compW = min(compW, max(20, d.width-nameW-61))
-	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-9s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "READY", "TESTS", "ADDRESS")))
+	compW = min(compW, max(20, d.width-nameW-66))
+	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-14s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "RELOAD", "TESTS", "ADDRESS")))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
 	}
@@ -500,10 +494,10 @@ func (d *dashModel) overview() string {
 			name = sKey.Render(name)
 		}
 		ready := "-"
-		if !w.ready.IsZero() {
-			ready = ago(d.now.Sub(w.ready))
+		if c, ok := lastReload(w.status); ok {
+			ready = event.Seconds(c.LastReady) + ", " + event.Ago(d.now.Sub(c.Since))
 		}
-		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 9) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		for _, c := range w.status.Components {
 			if c.State.Failed() && c.Detail != "" {
@@ -574,6 +568,17 @@ func httpCell(s event.HTTPState) string {
 	return "-"
 }
 
+// lastReload is the component that last became ready of those flashpoint
+// rebuilds.
+func lastReload(s event.Status) (last event.Component, ok bool) {
+	for _, c := range s.Components {
+		if c.Rebuilt && c.State == event.Ready && c.LastReady > 0 && c.Since.After(last.Since) {
+			last, ok = c, true
+		}
+	}
+	return last, ok
+}
+
 // gitCell is ● and how many files are not committed, ↑ and how many commits
 // are not pushed, or ✓.
 func gitCell(g *gitstate.State) string {
@@ -599,14 +604,4 @@ func pad(s string, n int) string {
 		return s + strings.Repeat(" ", n-w)
 	}
 	return s
-}
-
-func ago(d time.Duration) string {
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds ago", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	}
-	return fmt.Sprintf("%dh ago", int(d.Hours()))
 }

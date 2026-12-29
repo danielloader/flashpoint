@@ -244,6 +244,16 @@ type ComponentStatus struct {
 	Local   string `json:"local,omitempty"`
 	BuildMs int64  `json:"buildMs,omitempty"`
 	ReadyMs int64  `json:"readyMs,omitempty"`
+	// ReloadMs is how much of ReadyMs nothing answered.
+	ReloadMs int64     `json:"reloadMs,omitempty"`
+	Since    time.Time `json:"since,omitzero"` // when State last changed
+}
+
+// Timing says how long the last build and reload took, or how long what is
+// under way has been.
+func (c ComponentStatus) Timing() string {
+	ms := time.Millisecond
+	return event.Timing(c.State, time.Duration(c.BuildMs)*ms, time.Duration(c.ReloadMs)*ms, c.Since, time.Now())
 }
 
 // Component returns the named component's status.
@@ -263,7 +273,7 @@ func StatusOf(s event.Status) StatusDoc {
 	for _, c := range s.Components {
 		d.Components = append(d.Components, ComponentStatus{
 			Name: c.Name, State: c.State.String(), Detail: c.Detail, Serving: c.Serving, URL: c.URL, Local: c.Local,
-			BuildMs: c.LastBuild.Milliseconds(), ReadyMs: c.LastReady.Milliseconds(),
+			BuildMs: c.LastBuild.Milliseconds(), ReadyMs: c.LastReady.Milliseconds(), ReloadMs: c.LastReload.Milliseconds(), Since: c.Since,
 		})
 	}
 	if s.HTTP != event.HTTPNone {
@@ -287,12 +297,8 @@ func (d StatusDoc) Text() string {
 		if c.URL != "" {
 			line += "  " + c.URL
 		}
-		if c.BuildMs > 0 {
-			line += fmt.Sprintf("  (last build %dms", c.BuildMs)
-			if c.ReadyMs > 0 {
-				line += fmt.Sprintf(", ready in %dms", c.ReadyMs)
-			}
-			line += ")"
+		if t := c.Timing(); t != "" {
+			line += "  (" + t + ")"
 		}
 		if c.Detail != "" {
 			line += "  " + c.Detail

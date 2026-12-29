@@ -42,7 +42,7 @@ Do the same in another worktree and it gets its own names, ports, containers and
 | `postgres.alpha.localhost` | its Postgres, for `psql` and database clients |
 | `http://anything.api.alpha.localhost` | `[api]` too, which can read the name: for tenants, or an S3 server's buckets |
 | `http://alpha.localhost` | a page with links to everything in `alpha` |
-| `http://localhost` | a page with every worktree: the state of each component and container, and the work not yet committed or pushed |
+| `http://localhost` | a page with every worktree: the state of each component and container, how long its last build and reload took, the work not yet committed or pushed, and the branch's pull request |
 
 The names work on macOS and Linux with nothing to set up. Behind them is one [Traefik](https://traefik.io) container that flashpoint starts, tells what to route, and removes when its daemon stops. It listens on this machine only and needs no access to the Docker socket.
 
@@ -52,6 +52,7 @@ The names work on macOS and Linux with nothing to set up. Behind them is one [Tr
 - **Postgres needs TLS** to say which host it wants: use `sslmode=require` (the certificate is Traefik's own). The page and `flashpoint status` give the whole connection string, with the login from the compose file. That is a local database's password, but anyone who can use this machine can read it there. MySQL, Redis and others can't say, so they have a `localhost` port each, which `flashpoint status` shows.
 - **Cookies** are kept per hostname, so signing in to one worktree doesn't sign you out of another.
 - **Requests wait out a restart.** While nothing listens, the gateway tries again until the new build answers. One that reaches the old build at the instant it stops can still get a 502, which is rare outside a load test.
+- **Pull requests** come from [`gh`](https://cli.github.com), if it is installed and signed in; without it there are none. GitHub is asked at most once a minute for each worktree, or after a commit or push, and only while something shows them.
 - **`--port 0` runs without the gateway,** where Docker isn't available: everything is on its own `localhost` port, with no hostnames and no HTTP capture.
 
 ## Configuration
@@ -167,7 +168,7 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint http …` | its requests and responses ([below](#http-capture)) |
 | `flashpoint env [NAME]` | flashpoint's own variables, or one's value |
 | `flashpoint test [-- command]` | run the tests once a slot is free ([below](#tests-share-a-queue)) |
-| `flashpoint ls [--json]` | every worktree, with its state and its uncommitted and unpushed work |
+| `flashpoint ls [--json]` | every worktree, with its state, its uncommitted and unpushed work, and its pull request |
 | `flashpoint logs [name] --all [-f]` | every worktree's logs, labelled |
 | `flashpoint dash [name]` | the dashboard; `q` detaches |
 | `flashpoint daemon [--builds 2] [--tests 2] [--port 80] [--postgres-port 5432]` | run the daemon in the foreground. `up` starts one by itself |

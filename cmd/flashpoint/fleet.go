@@ -25,6 +25,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/gitstate"
+	"github.com/danielloader/flashpoint/internal/pull"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/tui"
 )
@@ -231,6 +232,18 @@ func gitText(g *gitstate.State) string {
 	return orElse(strings.Join(out, ", "), "pushed")
 }
 
+// pullText is a branch's pull request, as "#12 open, checks failing".
+func pullText(p *pull.Request) string {
+	if p == nil {
+		return "-"
+	}
+	s := fmt.Sprintf("#%d %s", p.Number, p.State)
+	if p.Checks != "" {
+		s += ", checks " + p.Checks
+	}
+	return s
+}
+
 func orElse(s, def string) string {
 	if s == "" {
 		return def
@@ -322,7 +335,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tCOMPONENTS\tCONTAINERS\tGIT\tHTTP\tADDRESS\tROOT")
+	fmt.Fprintln(tw, "NAME\tSTATE\tCOMPONENTS\tCONTAINERS\tGIT\tPR\tHTTP\tADDRESS\tROOT")
 	for _, in := range list {
 		var comps, svcs []string
 		for _, c := range in.Status.Components {
@@ -339,8 +352,8 @@ func ls(args []string, stdout, stderr io.Writer) int {
 				svcs = append(svcs, s.Name+" ("+s.State+")")
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, strings.Join(comps, " "),
-			orElse(strings.Join(svcs, " "), "-"), gitText(in.Git), orElse(in.Status.HTTP, "-"), orElse(in.URL, "-"), in.Root)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, strings.Join(comps, " "),
+			orElse(strings.Join(svcs, " "), "-"), gitText(in.Git), pullText(in.Pull), orElse(in.Status.HTTP, "-"), orElse(in.URL, "-"), in.Root)
 	}
 	tw.Flush()
 	return exitOK

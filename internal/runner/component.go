@@ -127,8 +127,12 @@ type component struct {
 func (a *component) set(f func(*event.Component)) {
 	a.log.update(func(s *event.Status) {
 		for i := range s.Components {
-			if s.Components[i].Name == a.plan.Name {
-				f(&s.Components[i])
+			if c := &s.Components[i]; c.Name == a.plan.Name {
+				was := c.State
+				f(c)
+				if c.State != was {
+					c.Since = time.Now()
+				}
 			}
 		}
 	})
@@ -281,7 +285,9 @@ func (a *component) cycle(ctx context.Context, t trigger) Result {
 			os.Remove(a.next())
 			msg := fmt.Sprintf("no change (%s)", event.Seconds(tb))
 			a.log.infof(a.src, "%s", msg)
-			a.set(func(s *event.Component) { s.State, s.Detail, s.LastBuild, s.LastReady = event.Ready, "", tb, 0 })
+			a.set(func(s *event.Component) {
+				s.State, s.Detail, s.LastBuild, s.LastReady, s.LastReload = event.Ready, "", tb, 0, 0
+			})
 			return Result{OK: true, State: "no_change", BuildMs: tb.Milliseconds(), Detail: msg, took: tb}
 		}
 	}
@@ -318,10 +324,11 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		// Nothing to run: built is all it can be.
 		a.log.infof(a.src, "built in %s", event.Seconds(tb))
 		a.set(func(s *event.Component) {
-			s.State, s.Detail, s.Serving, s.LastBuild, s.LastReady = event.Ready, "", true, tb, time.Since(t0)
+			s.State, s.Detail, s.Serving, s.LastBuild, s.LastReady, s.LastReload = event.Ready, "", true, tb, time.Since(t0), 0
 		})
 		return Result{OK: true, State: "ready", BuildMs: tb.Milliseconds(), Detail: "built in " + event.Seconds(tb), took: time.Since(t0)}
 	}
+	a.set(func(s *event.Component) { s.State = event.Starting })
 	if err := a.svc.Up(ctx, t0); err != nil {
 		if ctx.Err() != nil {
 			return Result{}
@@ -356,8 +363,8 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		}
 		return Result{State: "not_ready", BuildMs: tb.Milliseconds(), Detail: detail, Errors: lines(a.tail.String())}
 	}
-	total := time.Since(t0)
-	msg := fmt.Sprintf("ready in %s (build %s, restart %s)", event.Seconds(total), event.Seconds(tb), event.Seconds(time.Since(t1)))
+	total, reload := time.Since(t0), time.Since(t1)
+	msg := fmt.Sprintf("ready in %s (build %s, restart %s)", event.Seconds(total), event.Seconds(tb), event.Seconds(reload))
 	if tb == 0 {
 		msg = fmt.Sprintf("ready in %s (restart only)", event.Seconds(total))
 	}
@@ -366,7 +373,7 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		a.log.errorf(a.src, "%s", ipv6Only(a.plan.Port))
 	}
 	a.set(func(s *event.Component) {
-		s.State, s.Detail, s.Serving, s.LastBuild, s.LastReady = event.Ready, "", true, tb, total
+		s.State, s.Detail, s.Serving, s.LastBuild, s.LastReady, s.LastReload = event.Ready, "", true, tb, total, reload
 	})
 	a.started = true
 	return Result{OK: true, State: "ready", BuildMs: tb.Milliseconds(), Detail: msg, took: total}
@@ -464,7 +471,7 @@ func (a *component) buildFailed(out []byte, tb time.Duration) string {
 	}
 	running := a.p.Running()
 	a.set(func(s *event.Component) {
-		s.State, s.Detail, s.ErrorSeq, s.LastBuild, s.LastReady, s.Serving = event.BuildFailed, summary, first, tb, 0, running
+		s.State, s.Detail, s.ErrorSeq, s.LastBuild, s.LastReady, s.LastReload, s.Serving = event.BuildFailed, summary, first, tb, 0, 0, running
 	})
 	if !running {
 		a.goOffline("the build of " + a.plan.Name + " failed:\n\n" + string(out))
