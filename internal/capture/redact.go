@@ -47,8 +47,11 @@ func redact(ex *Exchange) {
 // punctuation. There is no list for a project to extend, so this errs on
 // the side of masking: X-Api-Key, sessionToken, new_password, and a
 // presigned URL's X-Amz-Signature, but not token_type or max_tokens.
-var secretEnds = []string{"authorization", "cookie", "token", "secret", "password", "passwd", "passphrase", "pwd", "apikey", "privatekey",
+var secretEnds = []string{"authorization", "cookie", "token", "secret", "pwd", "apikey", "privatekey",
 	"secretkey", "secretaccesskey", "signingkey", "encryptionkey", "accesskey", "authkey", "signature", "credential", "credentials", "codeverifier", "sessionid", "otp", "jwt"}
+
+// secretNames are whole names, too short or too particular to be endings.
+var secretNames = []string{"sig", "assertion", "clientassertion", "samlresponse", "samlrequest"}
 
 // secretName reports whether a header, field or parameter holds a secret,
 // by its name.
@@ -59,7 +62,13 @@ func secretName(name string) bool {
 		}
 		return unicode.ToLower(r)
 	}, name)
-	return slices.ContainsFunc(secretEnds, func(end string) bool { return strings.HasSuffix(n, end) })
+	n = strings.TrimRight(n, "0123456789") // password1
+	for _, word := range []string{"password", "passwd", "passphrase"} {
+		if strings.Contains(n, word) { // password_confirmation, passwordHash
+			return true
+		}
+	}
+	return slices.Contains(secretNames, n) || slices.ContainsFunc(secretEnds, func(end string) bool { return strings.HasSuffix(n, end) })
 }
 
 func redactURL(u string) string {
