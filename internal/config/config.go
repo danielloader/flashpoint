@@ -263,6 +263,10 @@ func FindRoot(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// One worktree has one root, whichever link led to it.
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
 	for d := dir; ; d = filepath.Dir(d) {
 		name := filepath.Join(d, FileName)
 		// Lstat: a symlink is judged by who made the link, not its target.

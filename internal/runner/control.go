@@ -184,7 +184,7 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 			lctx, cancel := context.WithCancel(r.Context())
 			defer cancel()
 			defer context.AfterFunc(ctx, cancel)()
-			if ok, err := c.svc.logs(lctx, name, n, sinceBuild, r.URL.Query().Get("follow") != "", flushing{w}); !ok {
+			if ok, err := c.svc.logs(lctx, name, n, sinceBuild, truthy(r.URL.Query().Get("follow")), flushing{w}); !ok {
 				http.Error(w, fmt.Sprintf("no log named %s; use %s", name, strings.Join(append(slices.Clone(logs.Names()), c.svc.names()...), ", ")), http.StatusNotFound)
 			} else if err != nil && lctx.Err() == nil {
 				fmt.Fprintf(w, "docker compose logs: %v\n", err)
@@ -192,8 +192,27 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		for _, l := range lines {
-			fmt.Fprintln(w, l)
+		if !truthy(r.URL.Query().Get("follow")) {
+			for _, l := range lines {
+				fmt.Fprintln(w, l)
+			}
+			return
+		}
+		lines, more, stop := logs.Follow(name, n, sinceBuild)
+		defer stop()
+		out := flushing{w}
+		fmt.Fprint(out, strings.Join(append(lines, ""), "\n"))
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.Context().Done():
+				return
+			case l := <-more:
+				if _, err := fmt.Fprintln(out, l); err != nil {
+					return
+				}
+			}
 		}
 	})
 	return mux

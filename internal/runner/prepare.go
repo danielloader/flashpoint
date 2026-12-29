@@ -165,6 +165,13 @@ func (m *composeModel) services() ([]config.Service, error) {
 		if len(ports) == 0 {
 			continue
 		}
+		// Published twice, it is still one port.
+		same := map[string]bool{}
+		ports = slices.DeleteFunc(ports, func(p config.Service) bool {
+			k := fmt.Sprint(p.Target, p.UDP)
+			defer func() { same[k] = true }()
+			return same[k]
+		})
 		main := 0
 		if v := s.Labels[labelPort]; v != "" {
 			if main = slices.IndexFunc(ports, func(p config.Service) bool { return strconv.Itoa(p.Target) == v }); main < 0 {

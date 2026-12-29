@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -27,6 +28,9 @@ type Request struct {
 	// Checks is "passing", "failing" or "pending", or empty without any.
 	Checks string `json:"checks,omitempty"`
 }
+
+// finished reports whether it takes no more work.
+func (r *Request) finished() bool { return r != nil && (r.State == "merged" || r.State == "closed") }
 
 // Merged reports whether the work is in.
 func (r *Request) Merged() bool { return r != nil && r.State == "merged" }
@@ -51,15 +55,9 @@ const fields = "number,title,url,state,isDraft,headRefOid,statusCheckRollup"
 // find asks GitHub for the branch's pull request; nil when it has none. An
 // error means it could not say.
 func find(ctx context.Context, dir string) (*Request, error) {
-	cmd := exec.CommandContext(ctx, "gh", "pr", "view", "--json", fields)
-	cmd.Dir = dir
-	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") }),
-		"GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, err := gh(ctx, dir, "pr", "view", "--json", fields)
 	if err != nil {
-		if strings.Contains(stderr.String(), "no pull requests found") {
+		if strings.Contains(err.Error(), "no pull requests found") {
 			return nil, nil
 		}
 		return nil, err
@@ -71,10 +69,40 @@ func find(ctx context.Context, dir string) (*Request, error) {
 	r := v.request()
 	// gh goes by the branch's name. One that is finished is this work's
 	// only if it has every commit here, or the name has been used again.
-	if (r.State == "merged" || r.State == "closed") && !gitstate.Within(ctx, dir, v.HeadRefOid) {
-		return nil, nil
+	if r.finished() {
+		in, known := gitstate.Within(ctx, dir, v.HeadRefOid)
+		if !known {
+			// Its last commit was made on GitHub and never fetched.
+			if in, err = lists(ctx, dir, gitstate.Head(ctx, dir)); err != nil {
+				return nil, err
+			}
+		}
+		if !in {
+			return nil, nil
+		}
 	}
 	return r, nil
+}
+
+// lists reports whether the branch's pull request has commit among its own.
+func lists(ctx context.Context, dir, commit string) (bool, error) {
+	out, err := gh(ctx, dir, "pr", "view", "--json", "commits", "--jq", ".commits[].oid")
+	return commit != "" && slices.Contains(strings.Fields(string(out)), commit), err
+}
+
+// gh runs GitHub's command in the worktree, asking nothing of anyone.
+func gh(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.Dir = dir
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") }),
+		"GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("gh: %w: %s", err, stderr.String())
+	}
+	return out, nil
 }
 
 func (v view) request() *Request {
@@ -146,6 +174,12 @@ func (c *Cache) Read(dir string, g *gitstate.State) *Request {
 			c.seen = map[string]*entry{}
 		}
 		c.seen[dir] = e
+	}
+	// One that is finished was found to have the commit that was last then.
+	// It says nothing of a newer one, which must not pass for merged while
+	// GitHub is asked, or cannot be.
+	if e.r.finished() && e.at.Head != g.Head {
+		e.r = nil
 	}
 	// A commit or a push may have changed it.
 	moved := e.at.Head != g.Head || e.at.Unpushed != g.Unpushed

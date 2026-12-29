@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -121,9 +122,9 @@ func (h *hub) publish(e Event) {
 }
 
 // subscribe returns the backlog (each worktree's status, then up to n of
-// its latest lines) and a channel of what happens next. wt "" means every
-// worktree. Call the returned func to stop.
-func (h *hub) subscribe(wt string, n int) ([]Event, <-chan Event, func()) {
+// its latest lines, of source alone if it is not "") and a channel of what
+// happens next. wt "" means every worktree. Call the returned func to stop.
+func (h *hub) subscribe(wt string, source event.Source, n int) ([]Event, <-chan Event, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var backlog []Event
@@ -135,6 +136,9 @@ func (h *hub) subscribe(wt string, n int) ([]Event, <-chan Event, func()) {
 			backlog = append(backlog, Event{Worktree: name, Status: &st})
 		}
 		ls := h.lines[name]
+		if source != "" {
+			ls = slices.DeleteFunc(slices.Clone(ls), func(l event.Line) bool { return l.Source != source })
+		}
 		if n >= 0 && len(ls) > n {
 			ls = ls[len(ls)-n:]
 		}

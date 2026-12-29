@@ -115,6 +115,21 @@ func (w *Watcher) created(dir string) {
 	}
 }
 
+// inside reports the files of a new directory: one moved into place, or
+// filled before it was watched.
+func (w *Watcher) inside(dir string) {
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+		case d.IsDir() && skipDir(d.Name()):
+			return filepath.SkipDir
+		case !d.IsDir() && Relevant(w.opts, p):
+			w.events <- rel(w.opts.Root, p)
+		}
+		return nil
+	})
+}
+
 func skipDir(name string) bool {
 	return name == "node_modules" || strings.HasPrefix(name, ".")
 }
@@ -171,6 +186,8 @@ func (w *Watcher) run() {
 			if ev.Op.Has(fsnotify.Create) {
 				if st, err := os.Stat(ev.Name); err == nil && st.IsDir() {
 					w.created(ev.Name)
+					// What was in it already says nothing more.
+					w.inside(ev.Name)
 					continue
 				}
 			}

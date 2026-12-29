@@ -21,13 +21,22 @@ type Sink struct {
 	mu    sync.Mutex
 	names []string
 	rings map[string]*ring
+	subs  map[*follower]struct{}
+}
+
+// follower is a reader of one log's new lines. One that falls behind loses
+// some rather than slow a build.
+type follower struct {
+	name string
+	ch   chan string
+	lost int
 }
 
 const ringLines = 5000
 
 // New returns a Sink for the named components.
 func New(components []string) *Sink {
-	s := &Sink{rings: map[string]*ring{}}
+	s := &Sink{rings: map[string]*ring{}, subs: map[*follower]struct{}{}}
 	s.names = append(append(s.names, components...), string(event.System), All)
 	for _, name := range s.names {
 		s.rings[name] = &ring{}
@@ -72,11 +81,48 @@ func (s *Sink) Line(l event.Line) {
 		if l.Kind == event.Marker && strings.HasSuffix(text, "no change") {
 			r.noChange()
 		}
+		for f := range s.subs {
+			if f.name == name {
+				f.send(body)
+			}
+		}
 	}
 }
 
 // Status implements event.Sink.
 func (s *Sink) Status(event.Status) {}
+
+func (f *follower) send(l string) {
+	if f.lost > 0 {
+		select {
+		case f.ch <- fmt.Sprintf("… %d lines dropped (this reader fell behind)", f.lost):
+			f.lost = 0
+		default:
+		}
+	}
+	select {
+	case f.ch <- l:
+	default:
+		f.lost++
+	}
+}
+
+// Follow is Tail, and a channel of the lines that come after. Call stop to
+// end it.
+func (s *Sink) Follow(name string, n int, sinceBuild bool) (lines []string, more <-chan string, stop func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := &follower{name: name, ch: make(chan string, 4096)}
+	s.subs[f] = struct{}{}
+	if r := s.rings[name]; r != nil {
+		lines = r.tail(n, sinceBuild)
+	}
+	return lines, f.ch, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.subs, f)
+	}
+}
 
 // Tail returns the last n lines of a log (all of them for n <= 0), or only
 // those since the last build started.

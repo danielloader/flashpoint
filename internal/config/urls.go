@@ -55,13 +55,22 @@ type Service struct {
 }
 
 // Key names the port for allocation and the daemon's registry.
-func (s Service) Key() string { return fmt.Sprintf("compose.%s.%d", s.Name, s.Target) }
+func (s Service) Key() string {
+	k := fmt.Sprintf("compose.%s.%d", s.Name, s.Target)
+	if s.UDP {
+		k += "/udp"
+	}
+	return k
+}
 
 // Label is its hostname label: "dex", or "rustfs-9001" for a second port.
 func (s Service) Label() string {
 	l := strings.ToLower(strings.NewReplacer("_", "-", ".", "-").Replace(s.Name))
 	if !s.Main {
 		l += "-" + strconv.Itoa(s.Target)
+		if s.UDP {
+			l += "-udp" // 443 is often both
+		}
 	}
 	return l
 }

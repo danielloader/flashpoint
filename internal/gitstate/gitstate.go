@@ -4,6 +4,7 @@ package gitstate
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"slices"
@@ -60,10 +61,17 @@ func Read(ctx context.Context, dir string) (s State, ok bool) {
 }
 
 // Within reports whether commit has everything the worktree's last commit
-// has.
-func Within(ctx context.Context, dir, commit string) bool {
+// has. known is false when git cannot say, as this checkout lacks commit.
+func Within(ctx context.Context, dir, commit string) (within, known bool) {
 	_, err := git(ctx, dir, "merge-base", "--is-ancestor", "HEAD", commit)
-	return err == nil
+	var ee *exec.ExitError
+	return err == nil, err == nil || errors.As(err, &ee) && ee.ExitCode() == 1
+}
+
+// Head is the worktree's last commit.
+func Head(ctx context.Context, dir string) string {
+	out, _ := git(ctx, dir, "rev-parse", "HEAD")
+	return strings.TrimSpace(out)
 }
 
 // git runs a command that only reads. It takes no lock, so it never makes

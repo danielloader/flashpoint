@@ -142,7 +142,7 @@ func TestGateway(t *testing.T) {
   echo:
     image: busybox:1.37
     command: ["sh", "-c", "mkdir -p /www/cgi-bin && printf '#!/bin/sh\\necho; env' > /www/cgi-bin/env && chmod +x /www/cgi-bin/env && exec httpd -f -p 80 -h /www"]
-    ports: ["8081:80"]
+    ports: ["8081:80", "8443:443", "8443:443/udp"]
   cache:
     image: busybox:1.37
     command: ["nc", "-lk", "-p", "6379", "-e", "echo", "cache of ${WHO}"]
@@ -321,7 +321,7 @@ volumes:
 	if code, out := httpCLI(t, root, "files"); code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(out, "files of gw-alpha") && !strings.Contains(out, "200") {
 		t.Fatalf("a container's requests: %d %s", code, out)
 	}
-	if code, out := httpCLI(t, root, "on", "cache"); code == 0 || !strings.Contains(out, "api, web, echo, files") {
+	if code, out := httpCLI(t, root, "on", "cache"); code == 0 || !strings.Contains(out, "api, web, echo, echo-443, files") {
 		t.Fatalf("on cache: %d %s", code, out)
 	}
 	if code, out := httpCLI(t, root, "on"); code != 0 {
@@ -378,6 +378,27 @@ volumes:
 	}
 	if body, err := get(fmt.Sprintf("http://api.gw-bare.localhost:%d/api/hello", port)); err != nil || !strings.Contains(body, "Hello from Go") {
 		t.Errorf("gw-bare right after up --wait: %q %v", body, err)
+	}
+
+	// Docker restarted: the gateway and the containers are down, and up has
+	// them all back.
+	if out, err := exec.Command("docker", "stop", "-t", "1", gw+"-traefik-1", runner.Project("gw-alpha")+"-files-1").CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	files := fmt.Sprintf("http://files.gw-alpha.localhost:%d/", port)
+	if _, err := get(files); err == nil {
+		t.Fatal("the gateway still answers")
+	}
+	time.Sleep(500 * time.Millisecond) // for the event
+	if code, out := fp(t, state, root, "up", "--wait"); code != 0 {
+		t.Fatalf("up after a restart: %d %s", code, out)
+	}
+	body, err := get(files)
+	for deadline := time.Now().Add(20 * time.Second); err != nil && time.Now().Before(deadline); body, err = get(files) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil || !strings.Contains(body, "files of gw-alpha") {
+		t.Errorf("files after a restart: %q %v", body, err)
 	}
 
 	// Down with --purge takes everything, networks included, though the

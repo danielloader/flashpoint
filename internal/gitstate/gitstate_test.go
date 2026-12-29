@@ -59,7 +59,9 @@ func TestRead(t *testing.T) {
 	want("pushed", State{Branch: "feat"})
 	run("-C", wt, "checkout", "-q", "--detach")
 	want("detached", State{})
-	if !Within(t.Context(), wt, "feat") || Within(t.Context(), wt, "main") || Within(t.Context(), wt, "nonsense") {
-		t.Error("Within: feat has this commit, and main does not")
+	for commit, want := range map[string][2]bool{"feat": {true, true}, "main": {false, true}, "1234567812345678123456781234567812345678": {false, false}} {
+		if within, known := Within(t.Context(), wt, commit); within != want[0] || known != want[1] {
+			t.Errorf("Within %s: %v %v, want %v", commit, within, known, want)
+		}
 	}
 }

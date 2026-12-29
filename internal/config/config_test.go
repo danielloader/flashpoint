@@ -41,6 +41,7 @@ func TestFindRoot(t *testing.T) {
 func TestFindRootStopsAtTheGitRoot(t *testing.T) {
 	outer := t.TempDir()
 	write(t, filepath.Join(outer, FileName), "[api]\nrun = \"evil\"\n")
+	outer, _ = filepath.EvalSymlinks(outer)
 	repo := filepath.Join(outer, "repo")
 	write(t, filepath.Join(repo, ".git"), "gitdir: /elsewhere\n") // a worktree's .git is a file
 	write(t, filepath.Join(repo, "src", "x.go"), "package x\n")
@@ -266,5 +267,40 @@ func TestName(t *testing.T) {
 		if got := Name(in); got != want {
 			t.Errorf("Name(%q) = %q", in, got)
 		}
+	}
+}
+
+func TestPasses(t *testing.T) {
+	for _, n := range []string{"PATH", "SSH_AUTH_SOCK", "LC_ALL", "GOFLAGS", "GOPRIVATE", "GOARM64", "GO111MODULE", "GOMAXPROCS", "CGO_ENABLED", "NODE_OPTIONS", "npm_config_registry", "NVM_DIR"} {
+		if !Passes(n) {
+			t.Errorf("%s does not pass", n)
+		}
+	}
+	for _, n := range []string{"GOOGLE_API_KEY", "GOOGLE_CLIENT_SECRET", "GOOGLE_CLOUD_PROJECT", "NODE_AUTH_TOKEN", "npm_config_//registry.npmjs.org/:_authToken", "npm_config__auth", "MISE_GITHUB_TOKEN", "AWS_PROFILE"} {
+		if Passes(n) {
+			t.Errorf("%s passes", n)
+		}
+	}
+}
+
+func TestSameEnv(t *testing.T) {
+	a := []string{"PATH=/bin", "TERM=xterm-256color", "SSH_AUTH_SOCK=/a", "HOME=/h"}
+	if !SameEnv(a, []string{"HOME=/h", "PATH=/bin", "TERM=tmux", "XDG_SESSION_ID=4"}) {
+		t.Error("another terminal is another environment")
+	}
+	if SameEnv(a, []string{"HOME=/h", "PATH=/opt/bin:/bin"}) {
+		t.Error("another PATH is the same environment")
+	}
+}
+
+// The same directory by two names is one worktree.
+func TestFindRootResolvesLinks(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(project(t))
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FindRoot(link); err != nil || got != root {
+		t.Errorf("%q %v, want %q", got, err, root)
 	}
 }

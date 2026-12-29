@@ -9,13 +9,13 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/capture"
@@ -113,6 +113,7 @@ type component struct {
 	gate   func(context.Context, func()) (func(), bool)
 	svc    *services
 	sum    [sha256.Size]byte // of what runs, when that is a file
+	wrote  bool              // a build has written the program Run starts
 	built  bool              // a build has succeeded, so a restart alone can run it
 	off    *offline
 	rec    *capture.Recorder // the HTTP capture, or nil
@@ -258,6 +259,7 @@ func (a *component) cycle(ctx context.Context, t trigger) Result {
 	a.set(func(s *event.Component) { s.State = event.Building })
 
 	t0 := time.Now()
+	was := stamp(a.artifact())
 	out, err := a.build(ctx)
 	// The slot is for the build alone, not the restart that follows.
 	release()
@@ -270,8 +272,16 @@ func (a *component) cycle(ctx context.Context, t trigger) Result {
 		return Result{State: "build_failed", BuildMs: tb.Milliseconds(), Detail: summary, Errors: lines(string(out)), took: tb}
 	}
 	// What the build wrote can be compared with what runs, when it is a
-	// file flashpoint can name; anything else always restarts.
+	// file flashpoint can name: the program Run starts, once a build has
+	// been seen to write it (not a launcher, which no build changes), or
+	// $OUT. Anything else always restarts.
 	next := a.artifact()
+	if stamp(next) != was {
+		a.wrote = true
+	}
+	if !a.wrote {
+		next = ""
+	}
 	if st, err := os.Stat(a.next()); err == nil && st.Mode().IsRegular() {
 		next = a.next()
 	}
@@ -428,13 +438,43 @@ func (a *component) next() string { return a.bin + ".next" }
 
 func (a *component) build(ctx context.Context) ([]byte, error) {
 	os.Remove(a.next())
-	cmd := exec.CommandContext(ctx, "sh", "-c", a.plan.Build)
-	cmd.Dir = a.plan.Dir
-	cmd.Env = append(slices.Clone(a.env), "OUT="+a.next())
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
-	err := cmd.Run()
-	return buf.Bytes(), err
+	var mu sync.Mutex
+	var out bytes.Buffer
+	// Under the shim, as what it builds runs: a build that is cancelled, or
+	// whose flashpoint is killed, takes everything it started with it.
+	p, err := proc.Start(proc.Spec{
+		Path: "sh", Args: []string{"-c", a.plan.Build}, Dir: a.plan.Dir,
+		Env:        append(slices.Clone(a.env), "OUT="+a.next()),
+		StopSignal: syscall.SIGTERM, Grace: 2 * time.Second,
+		Line: func(l string) {
+			mu.Lock()
+			defer mu.Unlock()
+			out.WriteString(l + "\n")
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-p.Done():
+	case <-ctx.Done():
+		p.Stop()
+		err = ctx.Err()
+	}
+	if code := p.ExitCode(); err == nil && code != 0 {
+		err = fmt.Errorf("exit code %d", code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return bytes.Clone(out.Bytes()), err
+}
+
+// stamp changes when the file at path is written; "" is no file.
+func stamp(path string) string {
+	if st, err := os.Stat(path); path != "" && err == nil {
+		return fmt.Sprint(st.ModTime().UnixNano(), " ", st.Size())
+	}
+	return ""
 }
 
 // diagnostic is how most compilers begin an error: file.go:12:3: …

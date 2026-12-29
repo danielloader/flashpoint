@@ -211,7 +211,7 @@ func TestRedactJSONAndForm(t *testing.T) {
 		`{"a":1,"password":"cut off mid-v`: `{"a":1,"password":"[redacted]"`,
 		`{"password":{"deep":[1,2`:         `{"password":"[redacted]"`,
 	} {
-		if got := redactJSON(in); got != want {
+		if got := redactJSON(in, false); got != want {
 			t.Errorf("redactJSON(%s)\n got %s\nwant %s", in, got, want)
 		}
 	}
@@ -274,17 +274,18 @@ func TestFormatEscapesTerminalControls(t *testing.T) {
 	}
 }
 
-func TestSecretName(t *testing.T) {
-	for _, n := range []string{"Authorization", "Proxy-Authorization", "Set-Cookie", "X-Api-Key", "api_key", "apikey", "X-Auth-Token", "X-Csrf-Token",
-		"X-Amz-Security-Token", "X-Amz-Signature", "sessionToken", "new_password", "user[password]", "private_key", "client_secret", "AWS_SECRET_ACCESS_KEY",
-		"password_confirmation", "password1", "passwordHash", "sig", "client_assertion", "SAMLResponse"} {
-		if !secretName(n) {
-			t.Errorf("%s would be recorded", n)
-		}
+func TestSecretsInOtherJSON(t *testing.T) {
+	r := recording(Options{})
+	defer r.Close()
+	tap(t, r, "POST", "/api/auth/callback", 200, typed("application/json", `{"code":"abc","x":1}`), typed("application/x-ndjson", "{\"access_token\":\"abc\"}\n{\"code\":404}\n"))
+	e := only(t, r)
+	if e.Request.Body != `{"code":"[redacted]","x":1}` || e.Response.Body != "{\"access_token\":\"[redacted]\"}\n{\"code\":404}\n" {
+		t.Errorf("callback: %q, ndjson: %q", e.Request.Body, e.Response.Body)
 	}
-	for _, n := range []string{"token_type", "max_tokens", "key", "Content-Type", "design", "secretary", "id", "signature_version", "X-Request-Id"} {
-		if secretName(n) {
-			t.Errorf("%s would be masked", n)
-		}
+	if got := redactJSON(`{"grant_type":"authorization_code","code":"abc"}`, false); got != `{"grant_type":"authorization_code","code":"[redacted]"}` {
+		t.Errorf("token request: %s", got)
+	}
+	if got := redactJSON(`{"code":"GB","name":"x"}`, false); got != `{"code":"GB","name":"x"}` {
+		t.Errorf("not a sign-in: %s", got)
 	}
 }

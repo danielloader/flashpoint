@@ -86,13 +86,7 @@ func Start(s Spec) (*Proc, error) {
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			if s.Line != nil {
-				s.Line(sc.Text())
-			}
-		}
+		Lines(pr, s.Line)
 	}()
 	go func() {
 		p.err = cmd.Wait()
@@ -160,4 +154,25 @@ func (p *Proc) Stop() {
 		p.stdin.Close()
 	})
 	<-p.done
+}
+
+// Lines gives each line of r to f, a very long one in pieces, until r ends.
+// A bufio.Scanner would stop at one, and whoever writes to r then waits for
+// ever.
+func Lines(r io.Reader, f func(string)) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	for {
+		part, more, err := br.ReadLine()
+		line = append(line, part...)
+		if err != nil || !more || len(line) >= 1<<20 {
+			if f != nil && (err == nil || len(line) > 0) {
+				f(string(line))
+			}
+			line = line[:0]
+		}
+		if err != nil {
+			return
+		}
+	}
 }

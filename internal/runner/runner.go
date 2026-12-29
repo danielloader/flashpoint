@@ -41,6 +41,8 @@ type Options struct {
 	// Reload rebuilds the components named, or without a name every one
 	// flashpoint rebuilds.
 	Reload <-chan []string
+	// Revive starts any containers that have stopped.
+	Revive <-chan struct{}
 	// OnStart is called once the ports are free and the control socket is
 	// open, so a caller can tell a worktree that started from one that
 	// failed to (Run returns early with the error).
@@ -173,9 +175,12 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 			case <-ctx.Done():
 				return
 			case names := <-opts.Reload:
-				reload(plan, queues, names, "dashboard", nil)
+				reload(plan, queues, names, "dashboard", true, nil)
+			case <-opts.Revive:
+				go svc.Up(ctx, time.Now())
 			case r := <-ctlr.requests:
-				reload(plan, queues, r.names, "cli", r.done)
+				// Asked for by name, it restarts even if nothing changed.
+				reload(plan, queues, r.names, "cli", len(r.names) > 0, r.done)
 			}
 		}
 	}()
@@ -257,8 +262,9 @@ func (a *component) concerns(root string, files []string) []string {
 }
 
 // reload rebuilds the named components, or every one flashpoint rebuilds,
-// or failing that every one there is. done, if set, gets one result for all.
-func reload(plan *config.Plan, queues map[string]*queue, names []string, why string, done chan<- Result) {
+// or failing that every one there is. With force each restarts even if its
+// build changes nothing. done, if set, gets one result for all.
+func reload(plan *config.Plan, queues map[string]*queue, names []string, why string, force bool, done chan<- Result) {
 	for _, n := range names {
 		if queues[n] == nil {
 			if done != nil {
@@ -279,7 +285,7 @@ func reload(plan *config.Plan, queues map[string]*queue, names []string, why str
 	}
 	results := make([]chan Result, len(names))
 	for i, n := range names {
-		t := trigger{reasons: []string{why}}
+		t := trigger{reasons: []string{why}, force: force}
 		if done != nil {
 			results[i] = make(chan Result, 1)
 			t.waiters = waiters(results[i])
@@ -411,6 +417,13 @@ func Purge(plan *config.Plan, sink event.Sink, opts Options) error {
 		e.files = nil
 	}
 	return newServices(plan, opts.Name, e.stack(), &logger{sink: sink}).Purge()
+}
+
+// PurgeProject is Purge for a worktree whose config is gone: what compose
+// made for it is known by its name.
+func PurgeProject(worktree string, env []string, sink event.Sink) error {
+	s := &services{plan: &config.ComposePlan{}, project: Project(worktree), env: config.Passthrough(env), log: &logger{sink: sink}}
+	return s.Purge()
 }
 
 // multi sends events to several sinks.

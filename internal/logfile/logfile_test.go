@@ -165,3 +165,24 @@ func TestOpenPrivateIsOwnerOnly(t *testing.T) {
 		t.Errorf("reopened: %v", st.Mode().Perm())
 	}
 }
+
+func TestFollow(t *testing.T) {
+	s := New([]string{"api", "web"})
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "before"})
+	lines, more, stop := s.Follow("api", 0, false)
+	if !slices.Equal(lines, []string{"before"}) {
+		t.Errorf("tail %q", lines)
+	}
+	s.Line(event.Line{Source: "web", Kind: event.Output, Text: "someone else's"})
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "after"})
+	if got := <-more; got != "after" {
+		t.Errorf("got %q", got)
+	}
+	stop()
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "too late"})
+	select {
+	case l := <-more:
+		t.Errorf("got %q after stop", l)
+	default:
+	}
+}

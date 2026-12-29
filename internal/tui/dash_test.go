@@ -179,3 +179,19 @@ func TestDashShowsTheTestQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestDashClickReachesTheTabUnderIt(t *testing.T) {
+	d, _, _ := testDash()
+	dashPress(d, "enter")
+	d.render()
+	l := d.shown()
+	x := l.tabZones[1].x0 + 1
+	d.Update(tea.MouseClickMsg{X: x, Y: 0, Button: tea.MouseLeft})
+	if l.tab != tabAll {
+		t.Errorf("a click on the crumb went to tab %q", l.tab)
+	}
+	d.Update(tea.MouseClickMsg{X: x, Y: 1, Button: tea.MouseLeft})
+	if l.tab != "api" {
+		t.Errorf("a click on api's tab went to %q", l.tab)
+	}
+}

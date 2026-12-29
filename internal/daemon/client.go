@@ -178,10 +178,16 @@ func (c *Client) Shutdown() error { return c.do("POST", "/shutdown", nil, nil) }
 // with follow, what happens next until ctx ends or the daemon stops. wt ""
 // means every worktree. The channel closes at the end.
 func (c *Client) Events(ctx context.Context, wt string, n int, follow bool) (<-chan Event, error) {
-	q := url.Values{"n": {strconv.Itoa(n)}}
-	if wt != "" {
-		q.Set("wt", wt)
-	}
+	return c.events(ctx, url.Values{"n": {strconv.Itoa(n)}, "wt": {wt}}, follow)
+}
+
+// Lines is Events of every worktree, with the last n lines each has from
+// source, or from all of them when it is "".
+func (c *Client) Lines(ctx context.Context, source string, n int, follow bool) (<-chan Event, error) {
+	return c.events(ctx, url.Values{"n": {strconv.Itoa(n)}, "source": {source}}, follow)
+}
+
+func (c *Client) events(ctx context.Context, q url.Values, follow bool) (<-chan Event, error) {
 	if follow {
 		q.Set("follow", "1")
 	}

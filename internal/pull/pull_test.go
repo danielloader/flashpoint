@@ -67,7 +67,17 @@ func TestCache(t *testing.T) {
 		check("offline", one, 4)
 		time.Sleep(every)
 		check("offline, a minute later", one, 4)
+		err, answer = nil, &Request{Number: 2, State: "merged"}
+		g.Unpushed = 1
+		check("merged", answer, 5)
+		// New work on a merged branch, with GitHub out of reach.
+		err, g.Head = errors.New("offline"), "b"
+		if r := c.Read("/w", &g); r != nil {
+			t.Errorf("a new commit passes for merged: %+v", r)
+		}
+		check("new work, offline", nil, 6)
+		err, answer = nil, nil
 		g.Branch = "other"
-		check("another branch", nil, 5)
+		check("another branch", nil, 7)
 	})
 }

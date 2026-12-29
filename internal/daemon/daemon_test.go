@@ -299,7 +299,7 @@ func TestHubBacklogAndDrops(t *testing.T) {
 		s.Line(event.Line{Seq: uint64(i), Text: fmt.Sprint(i)})
 	}
 	h.sinkFor("b").Line(event.Line{Text: "b0"})
-	backlog, live, done := h.subscribe("a", 3)
+	backlog, live, done := h.subscribe("a", "", 3)
 	defer done()
 	var texts []string
 	for _, e := range backlog {
@@ -447,5 +447,119 @@ func TestUpLocksTheWorktree(t *testing.T) {
 	}
 	if out, err := git("worktree", "remove", "--force", root); err != nil {
 		t.Fatalf("remove after down: %v\n%s", err, out)
+	}
+}
+
+// A worktree on a commit without flashpoint.toml is still in use: its stack
+// and, above all, its data stay.
+func TestMissingConfigIsNotARemovedWorktree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	h := startDaemon(t, state)
+	root := project(t, src, "old-commit")
+	in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in = h.waitReady(in.Name)
+	os.Remove(filepath.Join(root, "flashpoint.toml"))
+	time.Sleep(time.Second) // ten checks
+	if g := greeting(t, port(in)); g != "hi" {
+		t.Fatalf("its stack says %q", g)
+	}
+
+	// Nor does a config that cannot run replace what does.
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[api]\nrnu = 1\n"), 0o644)
+	if _, err := h.c.Up(UpRequest{Root: root, Env: append(env(t, root, "hi"), "GOFLAGS=-mod=mod")}); err == nil || !strings.Contains(err.Error(), "rnu") {
+		t.Fatalf("up with a bad config: %v", err)
+	}
+	if g := greeting(t, port(in)); g != "hi" {
+		t.Fatalf("its stack says %q after a failed up", g)
+	}
+
+	// Brought back while it has no config, it is registered but not
+	// running, and says so.
+	os.Remove(filepath.Join(root, "flashpoint.toml"))
+	h.stop()
+	h = startDaemon(t, state)
+	var list []Info
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if list, _ = h.c.List(); len(list) == 1 && strings.Contains(list[0].Problem, "no flashpoint.toml") {
+			break
+		}
+	}
+	if len(list) != 1 || list[0].Name != "old-commit" || !strings.Contains(list[0].Problem, "no flashpoint.toml") {
+		t.Fatalf("list %+v", list)
+	}
+	// Its name is its data's: nobody else gets it.
+	other := project(t, filepath.Join(src, "elsewhere"), "old-commit")
+	if in, err := h.c.Up(UpRequest{Root: other, Env: env(t, other, "x")}); err != nil || in.Name != "old-commit-2" {
+		t.Fatalf("another of that name: %+v %v", in, err)
+	}
+	if err := h.c.Down("old-commit", false); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	if list, _ := h.c.List(); len(list) != 1 {
+		t.Fatalf("after down: %+v", list)
+	}
+}
+
+// A worktree that could not be brought back comes up as it was, by name and
+// port, not as a new one.
+func TestKeptWorktreeComesBackAsItWas(t *testing.T) {
+	d := New(Options{StateDir: t.TempDir(), Ports: [2]int{43300, 43399}})
+	close(d.ready)
+	root := project(t, t.TempDir(), "dir")
+	root, _ = filepath.EvalSymlinks(root)
+	d.kept = []keptWorktree{{UpRequest{Root: root, Name: "shop", Ports: map[string]int{"api.port": 43342}}, "no Docker"}}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	in, err := d.Up(UpRequest{Root: root, Env: env(t, root, "x")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Down("shop", false)
+	if in.Name != "shop" || port(in) != "localhost:43342" {
+		t.Errorf("came back as %s at %s", in.Name, port(in))
+	}
+	if len(d.kept) != 0 {
+		t.Errorf("still kept: %+v", d.kept)
+	}
+}
+
+// Stopped before it has brought everything back, a daemon forgets nothing.
+func TestInterruptedRestoreForgetsNothing(t *testing.T) {
+	state := t.TempDir()
+	d := New(Options{StateDir: state})
+	src := t.TempDir()
+	var recs []UpRequest
+	for _, n := range []string{"one", "two"} {
+		recs = append(recs, UpRequest{Root: project(t, src, n), Name: n})
+	}
+	b, _ := json.Marshal(recs)
+	os.WriteFile(d.registryPath(), b, 0o600)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.restore(ctx)
+	d.save()
+	if b, _ = os.ReadFile(d.registryPath()); !strings.Contains(string(b), `"one"`) || !strings.Contains(string(b), `"two"`) {
+		t.Fatalf("registry: %s", b)
+	}
+}
+
+func TestSubscribeCountsOneSourcesLines(t *testing.T) {
+	h := newHub()
+	s := h.sinkFor("a")
+	s.Line(event.Line{Source: "api", Text: "the one"})
+	for range 10 {
+		s.Line(event.Line{Source: "web", Text: "noise"})
+	}
+	backlog, _, done := h.subscribe("", "api", 3)
+	defer done()
+	if len(backlog) != 1 || backlog[0].Line.Text != "the one" {
+		t.Fatalf("backlog %+v", backlog)
 	}
 }

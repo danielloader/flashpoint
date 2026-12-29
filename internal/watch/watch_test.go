@@ -171,6 +171,14 @@ func TestWatcherEndToEnd(t *testing.T) {
 	write(t, filepath.Join(root, "notes.txt"), "x")
 	expect()
 	// A directory created after the start is watched once it appears.
+	// So are the files it came with.
+	ready := filepath.Join(t.TempDir(), "ready")
+	write(t, filepath.Join(ready, "sub", "r.go"), "package sub\n")
+	write(t, filepath.Join(ready, "node_modules", "n.go"), "package n\n")
+	if err := os.Rename(ready, filepath.Join(root, "moved")); err != nil {
+		t.Skip(err) // another filesystem
+	}
+	expect("moved/sub/r.go")
 	os.Mkdir(filepath.Join(root, "fresh"), 0o755)
 	time.Sleep(100 * time.Millisecond)
 	write(t, filepath.Join(root, "fresh", "f.go"), "package fresh\n")

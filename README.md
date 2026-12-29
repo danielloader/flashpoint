@@ -139,7 +139,7 @@ A service with `network_mode: host` can't be kept apart, so flashpoint refuses i
 
 The same worktree gets the same environment from any terminal. Later ones win:
 
-1. **From the shell, only what tools need:** `PATH`, `HOME`, the locale, `SSH_AUTH_SOCK`, and Go's, Node's, Docker's and version managers' settings. A secret in an agent's shell never reaches its stack.
+1. **From the shell, only what tools need:** `PATH`, `HOME`, the locale, `SSH_AUTH_SOCK`, and Go's, Node's, Docker's and version managers' settings, except any named like a secret, such as `NODE_AUTH_TOKEN`. A secret in an agent's shell never reaches its stack.
 2. **`[env]`**, for every component and compose.
 3. **The component's own `env`.**
 4. **The env files,** in order, so you can override anything on your own machine. A missing one is skipped. Gitignore `.env.local` and `.env.worktree`.
@@ -162,7 +162,7 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint` | `up`, then the dashboard on this worktree |
 | `flashpoint up [--name n] [--wait]` | run this worktree. `--wait` exits 0 once every component is ready, and 1 with the reason if one fails |
 | `flashpoint down [name...] [--all] [--purge]` | stop it. `--purge` also removes its containers and volumes |
-| `flashpoint reload [component...] [--wait]` | rebuild and restart now: those named, or every one flashpoint rebuilds. With `--wait`, a failure prints the compiler errors and exits 1 |
+| `flashpoint reload [component...] [--wait]` | rebuild and restart now: those named, or every one flashpoint rebuilds whose build changed something. With `--wait`, a failure prints the compiler errors and exits 1 |
 | `flashpoint status [--json]` | its components, containers and addresses |
 | `flashpoint logs <name> [-n 100] [--since-build] [-f]` | the log of a component or a container; `flashpoint` for what flashpoint did, `all` for everything |
 | `flashpoint http …` | its requests and responses ([below](#http-capture)) |
@@ -273,7 +273,7 @@ So an agent brings its stack down before it removes its worktree. Notes:
 - **Scope:** only linked worktrees are locked; the main checkout isn't removed this way.
 - **Forcing:** `git worktree remove -f -f` still forces past it, as it does any lock.
 
-**A removed worktree loses its stack anyway.** A lock doesn't stop `rm -rf` or `-f -f`, so the daemon also checks every 15 seconds that each worktree still has its `flashpoint.toml`. After two misses in a row, it removes the whole stack:
+**A removed worktree loses its stack anyway.** A lock doesn't stop `rm -rf` or `-f -f`, so the daemon also checks every 15 seconds that each worktree's directory is still there. After two misses in a row, it removes the whole stack (a directory that merely has no `flashpoint.toml`, as on an older commit, is left alone, and so is one on a disk that is not mounted):
 - **Processes:** it stops the stack.
 - **Containers:** it removes the compose containers, volumes and network by project name, with no compose file needed.
 - **Registration:** it frees the ports, unlocks git's record of the worktree so `git worktree prune` can tidy it, and unregisters it.

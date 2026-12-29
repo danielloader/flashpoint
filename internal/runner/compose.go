@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -210,12 +209,11 @@ func (s *services) run(ctx context.Context, args []string, byName bool) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sc := bufio.NewScanner(pr)
-		for sc.Scan() {
-			if l := strings.TrimSpace(sc.Text()); l != "" {
+		proc.Lines(pr, func(l string) {
+			if l = strings.TrimSpace(l); l != "" {
 				s.log.line(event.System, event.Output, "compose │ "+l)
 			}
-		}
+		})
 	}()
 	var err error
 	if byName {
@@ -264,8 +262,11 @@ func (s *services) watch(ctx context.Context) {
 				late.Stop()
 				p.Stop()
 				return
-			case <-p.Done(): // Docker restarted, say
+			case <-p.Done():
+				// Docker stopped, say, and the containers with it. If not,
+				// the next look says so.
 				listening = false
+				s.lost()
 			case <-changed:
 				s.refresh(ctx)
 			}
@@ -286,6 +287,7 @@ func (s *services) refresh(ctx context.Context) {
 		return
 	}
 	states := containerStates(out.Bytes())
+	down := false
 	s.log.update(func(st *event.Status) {
 		for i := range st.Services {
 			sv := &st.Services[i]
@@ -295,8 +297,32 @@ func (s *services) refresh(ctx context.Context) {
 			case sv.State != "starting":
 				sv.State = "stopped" // it is gone
 			}
+			down = down || sv.State == "stopped"
 		}
 	})
+	if down {
+		s.startAgain()
+	}
+}
+
+// lost marks every container stopped.
+func (s *services) lost() {
+	s.log.update(func(st *event.Status) {
+		for i := range st.Services {
+			st.Services[i].State = "stopped"
+		}
+	})
+	s.startAgain()
+}
+
+// startAgain has the next Up, which every reload calls, start the stack
+// rather than take it for running.
+func (s *services) startAgain() {
+	// While Up or Stop is at work, what it leaves is right.
+	if s.mu.TryLock() {
+		s.up = false
+		s.mu.Unlock()
+	}
 }
 
 // containerStates reads `docker compose ps --format json`: an object a

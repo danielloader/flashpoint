@@ -209,7 +209,16 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return d, d.key(msg)
 	case tea.MouseMsg:
 		if l := d.shown(); l != nil {
-			l.Update(msg)
+			// The log view starts one row down, under the crumb.
+			switch msg := msg.(type) {
+			case tea.MouseClickMsg:
+				if msg.Y > 0 {
+					msg.Y--
+					l.Update(msg)
+				}
+			case tea.MouseWheelMsg:
+				l.Update(msg)
+			}
 		}
 	}
 	return d, nil
@@ -499,6 +508,9 @@ func (d *dashModel) overview() string {
 		}
 		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
+		if w.info.Problem != "" {
+			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render("not running: "+w.info.Problem), d.width, "…"))
+		}
 		for _, c := range w.status.Components {
 			if c.State.Failed() && c.Detail != "" {
 				rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render(c.Name+": "+c.Detail), d.width, "…"))

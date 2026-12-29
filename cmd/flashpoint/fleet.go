@@ -116,13 +116,6 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitError, err)
 	}
 	defer unlock()
-	// A daemon that has closed its socket may still be stopping its stacks.
-	if pid := daemon.Pid(state); pid > 0 && pid != os.Getpid() {
-		fmt.Fprintf(stderr, "waiting for the previous daemon (pid %d) to stop\n", pid)
-		if !daemon.WaitExit(pid, 2*time.Minute) {
-			return fail(stderr, exitError, fmt.Errorf("the previous daemon (pid %d) is still running", pid))
-		}
-	}
 	ln, err := daemon.Listen(state)
 	if err != nil {
 		return fail(stderr, exitError, err)
@@ -262,14 +255,14 @@ func down(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Usage: flashpoint down [name...] [--all] [--purge] [-C dir]\n\n")
 		fs.PrintDefaults()
 	}
-	if code, done := parse(fs, args); done {
+	names, code, done := words(fs, args)
+	if done {
 		return code
 	}
 	c, _, code := connect(stderr)
 	if c == nil {
 		return code
 	}
-	names := fs.Args()
 	switch {
 	case *all:
 		list, err := c.List()
@@ -352,10 +345,15 @@ func ls(args []string, stdout, stderr io.Writer) int {
 				svcs = append(svcs, s.Name+" ("+s.State+")")
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, strings.Join(comps, " "),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, orElse(strings.Join(comps, " "), "-"),
 			orElse(strings.Join(svcs, " "), "-"), gitText(in.Git), pullText(in.Pull), orElse(in.Status.HTTP, "-"), orElse(in.URL, "-"), in.Root)
 	}
 	tw.Flush()
+	for _, in := range list {
+		if in.Problem != "" {
+			fmt.Fprintf(stdout, "\n%s is registered but not running: %s\n", in.Name, in.Problem)
+		}
+	}
 	return exitOK
 }
 
@@ -374,7 +372,7 @@ func followLogs(stream string, n int, follow bool, stdout, stderr io.Writer) int
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	events, err := c.Events(ctx, "", n, follow)
+	events, err := c.Lines(ctx, stream, n, follow)
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}

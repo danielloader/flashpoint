@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -663,4 +664,77 @@ watch = ["app/in.txt"]
 	if strings.Contains(out, "worker ▸ app/in.txt") {
 		t.Fatal("a change the worker does not watch restarted it")
 	}
+}
+
+// A launcher no build writes says nothing of whether the build changed
+// anything.
+func TestBuildBehindALauncherRestarts(t *testing.T) {
+	root := project(t, t.TempDir(), "launched")
+	os.WriteFile(filepath.Join(root, "start.sh"), []byte("#!/bin/sh\nexec bin/api\n"), 0o755)
+	writeConfig(t, root, strings.Replace(apiConfig, `run = "bin/api"`, `run = "./start.sh"`, 1))
+	r := start(t, root)
+	edit(t, root, `"Hello from Go"`, `"Hello again"`)
+	r.wait("api ▸ ready in")
+	if body, _ := get(r.api() + "/api/hello"); !strings.Contains(body, "Hello again") {
+		t.Fatalf("the old build still answers: %q", body)
+	}
+}
+
+// down does not wait for a build to finish, and takes all of it along.
+func TestDownStopsARunningBuild(t *testing.T) {
+	root := project(t, t.TempDir(), "slow")
+	writeConfig(t, root, "[api]\nbuild = \"echo building; sleep 300; true\"\nrun = \"true\"\n")
+	r := startDaemon(t, root)
+	if code, out := r.fp("up"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); r.status().State != "building" && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	t0 := time.Now()
+	// Flags may follow the name.
+	if code, out := r.fp("down", "slow", "--purge"); code != 0 || !strings.Contains(out, "containers and volumes removed") {
+		t.Fatalf("down: %d %s", code, out)
+	}
+	if took := time.Since(t0); took > 10*time.Second {
+		t.Fatalf("down took %v", took)
+	}
+}
+
+func TestLogsFollowAComponent(t *testing.T) {
+	r := start(t, project(t, t.TempDir(), "followed"))
+	cmd := exec.Command(flashpointBin, "logs", "api", "-f")
+	cmd.Dir, cmd.Env = r.root, append(os.Environ(), "FLASHPOINT_STATE_DIR="+r.state)
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	lines := make(chan string, 100)
+	go func() {
+		for sc := bufio.NewScanner(out); sc.Scan(); {
+			lines <- sc.Text()
+		}
+	}()
+	expect := func(want string) {
+		t.Helper()
+		for timeout := time.After(20 * time.Second); ; {
+			select {
+			case l := <-lines:
+				if strings.Contains(l, want) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no %q", want)
+			}
+		}
+	}
+	expect("--- build #1 ok")
+	// Asked for by name, it restarts though nothing changed.
+	if code, out := r.fp("reload", "api", "--wait"); code != 0 || !strings.HasPrefix(out, "ready in") {
+		t.Fatalf("reload api: %d %s", code, out)
+	}
+	expect("--- build #2 started")
+	expect("listening on")
 }

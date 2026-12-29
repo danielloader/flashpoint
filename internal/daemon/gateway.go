@@ -106,15 +106,37 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 		return nil, err
 	}
 	d.logf("starting the gateway (%s); the first time, Docker downloads it", gatewayImage())
-	err = g.docker(ctx, "compose", "-p", g.project, "-f", g.file, "up", "-d")
-	if err == nil {
-		err = g.settle(ctx)
-	}
-	if err != nil {
+	if err := g.start(ctx); err != nil {
 		g.close()
 		return nil, err
 	}
 	return g, nil
+}
+
+// start brings Traefik up and waits until it has the routes.
+func (g *gateway) start(ctx context.Context) error {
+	if err := g.docker(ctx, "compose", "-p", g.project, "-f", g.file, "up", "-d"); err != nil {
+		return err
+	}
+	return g.settle(ctx)
+}
+
+// answers reports whether Traefik is there to take a request, whatever it
+// makes of it.
+func (g *gateway) answers(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "HEAD", fmt.Sprintf("http://127.0.0.1:%d/", g.ports.Web), nil)
+	if err != nil {
+		return false
+	}
+	req.Host = "flashpoint.invalid" // refused at once, and no listing made
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 // reach decides how Traefik reaches this machine.
@@ -437,7 +459,7 @@ td:first-child{width:19%} td:nth-child(2){width:21%} code,td a{font-family:ui-mo
 {{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}
 {{with .Pull}}<span class="light {{pull .}}">{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}</header>
 <small>{{.Root}}</small>
-<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span>{{with .Timing}}<span class="time">{{.}}</span>{{end}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
+{{if .Problem}}<p class="miss">Registered, but not running: {{.Problem}}</p>{{end}}<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span>{{with .Timing}}<span class="time">{{.}}</span>{{end}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
 {{end}}{{range .Status.Services}}<tr><td>{{.Name}}<span class="tag">container</span></td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .Link}}<a href="{{href .Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}</td></tr>
 {{end}}</table>
 {{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
