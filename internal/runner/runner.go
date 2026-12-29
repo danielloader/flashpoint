@@ -151,6 +151,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 	// The containers start while the first builds run; every component's
 	// first start waits for them.
 	go svc.Up(ctx, time.Now())
+	watching := make(chan struct{})
+	go func() { defer close(watching); svc.watch(ctx) }()
 	for _, q := range queues {
 		q.push(trigger{force: true})
 	}
@@ -191,6 +193,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 		wg.Go(func() { a.loop(ctx, queues[name], func() { w.Rescan() }) })
 	}
 	wg.Wait()
+	<-watching
 	svc.Stop()
 	log.update(func(s *event.Status) {
 		for i := range s.Components {
@@ -216,11 +219,7 @@ func snapshot(plan *config.Plan, opts Options) ([]event.Component, []event.Servi
 	}
 	var svcs []event.Service
 	for _, s := range plan.Services() {
-		sv := event.Service{Name: s.Label(), Address: s.Shown(opts.Name, opts.Gateway), Local: config.Local(s.Port)}
-		if s.Kind == config.PostgresPort && opts.Gateway.On() {
-			sv.Note = "needs TLS: sslmode=require"
-		}
-		svcs = append(svcs, sv)
+		svcs = append(svcs, event.Service{Name: s.Label(), Service: s.Name, State: "starting", Address: s.Shown(opts.Name, opts.Gateway), Local: config.Local(s.Port)})
 	}
 	return comps, svcs
 }

@@ -299,18 +299,18 @@ func (d StatusDoc) Text() string {
 		}
 		b.WriteString(strings.TrimRight(line, " ") + "\n")
 	}
+	if len(d.Services) > 0 {
+		b.WriteString("\ncontainers\n")
+	}
 	for _, s := range d.Services {
-		line := fmt.Sprintf("%-*s  %-12s  %s", width, s.Name, "container", s.Address)
-		if s.Note != "" {
-			line += "  (" + s.Note + ")"
-		}
-		if !strings.HasSuffix(s.Address, s.Local) {
+		line := fmt.Sprintf("%-*s  %-12s  %s", width, s.Name, s.State, s.Address)
+		if !strings.Contains(s.Address, s.Local) {
 			line += "  or " + s.Local
 		}
 		b.WriteString(line + "\n")
 	}
 	if d.HTTP != "" {
-		fmt.Fprintf(&b, "http capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)
+		fmt.Fprintf(&b, "\nhttp capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)
 	}
 	return b.String()
 }

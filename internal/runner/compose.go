@@ -2,7 +2,9 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -12,10 +14,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/proc"
 )
 
 // services runs the project's compose stack. Up starts it once; components
@@ -225,4 +229,111 @@ func (s *services) run(ctx context.Context, args []string, byName bool) error {
 	pw.Close()
 	<-done
 	return err
+}
+
+// watch keeps the containers' states current until ctx ends. Docker says
+// when one changes, so nothing polls.
+func (s *services) watch(ctx context.Context) {
+	if s.plan == nil {
+		return
+	}
+	changed := make(chan struct{}, 1)
+	nudge := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	args := []string{"events", "--filter", "type=container", "--filter", "label=com.docker.compose.project=" + s.project, "--format", "{{.Action}}"}
+	for _, e := range []string{"start", "die", "health_status", "pause", "unpause", "destroy"} {
+		args = append(args, "--filter", "event="+e)
+	}
+	for ctx.Err() == nil {
+		// Under the shim, as a component is, so it never outlives us.
+		p, err := proc.Start(proc.Spec{Path: "docker", Args: args, Dir: s.root, Env: withoutCompose(s.env),
+			StopSignal: syscall.SIGTERM, Grace: time.Second, Line: func(string) { nudge() }})
+		if err != nil {
+			return // no docker; Up has said so
+		}
+		// What changed before it listened.
+		late := time.AfterFunc(time.Second, nudge)
+		nudge()
+		for listening := true; listening; {
+			select {
+			case <-ctx.Done():
+				late.Stop()
+				p.Stop()
+				return
+			case <-p.Done(): // Docker restarted, say
+				listening = false
+			case <-changed:
+				s.refresh(ctx)
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// refresh puts each container's state in the status.
+func (s *services) refresh(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if err := s.output(ctx, []string{"compose", "-p", s.project, "ps", "--all", "--format", "json"}, &out); err != nil {
+		return
+	}
+	states := containerStates(out.Bytes())
+	s.log.update(func(st *event.Status) {
+		for i := range st.Services {
+			sv := &st.Services[i]
+			switch now := states[sv.Service]; {
+			case now != "":
+				sv.State = now
+			case sv.State != "starting":
+				sv.State = "stopped" // it is gone
+			}
+		}
+	})
+}
+
+// containerStates reads `docker compose ps --format json`: an object a
+// line, or from older versions an array. A service with several containers
+// has the state of the worst.
+func containerStates(out []byte) map[string]string {
+	type container struct {
+		Service, State, Health string
+	}
+	var list []container
+	if out = bytes.TrimSpace(out); bytes.HasPrefix(out, []byte("[")) {
+		json.Unmarshal(out, &list)
+	} else {
+		for _, l := range bytes.Split(out, []byte("\n")) {
+			var c container
+			if json.Unmarshal(l, &c) == nil {
+				list = append(list, c)
+			}
+		}
+	}
+	rank := []string{"", "ready", "starting", "paused", "restarting", "unhealthy", "stopped"}
+	states := map[string]string{}
+	for _, c := range list {
+		now := "stopped" // exited, dead, removing
+		switch {
+		case c.State == "running" && (c.Health == "" || c.Health == "healthy"):
+			now = "ready"
+		case c.State == "running" && c.Health == "starting", c.State == "created":
+			now = "starting"
+		case c.State == "running":
+			now = "unhealthy"
+		case c.State == "paused", c.State == "restarting":
+			now = c.State
+		}
+		if slices.Index(rank, now) > slices.Index(rank, states[c.Service]) {
+			states[c.Service] = now
+		}
+	}
+	return states
 }

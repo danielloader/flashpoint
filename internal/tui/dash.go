@@ -15,6 +15,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/gitstate"
 )
 
 // DashClient is what the dashboard needs from the daemon.
@@ -485,8 +486,8 @@ func (d *dashModel) overview() string {
 		nameW = max(nameW, len(n))
 		compW = max(compW, lipgloss.Width(d.componentCells(d.wts[n])))
 	}
-	compW = min(compW, max(20, d.width-nameW-50))
-	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-6s  %-9s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "HTTP", "READY", "TESTS", "ADDRESS")))
+	compW = min(compW, max(20, d.width-nameW-61))
+	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-9s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "READY", "TESTS", "ADDRESS")))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
 	}
@@ -502,7 +503,7 @@ func (d *dashModel) overview() string {
 		if !w.ready.IsZero() {
 			ready = ago(d.now.Sub(w.ready))
 		}
-		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 9) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 9) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		for _, c := range w.status.Components {
 			if c.State.Failed() && c.Detail != "" {
@@ -571,6 +572,25 @@ func httpCell(s event.HTTPState) string {
 		return sDim.Render("off")
 	}
 	return "-"
+}
+
+// gitCell is ● and how many files are not committed, ↑ and how many commits
+// are not pushed, or ✓.
+func gitCell(g *gitstate.State) string {
+	if g == nil {
+		return "-"
+	}
+	var out []string
+	if g.Changed > 0 {
+		out = append(out, lipgloss.NewStyle().Foreground(amber).Render(fmt.Sprintf("●%d", g.Changed)))
+	}
+	if g.Unpushed > 0 {
+		out = append(out, lipgloss.NewStyle().Foreground(pink).Render(fmt.Sprintf("↑%d", g.Unpushed)))
+	}
+	if len(out) == 0 {
+		return sDim.Render("✓")
+	}
+	return strings.Join(out, " ")
 }
 
 // pad pads styled text to n cells.

@@ -3,9 +3,11 @@ package runner
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,5 +47,40 @@ func TestServicesFailOnceForAll(t *testing.T) {
 	svc.attach = func(context.Context) error { tries++; return nil }
 	if err := svc.Up(context.Background(), time.Now()); err != nil || tries != 2 {
 		t.Fatalf("a reload did not try again: %v, %d attempts", err, tries)
+	}
+}
+
+func TestContainerStates(t *testing.T) {
+	lines := `{"Service":"db","State":"running","Health":"healthy"}
+{"Service":"plain","State":"running","Health":""}
+{"Service":"slow","State":"running","Health":"starting"}
+{"Service":"ill","State":"running","Health":"unhealthy"}
+{"Service":"gone","State":"exited","Health":""}
+{"Service":"two","State":"running","Health":""}
+{"Service":"two","State":"restarting","Health":""}`
+	want := map[string]string{"db": "ready", "plain": "ready", "slow": "starting", "ill": "unhealthy", "gone": "stopped", "two": "restarting"}
+	if got := containerStates([]byte(lines)); !maps.Equal(got, want) {
+		t.Errorf("lines: %v", got)
+	}
+	if got := containerStates([]byte("[" + strings.ReplaceAll(lines, "\n", ",") + "]")); !maps.Equal(got, want) {
+		t.Errorf("array: %v", got)
+	}
+}
+
+func TestPostgresLogin(t *testing.T) {
+	v := func(s string) *string { return &s }
+	for want, env := range map[string]map[string]*string{
+		"":                   {"TZ": v("UTC")},
+		"postgres@/postgres": {"POSTGRES_HOST_AUTH_METHOD": v("trust")},
+		"app:p%2Fw@/app":     {"POSTGRES_USER": v("app"), "POSTGRES_PASSWORD": v("p/w")},
+		"postgres:x@/shop":   {"POSTGRES_PASSWORD": v("x"), "POSTGRES_DB": v("shop"), "POSTGRES_USER": nil},
+	} {
+		got := ""
+		if u, db := postgresLogin(env); u != nil {
+			got = u.String() + "@/" + db
+		}
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }

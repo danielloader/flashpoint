@@ -24,6 +24,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/gitstate"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/tui"
 )
@@ -215,6 +216,21 @@ func up(args []string, stdout, stderr io.Writer) int {
 	return fail(stderr, exitTimeout, fmt.Errorf("%s did not become ready within %s; flashpoint status says what it waits for", in.Name, *timeout))
 }
 
+// gitText is the work a worktree has not committed or pushed.
+func gitText(g *gitstate.State) string {
+	if g == nil {
+		return "-"
+	}
+	var out []string
+	if g.Changed > 0 {
+		out = append(out, fmt.Sprintf("%d uncommitted", g.Changed))
+	}
+	if g.Unpushed > 0 {
+		out = append(out, fmt.Sprintf("%d not pushed", g.Unpushed))
+	}
+	return orElse(strings.Join(out, ", "), "pushed")
+}
+
 func orElse(s, def string) string {
 	if s == "" {
 		return def
@@ -306,7 +322,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tCOMPONENTS\tCONTAINERS\tHTTP\tADDRESS\tROOT")
+	fmt.Fprintln(tw, "NAME\tSTATE\tCOMPONENTS\tCONTAINERS\tGIT\tHTTP\tADDRESS\tROOT")
 	for _, in := range list {
 		var comps, svcs []string
 		for _, c := range in.Status.Components {
@@ -317,10 +333,14 @@ func ls(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		for _, s := range in.Status.Services {
-			svcs = append(svcs, s.Name)
+			if s.State == "ready" {
+				svcs = append(svcs, s.Name)
+			} else {
+				svcs = append(svcs, s.Name+" ("+s.State+")")
+			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, strings.Join(comps, " "),
-			orElse(strings.Join(svcs, " "), "-"), orElse(in.Status.HTTP, "-"), orElse(in.URL, "-"), in.Root)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.State, strings.Join(comps, " "),
+			orElse(strings.Join(svcs, " "), "-"), gitText(in.Git), orElse(in.Status.HTTP, "-"), orElse(in.URL, "-"), in.Root)
 	}
 	tw.Flush()
 	return exitOK

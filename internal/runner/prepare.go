@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,10 +23,11 @@ import (
 // stack with its files merged, variables filled in and ports in one form.
 type composeModel struct {
 	Services map[string]struct {
-		ContainerName string            `json:"container_name"`
-		NetworkMode   string            `json:"network_mode"`
-		Labels        map[string]string `json:"labels"`
-		Expose        []string          `json:"expose"`
+		ContainerName string             `json:"container_name"`
+		NetworkMode   string             `json:"network_mode"`
+		Labels        map[string]string  `json:"labels"`
+		Expose        []string           `json:"expose"`
+		Environment   map[string]*string `json:"environment"`
 		Ports         []struct {
 			Target    int    `json:"target"`
 			Published string `json:"published"`
@@ -178,11 +180,34 @@ func (m *composeModel) services() ([]config.Service, error) {
 				}
 				p.Kind = v
 			}
+			if p.Kind == config.PostgresPort {
+				p.User, p.Database = postgresLogin(s.Environment)
+			}
 		}
 		slices.SortStableFunc(ports, func(a, b config.Service) int { return cmp.Compare(btoi(b.Main), btoi(a.Main)) })
 		out = append(out, ports...)
 	}
 	return out, nil
+}
+
+// postgresLogin is the login the official Postgres image, and those made
+// from it, create from their environment.
+func postgresLogin(env map[string]*string) (*url.Userinfo, string) {
+	get := func(k, def string) string {
+		if v := env[k]; v != nil && *v != "" {
+			return *v
+		}
+		return def
+	}
+	if !slices.ContainsFunc(slices.Collect(maps.Keys(env)), func(k string) bool { return strings.HasPrefix(k, "POSTGRES_") }) {
+		return nil, ""
+	}
+	name := get("POSTGRES_USER", "postgres")
+	user := url.User(name)
+	if pw := get("POSTGRES_PASSWORD", ""); pw != "" {
+		user = url.UserPassword(name, pw)
+	}
+	return user, get("POSTGRES_DB", name)
 }
 
 func btoi(b bool) int {

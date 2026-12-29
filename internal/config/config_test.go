@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -207,15 +208,15 @@ func TestResolveSaysWhatIsWrong(t *testing.T) {
 
 func TestAddresses(t *testing.T) {
 	g := Gateway{Web: 80, Postgres: 5432}
-	pg := Service{Name: "postgres", Target: 5432, Kind: PostgresPort, Main: true, Port: 41001}
+	pg := Service{Name: "postgres", Target: 5432, Kind: PostgresPort, Main: true, Port: 41001, User: url.UserPassword("app", "p@ss"), Database: "shop"}
 	store := Service{Name: "object_store", Target: 9001, Kind: HTTPPort, Port: 41002}
 	redis := Service{Name: "redis", Target: 6379, Kind: TCPPort, Main: true, Port: 41005}
 	for _, c := range []struct{ got, want string }{
 		{g.URL(Host("alpha", "api")), "http://api.alpha.localhost"},
 		{Gateway{Web: 8000}.URL(Host("alpha", "api")), "http://api.alpha.localhost:8000"},
-		{pg.Shown("alpha", g), "postgres.alpha.localhost"},
-		{pg.Shown("alpha", Gateway{Web: 80, Postgres: 6000}), "postgres.alpha.localhost:6000"},
-		{pg.Shown("alpha", Gateway{}), "localhost:41001"},
+		{pg.Shown("alpha", g), "postgres://app:p%40ss@postgres.alpha.localhost/shop?sslmode=require"},
+		{pg.Shown("alpha", Gateway{Web: 80, Postgres: 6000}), "postgres://app:p%40ss@postgres.alpha.localhost:6000/shop?sslmode=require"},
+		{pg.Shown("alpha", Gateway{}), "postgres://app:p%40ss@localhost:41001/shop"},
 		{store.Shown("alpha", g), "http://object-store-9001.alpha.localhost"},
 		{store.Shown("alpha", Gateway{}), "http://localhost:41002"},
 		{redis.Shown("alpha", g), "localhost:41005"},

@@ -138,13 +138,16 @@ func Seconds(d time.Duration) string {
 // Service is one port of a compose service.
 type Service struct {
 	Name string `json:"name"`
+	// Service is the compose service, which has the name's log.
+	Service string `json:"service"`
+	// State is its container's: "ready", "starting", "restarting",
+	// "unhealthy", "paused" or "stopped".
+	State string `json:"state"`
 	// Address is where a person reaches it: a URL, or host:port.
 	Address string `json:"address"`
 	// Local is its own port on this machine, which needs no name lookup.
 	Local string `json:"local"`
-	// Note is what it takes to use Address, if anything.
-	Note string `json:"note,omitempty"`
 }
 
-// HTTP reports whether Address is a link.
-func (s Service) HTTP() bool { return strings.HasPrefix(s.Address, "http://") }
+// Link reports whether Address is a URL.
+func (s Service) Link() bool { return strings.Contains(s.Address, "://") }

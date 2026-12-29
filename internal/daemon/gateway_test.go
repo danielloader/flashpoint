@@ -40,7 +40,7 @@ func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
 	d.wts["other"] = &worktree{Name: "other", plan: &config.Plan{Components: []config.ComponentPlan{{Name: "api", Run: "x", Port: 41010}}}}
 	d.hub.sinkFor("demo").Status(event.Status{
 		Components: []event.Component{{Name: "api", State: event.Ready, URL: "http://api.demo.localhost"}},
-		Services:   []event.Service{{Name: "postgres", Address: "postgres.demo.localhost"}},
+		Services:   []event.Service{{Name: "postgres", State: "unhealthy", Address: "postgres://app:pw@postgres.demo.localhost/app?sslmode=require"}},
 	})
 	return g, rec
 }
@@ -139,7 +139,7 @@ func TestTapReachesTheWorktreesRecorder(t *testing.T) {
 func TestGatewayListener(t *testing.T) {
 	g, _ := testGateway(t)
 	w := ask(g, "GET", "localhost", "/", "")
-	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "http://api.demo.localhost") || !strings.Contains(b, "postgres.demo.localhost") || !strings.Contains(b, ">other<") {
+	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "http://api.demo.localhost") || !strings.Contains(b, `href="postgres://app:pw@postgres.demo.localhost/app?sslmode=require"`) || !strings.Contains(b, `bad">unhealthy`) || !strings.Contains(b, ">other<") {
 		t.Errorf("every worktree: %d\n%s", w.Code, b)
 	}
 	w = ask(g, "GET", "demo.localhost", "/", "")

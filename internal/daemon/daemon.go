@@ -25,6 +25,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/gitlock"
+	"github.com/danielloader/flashpoint/internal/gitstate"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/sock"
 )
@@ -108,6 +109,7 @@ type Daemon struct {
 	gwErr error
 	ready chan struct{}
 
+	git  gitstate.Cache
 	gwMu sync.Mutex // guards gwErr, and is held while the gateway opens
 
 	mu   sync.Mutex
@@ -152,6 +154,9 @@ type Info struct {
 	// URL is its own page, with links to everything in it.
 	URL    string           `json:"url,omitempty"`
 	Status runner.StatusDoc `json:"status"`
+	// Git is its uncommitted and unpushed work, in a listing; nil when git
+	// cannot say.
+	Git *gitstate.State `json:"git,omitempty"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -621,10 +626,15 @@ func (d *Daemon) List() []Info {
 	d.mu.Unlock()
 	slices.Sort(names)
 	out := make([]Info, 0, len(names))
+	var roots []string
 	for _, n := range names {
 		if in, err := d.Info(n); err == nil {
 			out = append(out, in)
+			roots = append(roots, in.Root)
 		}
+	}
+	for i, g := range d.git.Read(roots) {
+		out[i].Git = g
 	}
 	return out
 }

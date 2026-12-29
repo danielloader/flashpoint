@@ -197,11 +197,12 @@ volumes:
 		if body, err := get(url("files.")); err != nil || !strings.Contains(body, "files of "+w.Name+" at "+url("files.")) {
 			t.Errorf("%s files: %q %v", w.Name, body, err)
 		}
-		if at["files"].Address != url("files.") || at["postgres"].Address != fmt.Sprintf("postgres.%s.localhost:%d", w.Name, pg) {
+		if at["files"].Address != url("files.") || at["postgres"].Address != fmt.Sprintf("postgres://postgres@postgres.%s.localhost:%d/%s?sslmode=require", w.Name, pg, w.Name) {
 			t.Errorf("%s addresses: %+v", w.Name, w.Status.Services)
 		}
-		own, err := pgHasDatabase(at["postgres"].Address, w.Name)
-		theirs, err2 := pgHasDatabase(at["postgres"].Address, other)
+		pgAt := fmt.Sprintf("postgres.%s.localhost:%d", w.Name, pg)
+		own, err := pgHasDatabase(pgAt, w.Name)
+		theirs, err2 := pgHasDatabase(pgAt, other)
 		if !own || theirs || err != nil || err2 != nil {
 			t.Errorf("%s postgres: own database %v (%v), the other's %v (%v)", w.Name, own, err, theirs, err2)
 		}
@@ -237,6 +238,30 @@ volumes:
 	}
 	if body, err := get(fmt.Sprintf("http://api.nope.localhost:%d/", port)); err == nil || !strings.Contains(body, "Is <code>nope</code> up?") {
 		t.Errorf("a worktree that is not up: %q %v", body, err)
+	}
+
+	// A container's state, which follows it down and up again.
+	cache := runner.Project("gw-alpha") + "-cache-1"
+	for _, step := range []struct{ do, want string }{{"", "ready"}, {"stop", "stopped"}, {"start", "ready"}} {
+		if step.do != "" {
+			if out, err := exec.Command("docker", step.do, cache).CombinedOutput(); err != nil {
+				t.Fatalf("%s", out)
+			}
+		}
+		now := ""
+		for deadline := time.Now().Add(15 * time.Second); now != step.want && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			_, js := fp(t, state, roots["gw-alpha"], "status", "--json")
+			var d runner.StatusDoc
+			json.Unmarshal([]byte(js), &d)
+			for _, s := range d.Services {
+				if s.Name == "cache" {
+					now = s.State
+				}
+			}
+		}
+		if now != step.want {
+			t.Errorf("cache after %q is %q, want %q", step.do, now, step.want)
+		}
 	}
 
 	// A container's log, by its service's name.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -48,6 +49,9 @@ type Service struct {
 	Main bool
 	// Port is its port on localhost.
 	Port int
+	// User and Database are a Postgres's, when the compose file says.
+	User     *url.Userinfo
+	Database string
 }
 
 // Key names the port for allocation and the daemon's registry.
@@ -62,16 +66,22 @@ func (s Service) Label() string {
 	return l
 }
 
-// Shown is where a person reaches it: a URL, or host:port for what is not
-// HTTP. Postgres's usual port is left out, as clients leave it out.
+// Shown is where a person reaches it: a URL to open or to give a Postgres
+// client, or host:port for anything else. The usual ports are left out.
 func (s Service) Shown(worktree string, g Gateway) string {
 	switch {
 	case g.On() && s.Kind == HTTPPort:
 		return g.URL(Host(worktree, s.Label()))
-	case g.On() && s.Kind == PostgresPort && g.Postgres == 5432:
-		return Host(worktree, s.Label())
-	case g.On() && s.Kind == PostgresPort:
-		return Host(worktree, s.Label()) + ":" + strconv.Itoa(g.Postgres)
+	case s.Kind == PostgresPort:
+		u := url.URL{Scheme: "postgres", User: s.User, Host: Local(s.Port), Path: "/" + s.Database}
+		if g.On() {
+			// Without TLS a client does not say which host it wants.
+			u.Host, u.RawQuery = Host(worktree, s.Label()), "sslmode=require"
+			if g.Postgres != 5432 {
+				u.Host += ":" + strconv.Itoa(g.Postgres)
+			}
+		}
+		return u.String()
 	case s.Kind == HTTPPort:
 		return "http://" + Local(s.Port)
 	}

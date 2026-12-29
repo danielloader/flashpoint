@@ -382,24 +382,60 @@ func loopbackName(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-var indexPage = template.Must(template.New("index").Parse(`<!doctype html>
+// The page keeps itself current while it is on screen, unless someone is
+// selecting text in it.
+var indexPage = template.Must(template.New("index").Funcs(template.FuncMap{
+	"tone": func(state string) string {
+		switch state {
+		case "ready":
+			return "ok"
+		case "starting", "building", "queued", "restarting":
+			return "busy"
+		}
+		return "bad"
+	},
+	// Only flashpoint's own addresses, whose postgres:// html/template
+	// would otherwise refuse.
+	"href": func(address string) template.URL { return template.URL(address) },
+}).Parse(`<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{if .One}}{{.One}} · {{end}}flashpoint</title>
 <style>
-body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:860px;margin:40px auto;padding:0 16px;color:#17202b;background:#f4f6f8}
-h1{font-size:20px} h2{font-size:17px;margin:28px 0 6px} small{color:#5b6878}
-table{border-collapse:collapse;width:100%;background:#fff} td{padding:8px 10px;border-bottom:1px solid #dde3ea;text-align:left;vertical-align:top}
-td:first-child{width:22%} td:nth-child(2){width:18%} code,a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
-.miss{background:#fde8e6;padding:10px 14px;border-radius:6px}
-@media (prefers-color-scheme:dark){body{background:#12171d;color:#e3e8ee}table{background:#1a2129}td{border-color:#35414e}small{color:#93a1b1}.miss{background:#3a1f1c}a{color:#4fc3c7}}
+:root{color-scheme:light dark;--ink:#17202b;--dim:#5b6878;--bg:#f4f6f8;--card:#fff;--line:#dde3ea;--link:#0b5cad;--ok:#1a7f37;--busy:#b26a00;--bad:#c62f21;--push:#6f42c1;--miss:#fde8e6}
+@media (prefers-color-scheme:dark){:root{--ink:#e3e8ee;--dim:#93a1b1;--bg:#12171d;--card:#1a2129;--line:#35414e;--link:#6cb6ff;--ok:#3fb950;--busy:#e3a008;--bad:#f85149;--push:#b392f0;--miss:#3a1f1c}}
+body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:1040px;margin:40px auto;padding:0 16px;color:var(--ink);background:var(--bg)}
+h1{font-size:20px} h2{font-size:17px;margin:0} a{color:var(--link)} small{color:var(--dim)}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;margin:32px 0 2px}
+table{border-collapse:collapse;width:100%;background:var(--card);margin-top:8px} td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+td:first-child{width:21%} td:nth-child(2){width:13%} code,td a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
+.light{white-space:nowrap} .light::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:currentColor}
+.ok::before{color:var(--ok)} .busy::before{color:var(--busy)} .bad::before{color:var(--bad)} .push::before{color:var(--push)}
+.tag{border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:6px;font-size:12px;color:var(--dim)}
+.miss{background:var(--miss);padding:10px 14px;border-radius:6px}
 </style>
+<main>
 <h1>⚡ flashpoint{{if .One}} <small><a href="{{.Home}}">every worktree</a></small>{{end}}</h1>
 {{if .Missing}}<p class="miss">Nothing answers at <code>{{.Host}}</code>.{{if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</p>{{end}}
-{{range .Rows}}<h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2><small>{{.Root}}</small>
-<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td>{{.State}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
-{{end}}{{range .Status.Services}}<tr><td>{{.Name}}</td><td>container</td><td>{{if .HTTP}}<a href="{{.Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}{{if .Note}}<br><small>{{.Note}}</small>{{end}}</td></tr>
+{{range .Rows}}<header><h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
+{{with .Git}}{{if .Changed}}<span class="light busy">{{.Changed}} uncommitted</span>{{end}}
+{{if .Unpushed}}<span class="light push">{{.Unpushed}} not pushed</span>{{end}}
+{{if not (or .Changed .Unpushed)}}<span class="light ok">committed and pushed</span>{{end}}
+{{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}</header>
+<small>{{.Root}}</small>
+<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
+{{end}}{{range .Status.Services}}<tr><td>{{.Name}}<span class="tag">container</span></td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .Link}}<a href="{{href .Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}</td></tr>
 {{end}}</table>
 {{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
+</main>
+<script>
+setInterval(async () => {
+  if (document.hidden || String(getSelection())) return
+  try {
+    const page = new DOMParser().parseFromString(await (await fetch(location.href)).text(), "text/html")
+    document.querySelector("main").replaceWith(page.querySelector("main"))
+  } catch {}
+}, 3000)
+</script>
 `))
 
 // index answers what no route matches: localhost gets every worktree and
