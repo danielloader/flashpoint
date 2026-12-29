@@ -201,7 +201,10 @@ func (s *services) Stop() {
 	s.up = false
 }
 
-// Purge removes the stacks' containers and volumes.
+// Purge removes the stacks' containers and volumes. Always by project name,
+// never with the files: compose then removes only what carries this
+// project's label, while a file that fixes a volume's name would have it
+// remove that volume, which belongs to the project run without flashpoint.
 func (s *services) Purge() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -209,8 +212,8 @@ func (s *services) Purge() error {
 	for _, st := range s.stack {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		s.log.infof(event.System, "compose: removing project %s and its volumes", st.project)
-		args, byName := st.base()
-		if err := s.runAs(ctx, st, append(args, "down", "--volumes", "--remove-orphans"), byName); err != nil {
+		args := []string{"compose", "-p", st.project, "down", "--volumes", "--remove-orphans"}
+		if err := s.runAs(ctx, st, args, true); err != nil {
 			errs = append(errs, fmt.Errorf("compose project %s: %w", st.project, err))
 		}
 		cancel()

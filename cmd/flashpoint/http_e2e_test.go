@@ -122,6 +122,13 @@ func TestGateway(t *testing.T) {
 			exec.Command("docker", "compose", "-p", p, "down", "-v").Run()
 		}
 	})
+	// The volume the compose file names belongs to a run without flashpoint,
+	// and must survive every purge.
+	plain := fmt.Sprintf("fp-e2e-plain-%d", os.Getpid())
+	if out, err := exec.Command("docker", "volume", "create", plain).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	t.Cleanup(func() { exec.Command("docker", "volume", "rm", plain).Run() })
 	roots := map[string]string{}
 	for _, n := range names {
 		root := autoProject(t, src, n)
@@ -143,7 +150,7 @@ func TestGateway(t *testing.T) {
     command: ["nc", "-lk", "-p", "6379", "-e", "echo", "cache of ${WHO}"]
     ports: ["6379:6379"]
 volumes:
-  data: { name: shop-data }
+  data: { name: `+plain+` }
 `), 0o644)
 		cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
 		os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte("\n[[compose]]\nfiles = [\"compose.yaml\"]\nenv = { WHO = \"${FLASHPOINT_NAME}\" }\n\n[http]\nredact_fields = [\"token\"]\n")...), 0o644)
@@ -306,6 +313,12 @@ volumes:
 		t.Fatalf("down --purge: %d %s", code, out)
 	}
 	left, _ := exec.Command("docker", "network", "ls", "-q", "--filter", "label=com.docker.compose.project=gw-beta").Output()
+	if err := exec.Command("docker", "volume", "inspect", plain).Run(); err != nil {
+		t.Fatalf("the purge removed %s, which is not this worktree's", plain)
+	}
+	if err := exec.Command("docker", "volume", "inspect", "gw-beta_data").Run(); err == nil {
+		t.Error("the purge left the worktree's own volume")
+	}
 	if got := containers(t, "gw-beta") + string(left); got != "" {
 		t.Errorf("left behind: %q", got)
 	}

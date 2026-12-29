@@ -3,6 +3,7 @@ package capture
 import (
 	"mime"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -41,12 +42,28 @@ func redact(ex *Exchange, headers, fields map[string]bool) {
 }
 
 func redactURL(u string, fields map[string]bool) string {
-	path, q, ok := strings.Cut(u, "?")
-	if !ok {
-		return u
+	// The implicit flow puts tokens in the fragment, which may hold a path
+	// and a query of its own.
+	u, frag, hasFrag := strings.Cut(u, "#")
+	path, q, hasQuery := strings.Cut(u, "?")
+	signIn := callbackPath.MatchString(path)
+	if hasQuery {
+		u = path + "?" + redactPairs(q, fields, signIn)
 	}
-	return path + "?" + redactForm(q, fields)
+	if hasFrag {
+		if before, q, ok := strings.Cut(frag, "?"); ok {
+			frag = before + "?" + redactPairs(q, fields, true)
+		} else {
+			frag = redactPairs(frag, fields, true)
+		}
+		u += "#" + frag
+	}
+	return u
 }
+
+// callbackPath is where a provider sends the browser back to; whatever code
+// comes there is a sign-in's.
+var callbackPath = regexp.MustCompile(`(?i)(callback|oauth|oidc|/auth|/login|/sso)`)
 
 // isSignIn reports whether the form's names are those of an OAuth request
 // (client_id, response_type), callback (code, state) or token request
@@ -57,7 +74,7 @@ func isSignIn(parts []string) bool {
 		k, _, _ := strings.Cut(kv, "=")
 		has[strings.ToLower(k)] = true
 	}
-	return has["code"] && has["state"] || has["client_id"] && has["response_type"] || has["grant_type"]
+	return has["code"] && (has["state"] || has["iss"] || has["session_state"] || has["scope"]) || has["client_id"] && has["response_type"] || has["grant_type"]
 }
 
 func lowerSet(lists ...[]string) map[string]bool {
@@ -72,9 +89,12 @@ func lowerSet(lists ...[]string) map[string]bool {
 
 // redactForm masks the values of a query string or form body, keeping
 // everything else byte for byte.
-func redactForm(s string, fields map[string]bool) string {
+func redactForm(s string, fields map[string]bool) string { return redactPairs(s, fields, false) }
+
+// redactPairs is redactForm for pairs that may be known to be a sign-in's.
+func redactPairs(s string, fields map[string]bool, signIn bool) string {
 	parts := strings.Split(s, "&")
-	signIn := isSignIn(parts)
+	signIn = signIn || isSignIn(parts)
 	for i, kv := range parts {
 		k, _, ok := strings.Cut(kv, "=")
 		name, err := url.QueryUnescape(k)

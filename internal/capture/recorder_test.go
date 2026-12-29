@@ -168,6 +168,10 @@ func TestSignInIsRedactedByDefault(t *testing.T) {
 	req := side{headers: http.Header{"Referer": {"http://app/auth/callback?code=SECRET3&state=SECRET1"}}}
 	tap(t, r, "GET", "/auth/callback?code=SECRET3&state=SECRET1", 302, req, side{})
 	tap(t, r, "POST", "/token", 200, typed("application/x-www-form-urlencoded", "grant_type=authorization_code&code=SECRET3"), typed("application/json", `{"access_token":"SECRET4","expires_in":60}`))
+	implicit := side{headers: http.Header{"Location": {"http://app/cb#access_token=SECRET5&token_type=bearer", "http://app/?x=1#/cb?id_token=SECRET6", "http://app/done#code=SECRET7"}}}
+	tap(t, r, "GET", "/authorize", 302, side{}, implicit)
+	tap(t, r, "GET", "/auth/callback?code=SECRET8", 302, side{}, side{})
+	tap(t, r, "GET", "/back?code=SECRET9&iss=http://idp", 302, side{}, side{})
 	tap(t, r, "GET", "/countries?code=GB", 200, side{}, side{})
 	b, _ := json.Marshal(r.Store().List(Query{}))
 	if strings.Contains(string(b), "SECRET") {
