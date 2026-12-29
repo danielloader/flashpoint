@@ -39,6 +39,7 @@ const (
 type (
 	dashEventsMsg []daemon.Event
 	dashListMsg   struct {
+		asked time.Time
 		list  []daemon.Info
 		tests daemon.TestQueue
 	}
@@ -50,6 +51,7 @@ type (
 // wtView is one worktree as the dashboard knows it.
 type wtView struct {
 	name   string
+	since  time.Time // when the dashboard first heard of it
 	info   daemon.Info
 	status event.Status
 	log    *model
@@ -64,14 +66,16 @@ type dashModel struct {
 	cancel  func()
 
 	wts   map[string]*wtView
-	names []string // sorted
+	names []string             // sorted
+	gone  map[string]time.Time // when each that is no more went
 	sel   int
 	view  dashView
 	cur   string // the worktree shown in viewWorktree
 	all   *model // every worktree's lines, labelled
 
-	tests daemon.TestQueue
-	http  *httpPane // the HTTP tab, while it is open
+	tests   daemon.TestQueue
+	http    *httpPane // the HTTP tab, while it is open
+	recheck bool      // its capture state may have changed
 	// httpNext is the tab's pending read; tests run it by hand.
 	httpNext tea.Cmd
 	// capture reaches a worktree's capture; tests replace it.
@@ -83,7 +87,7 @@ type dashModel struct {
 }
 
 func newDash(c DashClient, version string, open func(string), cancel func()) *dashModel {
-	d := &dashModel{client: c, version: version, open: open, cancel: cancel, wts: map[string]*wtView{}, now: time.Now(), capture: openCapture}
+	d := &dashModel{client: c, version: version, open: open, cancel: cancel, wts: map[string]*wtView{}, gone: map[string]time.Time{}, now: time.Now(), capture: openCapture}
 	d.all = d.newLog()
 	return d
 }
@@ -162,12 +166,13 @@ func (d *dashModel) Init() tea.Cmd { return tea.Batch(tick(), d.list()) }
 
 func (d *dashModel) list() tea.Cmd {
 	return func() tea.Msg {
+		asked := time.Now()
 		l, err := d.client.List()
 		if err != nil {
 			return dashFlashMsg(err.Error())
 		}
 		q, _ := d.client.Tests()
-		return dashListMsg{list: l, tests: q}
+		return dashListMsg{asked: asked, list: l, tests: q}
 	}
 }
 
@@ -190,14 +195,28 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dashListTick:
 		return d, d.list()
 	case dashListMsg:
+		listed := map[string]bool{}
 		for _, in := range msg.list {
+			listed[in.Name] = true
+			if d.gone[in.Name].After(msg.asked) {
+				continue // it went while the list was being made
+			}
 			w := d.ensure(in.Name)
 			w.info, w.log.url = in, in.URL
+		}
+		for _, name := range slices.Clone(d.names) {
+			if !listed[name] && d.wts[name].since.Before(msg.asked) {
+				d.remove(name)
+			}
 		}
 		d.tests = msg.tests
 		return d, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashListTick{} })
 	case dashEventsMsg:
 		d.apply(msg)
+		if d.recheck {
+			d.recheck = false
+			return d, d.http.check()
+		}
 	case dashFlashMsg:
 		d.flash = string(msg)
 	case dashClosedMsg:
@@ -227,7 +246,7 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (d *dashModel) ensure(name string) *wtView {
 	w := d.wts[name]
 	if w == nil {
-		w = &wtView{name: name, log: d.newLog()}
+		w = &wtView{name: name, log: d.newLog(), since: time.Now()}
 		d.wts[name] = w
 		d.names = append(d.names, name)
 		slices.Sort(d.names)
@@ -248,6 +267,9 @@ func (d *dashModel) apply(events []daemon.Event) {
 			delete(lines, e.Worktree)
 		case e.Status != nil:
 			w := d.ensure(e.Worktree)
+			if h := d.http; h != nil && h.wt == e.Worktree && w.status.HTTP != e.Status.HTTP {
+				d.recheck = true // someone switched its capture
+			}
 			w.status = *e.Status
 			w.log.Update(statusMsg(w.status))
 		case e.Line != nil:
@@ -271,6 +293,7 @@ func (d *dashModel) apply(events []daemon.Event) {
 }
 
 func (d *dashModel) remove(name string) {
+	d.gone[name] = time.Now()
 	delete(d.wts, name)
 	if i := slices.Index(d.names, name); i >= 0 {
 		d.names = slices.Delete(d.names, i, i+1)
@@ -603,6 +626,9 @@ func gitCell(g *gitstate.State) string {
 	}
 	if g.Unpushed > 0 {
 		out = append(out, lipgloss.NewStyle().Foreground(pink).Render(fmt.Sprintf("↑%d", g.Unpushed)))
+	}
+	if len(out) == 0 && !g.Counted {
+		return "-" // committed, but no remote has it that we know of
 	}
 	if len(out) == 0 {
 		return sDim.Render("✓")

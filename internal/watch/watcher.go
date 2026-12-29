@@ -4,6 +4,7 @@ package watch
 import (
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -55,7 +56,16 @@ func New(opts Options) (*Watcher, int, error) {
 // directories watched.
 func (w *Watcher) Rescan() int {
 	for _, pattern := range w.opts.Include {
-		w.addTree(filepath.Join(w.opts.Root, filepath.FromSlash(base(pattern))), pattern)
+		b := base(pattern)
+		w.addTree(filepath.Join(w.opts.Root, filepath.FromSlash(b)), pattern)
+		// And what it is in, or nothing would tell of it coming back after a
+		// branch without it.
+		for b != "" {
+			if b = path.Dir(b); b == "." {
+				b = ""
+			}
+			w.add(filepath.Join(w.opts.Root, filepath.FromSlash(b)))
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -109,8 +119,12 @@ func (w *Watcher) created(dir string) {
 	r := rel(w.opts.Root, dir)
 	for _, pattern := range w.opts.Include {
 		b := base(pattern)
-		if b == "" || r == b || strings.HasPrefix(r, b+"/") {
+		switch {
+		case b == "" || r == b || strings.HasPrefix(r, b+"/"):
 			w.addTree(dir, pattern)
+		case strings.HasPrefix(b, r+"/"): // on the way to it
+			w.add(dir)
+			w.addTree(filepath.Join(w.opts.Root, filepath.FromSlash(b)), pattern)
 		}
 	}
 }

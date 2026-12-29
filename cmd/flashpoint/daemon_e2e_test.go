@@ -5,8 +5,11 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -121,5 +124,29 @@ func TestTestCommandQueues(t *testing.T) {
 	root := filepath.Join(src, "one")
 	if code, out := fp(t, state, root, "test", "--", "sh", "-c", "exit 3"); code != 3 || !strings.Contains(out, "tests failed") || strings.Contains(out, "prepared") {
 		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// Told to stop, the tests stop, not just their shell.
+func TestTestCommandStopsAllOfIt(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	s := startDaemon(t, src)
+	root := project(t, src, "stopped")
+	pidfile := filepath.Join(root, "pid")
+	writeConfig(t, root, "[test]\nrun = \"sh -c 'echo $$ > pid; exec sleep 300' && true\"\n")
+	cmd := exec.Command(flashpointBin, "test")
+	cmd.Dir, cmd.Env = root, append(os.Environ(), "FLASHPOINT_STATE_DIR="+s.state)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := 0
+	for deadline := time.Now().Add(10 * time.Second); pid == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(pidfile)
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	cmd.Process.Signal(syscall.SIGTERM)
+	cmd.Wait()
+	if pid == 0 || syscall.Kill(pid, 0) == nil {
+		t.Errorf("process %d of the tests is still running", pid)
 	}
 }

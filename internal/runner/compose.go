@@ -139,6 +139,15 @@ func (s *services) Up(ctx context.Context, began time.Time) error {
 	return nil
 }
 
+// running reports whether the stack is up, as far as is known.
+func (s *services) running() bool {
+	if !s.mu.TryLock() {
+		return false // Up or Stop is at work
+	}
+	defer s.mu.Unlock()
+	return s.up
+}
+
 func (s *services) start(ctx context.Context) error {
 	if s.plan != nil {
 		s.log.infof(event.System, "compose: starting project %s", s.project)
@@ -147,7 +156,13 @@ func (s *services) start(ctx context.Context) error {
 		if s.plan.Override != "" {
 			args = append(args, "-f", s.plan.Override)
 		}
-		if err := s.run(ctx, append(args, "up", "-d", "--wait"), false); err != nil {
+		err := s.run(ctx, append(args, "up", "-d", "--wait"), false)
+		if err != nil && ctx.Err() == nil && s.finished(ctx) {
+			// --wait fails when any container exits, even one that has done
+			// its work, such as a migration.
+			err = nil
+		}
+		if err != nil {
 			s.log.errorf(event.System, "compose: %s: %v", s.project, err)
 			return fmt.Errorf("compose project %s: %w", s.project, err)
 		}
@@ -160,6 +175,44 @@ func (s *services) start(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// finished waits, after compose has given up, until every service is
+// either running well or has exited with success, and reports whether that
+// came about.
+func (s *services) finished(ctx context.Context) bool {
+	oneShot := map[string]bool{}
+	for _, n := range s.plan.Names {
+		oneShot[n] = !slices.ContainsFunc(s.plan.Services, func(p config.Service) bool { return p.Name == n })
+	}
+	for deadline := time.Now().Add(5 * time.Minute); ; {
+		var out bytes.Buffer
+		if err := s.output(ctx, []string{"compose", "-p", s.project, "ps", "--all", "--format", "json"}, &out); err != nil {
+			return false
+		}
+		settled, seen := true, map[string]bool{}
+		for _, c := range containers(out.Bytes()) {
+			seen[c.Service] = true
+			switch state := c.state(); {
+			case state == "ready", state == "stopped" && c.ExitCode == 0 && oneShot[c.Service]:
+			case state == "starting" && time.Now().Before(deadline):
+				settled = false
+			default:
+				return false
+			}
+		}
+		if len(seen) < len(s.plan.Names) {
+			return false // one was never made: its image is missing, say
+		}
+		if settled {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 }
 
 // Stop stops the stack, keeping its containers and volumes for next time.
@@ -325,39 +378,50 @@ func (s *services) startAgain() {
 	}
 }
 
-// containerStates reads `docker compose ps --format json`: an object a
-// line, or from older versions an array. A service with several containers
-// has the state of the worst.
-func containerStates(out []byte) map[string]string {
-	type container struct {
-		Service, State, Health string
+// container is one of `docker compose ps --format json`.
+type container struct {
+	Service, State, Health string
+	ExitCode               int
+}
+
+// state is the container's in flashpoint's words.
+func (c container) state() string {
+	switch {
+	case c.State == "running" && (c.Health == "" || c.Health == "healthy"):
+		return "ready"
+	case c.State == "running" && c.Health == "starting", c.State == "created":
+		return "starting"
+	case c.State == "running":
+		return "unhealthy"
+	case c.State == "paused", c.State == "restarting":
+		return c.State
 	}
-	var list []container
+	return "stopped" // exited, dead, removing
+}
+
+// containers reads compose's list: an object a line, or from older
+// versions an array.
+func containers(out []byte) (list []container) {
 	if out = bytes.TrimSpace(out); bytes.HasPrefix(out, []byte("[")) {
 		json.Unmarshal(out, &list)
-	} else {
-		for _, l := range bytes.Split(out, []byte("\n")) {
-			var c container
-			if json.Unmarshal(l, &c) == nil {
-				list = append(list, c)
-			}
+		return list
+	}
+	for _, l := range bytes.Split(out, []byte("\n")) {
+		var c container
+		if json.Unmarshal(l, &c) == nil {
+			list = append(list, c)
 		}
 	}
+	return list
+}
+
+// containerStates is each service's state; one with several containers has
+// that of the worst.
+func containerStates(out []byte) map[string]string {
 	rank := []string{"", "ready", "starting", "paused", "restarting", "unhealthy", "stopped"}
 	states := map[string]string{}
-	for _, c := range list {
-		now := "stopped" // exited, dead, removing
-		switch {
-		case c.State == "running" && (c.Health == "" || c.Health == "healthy"):
-			now = "ready"
-		case c.State == "running" && c.Health == "starting", c.State == "created":
-			now = "starting"
-		case c.State == "running":
-			now = "unhealthy"
-		case c.State == "paused", c.State == "restarting":
-			now = c.State
-		}
-		if slices.Index(rank, now) > slices.Index(rank, states[c.Service]) {
+	for _, c := range containers(out) {
+		if now := c.state(); slices.Index(rank, now) > slices.Index(rank, states[c.Service]) {
 			states[c.Service] = now
 		}
 	}

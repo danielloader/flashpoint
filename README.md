@@ -124,6 +124,8 @@ A service with `network_mode: host` can't be kept apart, so flashpoint refuses i
 
 - **Order:** the containers start while the first builds run, and components start once they are healthy. If they fail, a reload tries again.
 - **Stopping** keeps containers and volumes for next time. `flashpoint down --purge` removes them, data included.
+- **Run-once services,** such as a migration, may finish: components start once each has exited with success and the rest are healthy.
+- **Several replicas** have no address, as they cannot share one port. Other containers reach them as usual.
 - **Several ports:** a service's name reaches its first one, and `rustfs-9001.alpha.localhost` another. The label `flashpoint.port: "9001"` makes another the first, and `flashpoint.protocol: http`, `postgres` or `tcp` corrects flashpoint's guess at what it speaks.
 - **A service that must know its own address,** such as an OIDC issuer, takes it from `[env]`, which compose gets too. Compose fills in inline `configs:` as well:
 

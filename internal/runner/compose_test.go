@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -82,5 +83,20 @@ func TestPostgresLogin(t *testing.T) {
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
+	}
+}
+
+func TestReplicasHaveNoPort(t *testing.T) {
+	var m composeModel
+	if err := json.Unmarshal([]byte(`{"services":{"one":{"expose":["80"]},"two":{"ports":[{"target":80}],"deploy":{"replicas":2}},"three":{"expose":["80"],"scale":3}}}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	list, err := m.services()
+	if err != nil || len(list) != 1 || list[0].Name != "one" {
+		t.Fatalf("%+v %v", list, err)
+	}
+	list[0].Port = 41000
+	if o := string(m.override("p", list)); strings.Count(o, "ports: !reset []") != 2 || !strings.Contains(o, "127.0.0.1:41000:80") {
+		t.Errorf("override:\n%s", o)
 	}
 }

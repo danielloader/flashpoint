@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,9 @@ func TestComposeLifecycle(t *testing.T) {
       interval: 30s
       start_period: 30s
       start_interval: 1s
+  migrate: # done once it has run
+    image: busybox:1.37
+    command: ["true"]
 `), 0o644)
 	writeConfig(t, root, "compose = \"compose.yaml\"\n\n"+apiConfig+webConfig())
 
@@ -82,7 +86,7 @@ func TestComposeLifecycle(t *testing.T) {
 		if body, err := get(url); err != nil || !strings.Contains(body, "hello-from-svc") {
 			t.Fatalf("svc: %q %v", body, err)
 		}
-		if got := containers(t, stack); got != "svc running" {
+		if got := containers(t, stack); sorted(got) != "migrate exited, svc running" {
 			t.Fatalf("containers: %q", got)
 		}
 	}
@@ -98,7 +102,7 @@ func TestComposeLifecycle(t *testing.T) {
 	if code, out := fp(t, state, src, "daemon", "stop"); code != 0 {
 		t.Fatalf("daemon stop: %d %s", code, out)
 	}
-	if got := containers(t, stack); got != "svc exited" {
+	if got := containers(t, stack); sorted(got) != "migrate exited, svc exited" {
 		t.Fatalf("after stop: %q", got)
 	}
 	up()
@@ -159,4 +163,11 @@ volumes:
 	if _, out := fp(t, state, src, "ls"); strings.Contains(out, name) {
 		t.Fatalf("still listed:\n%s", out)
 	}
+}
+
+// sorted joins what containers lists, in order.
+func sorted(lines string) string {
+	l := strings.Split(lines, "\n")
+	slices.Sort(l)
+	return strings.Join(l, ", ")
 }

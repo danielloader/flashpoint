@@ -537,6 +537,31 @@ func TestIdleOpensNoConnections(t *testing.T) {
 	}
 }
 
+// The latest build is what counts, whatever else happens.
+func TestEnvChangeKeepsAFailedBuildInSight(t *testing.T) {
+	root := project(t, t.TempDir(), "sight")
+	writeConfig(t, root, "env_files = [\".env\"]\n"+apiConfig)
+	r := start(t, root)
+	edit(t, root, `const message =`, `const message`)
+	r.wait("api ▸ build failed")
+	os.WriteFile(filepath.Join(root, ".env"), []byte("A=1\n"), 0o644)
+	r.wait("api ▸ build failed")
+	if d := r.status(); d.State != "build failed" || !strings.Contains(d.Component("api").Detail, "main.go:") {
+		t.Errorf("status %+v", d)
+	}
+}
+
+func TestDeafComponentIsNotReadyAfterTheSameBuild(t *testing.T) {
+	root := project(t, t.TempDir(), "still-deaf")
+	os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { time.Sleep(time.Hour) }\n"), 0o644)
+	writeConfig(t, root, apiConfig+"ready_timeout = \"1s\"\n")
+	r := startDaemon(t, root)
+	r.fp("up", "--wait")
+	if code, out := r.fp("reload", "--wait"); code != exitError || !strings.Contains(out, "not listening on $PORT") {
+		t.Errorf("reload of a server that never listened: %d %s", code, out)
+	}
+}
+
 func TestNotListeningHint(t *testing.T) {
 	root := project(t, t.TempDir(), "deaf")
 	writeConfig(t, root, "[api]\nrun = \"sleep 60\"\nready_timeout = \"1s\"\n")

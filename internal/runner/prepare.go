@@ -23,12 +23,16 @@ import (
 // stack with its files merged, variables filled in and ports in one form.
 type composeModel struct {
 	Services map[string]struct {
-		ContainerName string             `json:"container_name"`
-		NetworkMode   string             `json:"network_mode"`
-		Labels        map[string]string  `json:"labels"`
-		Expose        []string           `json:"expose"`
-		Environment   map[string]*string `json:"environment"`
-		Ports         []struct {
+		ContainerName string            `json:"container_name"`
+		NetworkMode   string            `json:"network_mode"`
+		Labels        map[string]string `json:"labels"`
+		Expose        []string          `json:"expose"`
+		Scale         *int              `json:"scale"`
+		Deploy        struct {
+			Replicas *int `json:"replicas"`
+		} `json:"deploy"`
+		Environment map[string]*string `json:"environment"`
+		Ports       []struct {
 			Target    int    `json:"target"`
 			Published string `json:"published"`
 			Protocol  string `json:"protocol"`
@@ -148,6 +152,11 @@ func (m *composeModel) services() ([]config.Service, error) {
 		}
 		if s.NetworkMode != "" {
 			continue // it has no network of its own to be reached on
+		}
+		if n := cmp.Or(s.Scale, s.Deploy.Replicas); n != nil && *n != 1 {
+			// Several containers cannot share one port here. Others in the
+			// stack reach them by the service's name, as ever.
+			continue
 		}
 		var ports []config.Service
 		for _, p := range s.Ports {

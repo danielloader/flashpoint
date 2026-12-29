@@ -496,6 +496,9 @@ func TestMissingConfigIsNotARemovedWorktree(t *testing.T) {
 		t.Fatalf("list %+v", list)
 	}
 	// Its name is its data's: nobody else gets it.
+	if _, err := h.c.Up(UpRequest{Root: root, Name: "renamed", Env: env(t, root, "x")}); err == nil {
+		t.Fatal("came up without a config")
+	}
 	other := project(t, filepath.Join(src, "elsewhere"), "old-commit")
 	if in, err := h.c.Up(UpRequest{Root: other, Env: env(t, other, "x")}); err != nil || in.Name != "old-commit-2" {
 		t.Fatalf("another of that name: %+v %v", in, err)
@@ -561,5 +564,29 @@ func TestSubscribeCountsOneSourcesLines(t *testing.T) {
 	defer done()
 	if len(backlog) != 1 || backlog[0].Line.Text != "the one" {
 		t.Fatalf("backlog %+v", backlog)
+	}
+}
+
+// Its data is named after it, so a worktree keeps its name until it is down.
+func TestRegisteredWorktreeIsNotRenamed(t *testing.T) {
+	d := New(Options{StateDir: t.TempDir(), Ports: [2]int{43400, 43499}})
+	close(d.ready)
+	root, _ := filepath.EvalSymlinks(project(t, t.TempDir(), "dir"))
+	d.kept = []keptWorktree{{UpRequest{Root: root, Name: "shop"}, "x"}}
+	if _, err := d.Up(UpRequest{Root: root, Name: "other", Env: env(t, root, "x")}); err == nil || !strings.Contains(err.Error(), "registered as shop") {
+		t.Errorf("rename: %v", err)
+	}
+}
+
+func TestKeptWorktreesPortsAreTheirs(t *testing.T) {
+	d := New(Options{Ports: [2]int{43500, 43599}})
+	d.kept = []keptWorktree{{UpRequest{Name: "beta", Ports: map[string]int{"api.port": 43500}}, "x"}}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if p, _ := d.allocate("alpha", "api.port", nil); p == 43500 {
+		t.Error("alpha took beta's port")
+	}
+	if p, _ := d.allocate("beta", "api.port", d.kept[0].Ports); p != 43500 {
+		t.Errorf("beta got %d", p)
 	}
 }

@@ -48,7 +48,28 @@ type view struct {
 
 // check is a check run, which has a status and a conclusion, or a commit
 // status, which has a state.
-type check struct{ Status, Conclusion, State string }
+type check struct {
+	Status, Conclusion, State string
+	// Name and Workflow, or Context, say which check; StartedAt which run.
+	Name, WorkflowName, Context string
+	StartedAt                   time.Time
+}
+
+// latest drops the runs of a check that a newer one replaced.
+func latest(all []check) []check {
+	at := map[string]int{}
+	var out []check
+	for _, c := range all {
+		key := c.WorkflowName + "/" + c.Name + "/" + c.Context
+		if i, ok := at[key]; !ok {
+			at[key] = len(out)
+			out = append(out, c)
+		} else if !c.StartedAt.Before(out[i].StartedAt) {
+			out[i] = c
+		}
+	}
+	return out
+}
 
 const fields = "number,title,url,state,isDraft,headRefOid,statusCheckRollup"
 
@@ -122,7 +143,7 @@ func (v view) request() *Request {
 
 func checks(all []check) string {
 	out := ""
-	for _, c := range all {
+	for _, c := range latest(all) {
 		switch result := c.Conclusion + c.State; {
 		case slices.Contains([]string{"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}, result):
 			return "failing"

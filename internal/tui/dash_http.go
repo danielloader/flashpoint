@@ -49,7 +49,8 @@ type httpPane struct {
 	sel    int  // index into visible(); -1 follows the newest
 	failed bool // only 4xx, 5xx and gateway errors
 	detail bool
-	scroll int // lines scrolled in the detail
+	shown  capture.Exchange // the one in detail, whatever arrives meanwhile
+	scroll int              // lines scrolled in the detail
 }
 
 type (
@@ -70,6 +71,7 @@ type (
 		wt     string
 		status capture.Status
 		err    error
+		asked  bool // by the key, so worth a word
 	}
 )
 
@@ -202,6 +204,9 @@ func (d *dashModel) httpUpdate(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		h.status = msg.status
+		if !msg.asked {
+			return nil
+		}
 		d.flash = "http capture " + map[bool]string{true: "on", false: "off"}[len(msg.status.On) > 0] + " for " + msg.wt
 	}
 	return nil
@@ -264,8 +269,8 @@ func (d *dashModel) httpKey(s string) tea.Cmd {
 	case "G", "end":
 		h.sel = -1
 	case "enter":
-		if _, ok := h.selected(); ok {
-			h.detail, h.scroll = true, 0
+		if e, ok := h.selected(); ok && !h.detail {
+			h.shown, h.detail, h.scroll = e, true, 0
 		}
 	case "f":
 		h.failed, h.sel, h.detail = !h.failed, -1, false
@@ -273,13 +278,29 @@ func (d *dashModel) httpKey(s string) tea.Cmd {
 		if h.cap == nil {
 			return nil
 		}
-		c, wt, on := h.cap, h.wt, len(h.status.On) == 0
+		c, wt := h.cap, h.wt
 		return func() tea.Msg {
-			st, err := c.Set(on)
-			return httpStatusMsg{wt: wt, status: st, err: err}
+			// As it is now, not as last shown: an agent may have switched it.
+			st, err := c.Status()
+			if err == nil {
+				st, err = c.Set(len(st.On) == 0)
+			}
+			return httpStatusMsg{wt: wt, status: st, err: err, asked: true}
 		}
 	}
 	return nil
+}
+
+// check asks for the capture state again.
+func (h *httpPane) check() tea.Cmd {
+	if h == nil || h.cap == nil {
+		return nil
+	}
+	c, wt := h.cap, h.wt
+	return func() tea.Msg {
+		st, err := c.Status()
+		return httpStatusMsg{wt: wt, status: st, err: err}
+	}
 }
 
 func (d *dashModel) closeHTTP() {
@@ -301,13 +322,12 @@ func (d *dashModel) renderHTTP() string {
 		filter = sDim.Render(" · failed only")
 	}
 	rows = append(rows, " "+sTabOn.Render("HTTP")+"  "+state+sDim.Render(fmt.Sprintf("  %d shown of %d kept", len(vis), len(h.ex)))+filter)
-	body := d.height - 3
+	body := max(0, d.height-3)
 	switch {
 	case h.err != "":
 		rows = append(rows, "", "  "+sRed.Render(h.err))
 	case h.detail:
-		e, _ := h.selected()
-		lines := strings.Split(strings.TrimRight(capture.Detail(e), "\n"), "\n")
+		lines := strings.Split(strings.TrimRight(capture.Detail(h.shown), "\n"), "\n")
 		h.scroll = min(h.scroll, max(0, len(lines)-body))
 		for _, l := range lines[h.scroll:min(len(lines), h.scroll+body)] {
 			rows = append(rows, ansi.Truncate(" "+l, d.width, "…"))
@@ -344,7 +364,7 @@ func (d *dashModel) renderHTTP() string {
 	for len(rows) < d.height-1 {
 		rows = append(rows, "")
 	}
-	rows = rows[:d.height-1]
+	rows = rows[:max(0, d.height-1)]
 	keys := []string{"↑↓ select", "enter detail", "c capture on/off", "f failed only", "H logs", "[ ] worktree", "esc back", "q detach"}
 	if h.detail {
 		keys = []string{"↑↓ scroll", "esc list", "c capture on/off", "q detach"}

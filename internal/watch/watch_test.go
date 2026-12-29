@@ -184,3 +184,31 @@ func TestWatcherEndToEnd(t *testing.T) {
 	write(t, filepath.Join(root, "fresh", "f.go"), "package fresh\n")
 	expect("fresh/f.go")
 }
+
+// A branch without the only directory watched, then one with it again.
+func TestWatchedDirectoryComesBack(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	src := filepath.Join(root, "app", "src")
+	write(t, filepath.Join(src, "a.py"), "1")
+	w, _, err := New(Options{Root: root, Include: []string{"app/src/**/*.py"}, Debounce: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	next := func(what string) {
+		t.Helper()
+		select {
+		case <-w.Changes:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no change for %s", what)
+		}
+	}
+	os.RemoveAll(filepath.Join(root, "app"))
+	next("its removal")
+	w.Rescan()
+	write(t, filepath.Join(src, "a.py"), "2")
+	next("its return")
+	time.Sleep(100 * time.Millisecond)
+	write(t, filepath.Join(src, "a.py"), "3")
+	next("a save after it")
+}

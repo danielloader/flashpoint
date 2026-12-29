@@ -455,7 +455,7 @@ td:first-child{width:19%} td:nth-child(2){width:21%} code,td a{font-family:ui-mo
 {{range .Rows}}<header><h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
 {{with .Git}}{{if .Changed}}<span class="light busy">{{.Changed}} uncommitted</span>{{end}}
 {{if .Unpushed}}<span class="light push">{{.Unpushed}} not pushed</span>{{end}}
-{{if not (or .Changed .Unpushed)}}<span class="light ok">committed and pushed</span>{{end}}
+{{if not (or .Changed .Unpushed)}}<span class="light {{if .Counted}}ok">committed and pushed{{else}}unsure">committed, not known to be pushed{{end}}</span>{{end}}
 {{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}
 {{with .Pull}}<span class="light {{pull .}}">{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}</header>
 <small>{{.Root}}</small>

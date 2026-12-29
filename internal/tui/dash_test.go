@@ -195,3 +195,19 @@ func TestDashClickReachesTheTabUnderIt(t *testing.T) {
 		t.Errorf("a click on api's tab went to %q", l.tab)
 	}
 }
+
+// A list made while a worktree was going does not bring it back, and one
+// made since forgets what it lacks.
+func TestDashListAndGoneWorktrees(t *testing.T) {
+	d, _, _ := testDash()
+	asked := time.Now()
+	d.Update(dashEventsMsg{{Worktree: "feat-auth", Gone: true}})
+	d.Update(dashListMsg{asked: asked, list: []daemon.Info{{Name: "feat-auth"}, {Name: "fix-cart"}, {Name: "spike-search"}}})
+	if d.wts["feat-auth"] != nil {
+		t.Error("a stale list brought it back")
+	}
+	d.Update(dashListMsg{asked: time.Now(), list: []daemon.Info{{Name: "fix-cart"}}})
+	if len(d.names) != 1 {
+		t.Errorf("still there: %q", d.names)
+	}
+}

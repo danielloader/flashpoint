@@ -46,19 +46,19 @@ func TestRead(t *testing.T) {
 	run("-C", repo, "remote", "add", "origin", remote)
 	run("-C", repo, "push", "-q", "origin", "main")
 	// The branch follows nothing, but the remote has its commit.
-	want("pushed as main", State{Branch: "feat"})
+	want("pushed as main", State{Branch: "feat", Counted: true})
 
 	os.WriteFile(filepath.Join(wt, "a"), []byte("a"), 0o644)
 	os.WriteFile(filepath.Join(wt, "b"), []byte("b"), 0o644)
 	run("-C", wt, "add", "a")
-	want("one staged, one untracked", State{Branch: "feat", Changed: 2})
+	want("one staged, one untracked", State{Branch: "feat", Changed: 2, Counted: true})
 	run("-C", wt, "add", "b")
 	run("-C", wt, "commit", "-q", "-m", "two")
-	want("committed", State{Branch: "feat", Unpushed: 1})
+	want("committed", State{Branch: "feat", Unpushed: 1, Counted: true})
 	run("-C", wt, "push", "-q", "origin", "feat")
-	want("pushed", State{Branch: "feat"})
+	want("pushed", State{Branch: "feat", Counted: true})
 	run("-C", wt, "checkout", "-q", "--detach")
-	want("detached", State{})
+	want("detached", State{Counted: true})
 	for commit, want := range map[string][2]bool{"feat": {true, true}, "main": {false, true}, "1234567812345678123456781234567812345678": {false, false}} {
 		if within, known := Within(t.Context(), wt, commit); within != want[0] || known != want[1] {
 			t.Errorf("Within %s: %v %v, want %v", commit, within, known, want)

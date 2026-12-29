@@ -21,8 +21,11 @@ type State struct {
 	// not, untracked ones included.
 	Changed int `json:"changed"`
 	// Unpushed is how many commits no remote has, whether or not the
-	// branch follows one there. It stays 0 in a repository with no remote.
+	// branch follows one there.
 	Unpushed int `json:"unpushed"`
+	// Counted is false when Unpushed is not known: there is no remote, or
+	// git could not say in time.
+	Counted bool `json:"counted"`
 	// Head is the last commit.
 	Head string `json:"head,omitempty"`
 }
@@ -52,10 +55,11 @@ func Read(ctx context.Context, dir string) (s State, ok bool) {
 		return s, true
 	}
 	if refs, err := git(ctx, dir, "for-each-ref", "--count=1", "refs/remotes"); err != nil || refs == "" {
-		return s, true // nowhere to have pushed to
+		return s, true // nowhere to push to, or not known
 	}
 	if n, err := git(ctx, dir, "rev-list", "--count", "HEAD", "--not", "--remotes"); err == nil {
-		s.Unpushed, _ = strconv.Atoi(strings.TrimSpace(n))
+		s.Unpushed, err = strconv.Atoi(strings.TrimSpace(n))
+		s.Counted = err == nil
 	}
 	return s, true
 }

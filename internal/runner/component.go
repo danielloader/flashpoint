@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -109,19 +109,22 @@ type component struct {
 	started  bool
 	read     time.Time // when the last build began to read the sources
 
-	p      *proc.Proc
-	gate   func(context.Context, func()) (func(), bool)
-	svc    *services
-	sum    [sha256.Size]byte // of what runs, when that is a file
-	wrote  bool              // a build has written the program Run starts
-	built  bool              // a build has succeeded, so a restart alone can run it
-	off    *offline
-	rec    *capture.Recorder // the HTTP capture, or nil
-	ipv4   bool              // the gateway reaches it on 127.0.0.1 only
-	exited chan *proc.Proc
-	tail   *tail
-	dials  *dialCounter
-	builds int
+	p       *proc.Proc
+	gate    func(context.Context, func()) (func(), bool)
+	svc     *services
+	sum     [sha256.Size]byte // of what runs, when that is a file
+	wrote   bool              // a build has written the program Run starts
+	made    [sha256.Size]byte // of what the last build made, to become sum once it runs
+	serving atomic.Bool       // it runs, and listens if it should
+	failed  bool              // the last build failed
+	built   bool              // a build has succeeded, so a restart alone can run it
+	off     *offline
+	rec     *capture.Recorder // the HTTP capture, or nil
+	ipv4    bool              // the gateway reaches it on 127.0.0.1 only
+	exited  chan *proc.Proc
+	tail    *tail
+	dials   *dialCounter
+	builds  int
 }
 
 // set changes the component's part of the status.
@@ -179,6 +182,7 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 			if p != a.p || p.Stopping() {
 				continue
 			}
+			a.serving.Store(false)
 			code := p.ExitCode()
 			hint := "waiting for a change"
 			if !a.plan.Rebuilt() {
@@ -204,7 +208,7 @@ func (a *component) covers(t trigger) bool {
 func (a *component) cycle(ctx context.Context, t trigger) Result {
 	began := time.Now()
 	changed := a.reloadEnv()
-	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.built
+	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.built && !a.failed
 	for _, f := range t.files {
 		envOnly = envOnly && slices.Contains(a.envFiles, f)
 	}
@@ -291,7 +295,9 @@ func (a *component) cycle(ctx context.Context, t trigger) Result {
 			a.log.errorf(a.src, "%v", err)
 			return Result{State: "not_ready", Detail: err.Error()}
 		}
-		if sum == a.sum && a.p.Running() && !t.force {
+		// Only if what runs is this very build and is well: one that never
+		// listened, or whose containers are down, gets another try.
+		if sum == a.sum && a.serving.Load() && a.svc.running() && !t.force {
 			os.Remove(a.next())
 			msg := fmt.Sprintf("no change (%s)", event.Seconds(tb))
 			a.log.infof(a.src, "%s", msg)
@@ -307,7 +313,7 @@ func (a *component) cycle(ctx context.Context, t trigger) Result {
 			return Result{State: "not_ready", Detail: err.Error()}
 		}
 	}
-	a.sum, a.built = sum, true
+	a.made, a.built, a.failed = sum, true, false
 	return a.restart(ctx, t0, tb)
 }
 
@@ -386,6 +392,7 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		s.State, s.Detail, s.Serving, s.LastBuild, s.LastReady, s.LastReload = event.Ready, "", true, tb, total, reload
 	})
 	a.started = true
+	a.serving.Store(true)
 	return Result{OK: true, State: "ready", BuildMs: tb.Milliseconds(), Detail: msg, took: total}
 }
 
@@ -481,6 +488,7 @@ func stamp(path string) string {
 var diagnostic = regexp.MustCompile(`^\S+\.\w+:\d+(:\d+)?: `)
 
 func (a *component) buildFailed(out []byte, tb time.Duration) string {
+	a.failed = true
 	state := "nothing is serving until it builds"
 	if a.p.Running() {
 		state = "still serving the last good build"
@@ -489,9 +497,7 @@ func (a *component) buildFailed(out []byte, tb time.Duration) string {
 	var first uint64
 	var summary string
 	var errs int
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		l := sc.Text()
+	proc.Lines(bytes.NewReader(out), func(l string) {
 		n := a.log.line(a.src, event.Diagnostic, l)
 		if first == 0 {
 			first = n
@@ -502,7 +508,7 @@ func (a *component) buildFailed(out []byte, tb time.Duration) string {
 				summary = l
 			}
 		}
-	}
+	})
 	if summary == "" {
 		summary = firstLine(out)
 	}
@@ -574,7 +580,7 @@ func (a *component) startChild() error {
 	if err != nil {
 		return err
 	}
-	a.p = p
+	a.p, a.sum = p, a.made
 	go func() {
 		<-p.Done()
 		a.exited <- p
@@ -583,6 +589,7 @@ func (a *component) startChild() error {
 }
 
 func (a *component) stopChild() {
+	a.serving.Store(false)
 	if a.p.Running() {
 		a.p.Stop()
 	}
@@ -654,6 +661,7 @@ func (a *component) watchLate(ctx context.Context, p *proc.Proc) {
 			return
 		case <-t.C:
 			if a.accepts(ctx) {
+				a.serving.Store(true)
 				a.log.infof(a.src, "now listening on :%d", a.plan.Port)
 				a.set(func(s *event.Component) { s.State, s.Serving, s.Detail = event.Ready, true, "" })
 				return

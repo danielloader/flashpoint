@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/sys/unix"
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/daemon"
@@ -222,7 +223,10 @@ func gitText(g *gitstate.State) string {
 	if g.Unpushed > 0 {
 		out = append(out, fmt.Sprintf("%d not pushed", g.Unpushed))
 	}
-	return orElse(strings.Join(out, ", "), "pushed")
+	if g.Counted {
+		return orElse(strings.Join(out, ", "), "pushed")
+	}
+	return orElse(strings.Join(out, ", "), "committed") // no remote, or not known
 }
 
 // pullText is a branch's pull request, as "#12 open, checks failing".
@@ -603,20 +607,39 @@ func runIn(ctx context.Context, dir string, env, argv []string, stdout, stderr i
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env = dir, env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
+	// On a terminal Ctrl-C reaches all of them, and only its foreground
+	// group may read from it. Elsewhere they get a group of their own, so a
+	// signal to flashpoint can be passed on to more than the shell.
+	_, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ)
+	group := err != nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "flashpoint: %v\n", err)
 		return exitError
+	}
+	pid := cmd.Process.Pid
+	if group {
+		pid = -pid
 	}
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			cmd.Process.Signal(syscall.SIGTERM)
+			syscall.Kill(pid, syscall.SIGTERM)
 		case <-done:
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	close(done)
+	if ctx.Err() != nil && group {
+		// The slot is free once all of it has gone, not just the shell.
+		for kill := time.Now().Add(20 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(kill) {
+				syscall.Kill(pid, syscall.SIGKILL)
+				break
+			}
+		}
+	}
 	if err == nil {
 		return 0
 	}

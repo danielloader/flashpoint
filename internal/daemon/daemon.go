@@ -375,7 +375,24 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 	// What was in the gateway's way, such as Docker not running, may have
 	// gone since.
 	d.gatewayUp(context.Background())
+	d.postgresFreed()
 	return d.up(r)
+}
+
+// postgresFreed opens the gateway again if Postgres's port was taken when
+// it opened and no longer is.
+func (d *Daemon) postgresFreed() {
+	d.gwMu.Lock()
+	gw := d.gw.Load()
+	freed := gw != nil && gw.ports.Postgres == 0 && d.opts.PostgresPort > 0 && runner.PortFree(d.opts.PostgresPort)
+	if freed {
+		d.gw.Store(nil)
+		gw.close()
+	}
+	d.gwMu.Unlock()
+	if freed {
+		d.gatewayUp(context.Background())
+	}
 }
 
 // gatewayUp starts the gateway, unless none is wanted, or starts it again
@@ -473,7 +490,10 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 			}
 			return d.describe(w), changed, nil
 		}
-		// New environment or name: restart it, on the same ports. Not for a
+		if r.Name != "" && r.Name != w.Name {
+			return Info{}, changed, renamed(w.Name)
+		}
+		// Another environment: restart it, on the same ports. Not for a
 		// config that cannot replace what runs, though.
 		if err := check(root); err != nil {
 			return Info{}, changed, &UpError{"config", err}
@@ -499,10 +519,10 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 	// One that is registered but not running comes back as it was.
 	for _, k := range d.kept {
 		if k.Root == root {
-			registered = true
-			if r.Name == "" {
-				r.Name = k.Name
+			if r.Name != "" && r.Name != k.Name {
+				return Info{}, changed, renamed(k.Name)
 			}
+			registered, r.Name = true, k.Name
 			if r.Ports == nil {
 				r.Ports = k.Ports
 			}
@@ -532,6 +552,12 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 	d.logf("up %s (%s)", r.Name, root)
 	changed = true
 	return d.describe(w), changed, nil
+}
+
+// renamed refuses another name for a registered worktree, whose containers
+// and volumes carry the one it has and would be left behind.
+func renamed(name string) error {
+	return &UpError{"name", fmt.Errorf("this worktree is registered as %s, and so are its containers and data; run flashpoint down first (with --purge to remove them)", name)}
 }
 
 // check reports what is wrong with the config at root, starting nothing.
@@ -566,7 +592,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	errc := make(chan error, 1)
 	opts.Reload, opts.Revive, opts.BuildGate = w.reload, w.revive, d.gate
 	opts.OnStart = func() { close(started) }
-	if gw := d.gw.Load(); gw != nil {
+	if d.gw.Load() != nil {
 		names, usual := recordable(plan)
 		w.rec = capture.New(capture.Options{
 			Names: names, Default: usual,
@@ -576,7 +602,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 		})
 		opts.Recorder = w.rec
 		opts.Captured = func(bool) {
-			if err := gw.settle(ctx); err != nil {
+			if err := d.settle(ctx); err != nil {
 				d.logf("%s: %v", name, err)
 			}
 		}
@@ -585,7 +611,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 			// are its routes served.
 			d.mu.Lock()
 			d.mu.Unlock() //nolint:staticcheck // waiting, not guarding
-			return gw.settle(ctx)
+			return d.settle(ctx)
 		}
 	}
 	go func() {
@@ -604,6 +630,14 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 		}
 		return nil, &UpError{"config", err}
 	}
+}
+
+// settle waits until the gateway acts on the routes as they are now.
+func (d *Daemon) settle(ctx context.Context) error {
+	if gw := d.gw.Load(); gw != nil {
+		return gw.settle(ctx)
+	}
+	return errors.New("the gateway is not running")
 }
 
 // recordable is what HTTP capture can record, and what it does when told
@@ -648,6 +682,13 @@ func (d *Daemon) allocate(name, key string, prefer map[string]int) (int, error) 
 	for k, p := range prefer {
 		if k != key {
 			reserved[p] = true
+		}
+	}
+	for _, k := range d.kept {
+		if k.Name != name {
+			for _, p := range k.Ports {
+				reserved[p] = true
+			}
 		}
 	}
 	free := func(p int) bool {
@@ -800,11 +841,11 @@ func (d *Daemon) List() []Info {
 	}
 	for i, g := range d.git.Read(roots) {
 		out[i].Git, out[i].Pull = g, d.pulls.Read(roots[i], g)
-		if out[i].Pull.Merged() && g.Unpushed > 0 {
+		if out[i].Pull.Merged() && (g.Unpushed > 0 || !g.Counted) {
 			// Merged, often as one new commit, and its branch deleted: no
 			// remote has these commits, but the work is in.
 			in := *g
-			in.Unpushed = 0
+			in.Unpushed, in.Counted = 0, true
 			out[i].Git = &in
 		}
 	}

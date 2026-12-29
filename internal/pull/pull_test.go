@@ -13,12 +13,13 @@ import (
 
 func TestRequest(t *testing.T) {
 	for in, want := range map[string]Request{
-		`{"number":1,"state":"OPEN","isDraft":true,"url":"https://github.com/a/b/pull/1","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"},{"status":"COMPLETED","conclusion":"SKIPPED"}]}`: {Number: 1, State: "draft", Checks: "passing", URL: "https://github.com/a/b/pull/1"},
-		`{"number":2,"state":"OPEN","statusCheckRollup":[{"state":"SUCCESS"},{"status":"IN_PROGRESS","conclusion":""}]}`:                                                                                     {Number: 2, State: "open", Checks: "pending"},
-		`{"number":3,"state":"OPEN","statusCheckRollup":[{"status":"QUEUED"},{"status":"COMPLETED","conclusion":"FAILURE"}]}`:                                                                                {Number: 3, State: "open", Checks: "failing"},
-		`{"number":4,"state":"OPEN","statusCheckRollup":[{"state":"PENDING"}]}`:                                                                                                                              {Number: 4, State: "open", Checks: "pending"},
-		`{"number":5,"state":"OPEN","url":"javascript:alert(1)","statusCheckRollup":[]}`:                                                                                                                     {Number: 5, State: "open"},
-		`{"number":6,"state":"MERGED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}`:                                                                                                  {Number: 6, State: "merged"},
+		`{"number":1,"state":"OPEN","isDraft":true,"url":"https://github.com/a/b/pull/1","statusCheckRollup":[{"name":"a","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"b","status":"COMPLETED","conclusion":"SKIPPED"}]}`:                                                            {Number: 1, State: "draft", Checks: "passing", URL: "https://github.com/a/b/pull/1"},
+		`{"number":2,"state":"OPEN","statusCheckRollup":[{"context":"a","state":"SUCCESS"},{"name":"b","status":"IN_PROGRESS","conclusion":""}]}`:                                                                                                                                             {Number: 2, State: "open", Checks: "pending"},
+		`{"number":3,"state":"OPEN","statusCheckRollup":[{"name":"a","status":"QUEUED"},{"name":"b","status":"COMPLETED","conclusion":"FAILURE"}]}`:                                                                                                                                           {Number: 3, State: "open", Checks: "failing"},
+		`{"number":4,"state":"OPEN","statusCheckRollup":[{"state":"PENDING"}]}`:                                                                                                                                                                                                               {Number: 4, State: "open", Checks: "pending"},
+		`{"number":5,"state":"OPEN","url":"javascript:alert(1)","statusCheckRollup":[]}`:                                                                                                                                                                                                      {Number: 5, State: "open"},
+		`{"number":7,"state":"OPEN","statusCheckRollup":[{"name":"a","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-29T10:05:00Z"},{"name":"a","workflowName":"CI","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-29T10:00:00Z"}]}`: {Number: 7, State: "open", Checks: "passing"},
+		`{"number":6,"state":"MERGED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}`:                                                                                                                                                                                   {Number: 6, State: "merged"},
 	} {
 		var v view
 		if err := json.Unmarshal([]byte(in), &v); err != nil {
