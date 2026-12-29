@@ -13,11 +13,9 @@ permissions:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Linux only: GitHub's macOS runners have no Docker, so they skip the
+    # gateway's tests. Run go test -race ./... on a Mac before a release.
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -39,9 +37,7 @@ jobs:
       - name: Example builds
         run: cd examples/basic && go build -o /dev/null .
 
-      # Linux only: macOS minutes cost ten times as much.
       - name: Cross-compile
-        if: runner.os == 'Linux'
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/flashpoint
