@@ -114,6 +114,9 @@ func (s *Sink) Line(l event.Line) {
 		}
 		s.mu.Lock()
 		s.rings[name].add(body, l.Kind == event.Marker && strings.Contains(text, " started"))
+		if l.Kind == event.Marker && strings.HasSuffix(text, "no change") {
+			s.rings[name].noChange()
+		}
 		s.mu.Unlock()
 		if f := s.files[name]; f != nil {
 			if s.opts.Timestamps {
@@ -150,19 +153,34 @@ type ring struct {
 	lines     []string
 	lastBuild int // index of the last build's start marker, or -1
 	has       bool
+	prev      int // lastBuild before that, to go back to
+	hadPrev   bool
 }
 
 func (r *ring) add(line string, buildStart bool) {
 	r.lines = append(r.lines, line)
 	if buildStart {
+		r.prev, r.hadPrev = r.lastBuild, r.has
 		r.lastBuild, r.has = len(r.lines)-1, true
 	}
 	if over := len(r.lines) - ringLines; over > ringLines/5 {
 		r.lines = append([]string(nil), r.lines[over:]...)
 		r.lastBuild -= over
+		if r.prev -= over; r.prev < 0 {
+			r.hadPrev = false
+		}
 		if r.lastBuild < 0 {
 			r.has = false
 		}
+	}
+}
+
+// noChange undoes the last build's start marker: that build changed
+// nothing, so the server's lines since the one before are still the ones to
+// read.
+func (r *ring) noChange() {
+	if r.hadPrev {
+		r.lastBuild, r.hadPrev = r.prev, false
 	}
 }
 

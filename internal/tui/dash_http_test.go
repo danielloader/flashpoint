@@ -18,7 +18,7 @@ type fakeCapture struct {
 }
 
 func (f *fakeCapture) Status() (capture.Status, error) {
-	return capture.Status{Capture: f.on, Port: 41000, Target: 41001}, nil
+	return capture.Status{Capture: f.on, URL: "http://api.alpha.localhost:8000"}, nil
 }
 func (f *fakeCapture) Set(on bool) (capture.Status, error) {
 	f.on = on
@@ -55,7 +55,7 @@ func feed(d *dashModel, f *fakeCapture, ex ...capture.Exchange) {
 func TestDashHTTPTabShowsLiveExchanges(t *testing.T) {
 	f := &fakeCapture{ch: make(chan capture.Exchange, 8)}
 	d := httpDash(t, f)
-	if s := dashScreen(d); !strings.Contains(s, "capture off") || !strings.Contains(s, "Nothing recorded yet") || !strings.Contains(s, "proxy :41000 → app :41001") {
+	if s := dashScreen(d); !strings.Contains(s, "capture off") || !strings.Contains(s, "Nothing recorded yet") || !strings.Contains(s, "http://api.alpha.localhost:8000") {
 		t.Fatalf("empty tab:\n%s", s)
 	}
 	feed(d, f,
@@ -93,14 +93,14 @@ func TestDashHTTPTabTogglesCapture(t *testing.T) {
 	}
 }
 
-func TestDashHTTPTabWithoutAProxy(t *testing.T) {
+func TestDashHTTPTabWithoutAGateway(t *testing.T) {
 	d, _, _ := testDash()
-	d.capture = func(string) (capturer, error) { return nil, capture.ErrNoProxy }
+	d.capture = func(string) (capturer, error) { return nil, capture.ErrNoGateway }
 	dashPress(d, "enter")
 	_, cmd := d.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
 	d.Update(cmd())
-	if s := dashScreen(d); !strings.Contains(s, "[http] proxy = true") {
-		t.Fatalf("no proxy:\n%s", s)
+	if s := dashScreen(d); !strings.Contains(s, "flashpoint up") {
+		t.Fatalf("no gateway:\n%s", s)
 	}
 	// 1 goes back to the logs; esc from the tab goes to the overview.
 	dashPress(d, "1")

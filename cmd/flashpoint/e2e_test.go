@@ -40,7 +40,7 @@ func TestMain(m *testing.M) {
 	flashpointBin = filepath.Join(dir, "flashpoint")
 	// Build output goes here, not the user's cache directory.
 	os.Setenv("FLASHPOINT_CACHE_DIR", filepath.Join(dir, "cache"))
-	// Test daemons run no hostname router unless a test asks, so they never
+	// Test daemons run no gateway unless a test asks, so they never
 	// fight a real daemon for its port.
 	os.Setenv("FLASHPOINT_ROUTER_PORT", "0")
 	stubWebBin = filepath.Join(dir, "stubweb")
@@ -163,6 +163,10 @@ var client = &http.Client{
 		MaxIdleConnsPerHost: 8,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			testDials.Add(1)
+			// As browsers do: *.localhost is this machine, DNS or no DNS.
+			if h, p, _ := net.SplitHostPort(addr); strings.HasSuffix(h, ".localhost") {
+				addr = net.JoinHostPort("127.0.0.1", p)
+			}
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		},

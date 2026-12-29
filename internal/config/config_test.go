@@ -422,15 +422,37 @@ func TestName(t *testing.T) {
 
 func TestURLs(t *testing.T) {
 	p := &Plan{APIPort: 41000, Web: &WebPlan{Port: 41006}, Ports: map[string]int{"portal_web": 41003}}
-	u := p.URLs("demo-alpha", 8000)
+	u := p.URLs("demo-alpha", Gateway{Web: 8000, Postgres: 5432})
 	if u.Web != "http://demo-alpha.localhost:8000" || u.API != "http://api.demo-alpha.localhost:8000" || u.Ports["portal_web"] != "http://portal-web.demo-alpha.localhost:8000" {
-		t.Fatalf("router URLs %+v", u)
+		t.Fatalf("gateway URLs %+v", u)
 	}
-	u = p.URLs("demo-alpha", 0)
+	u = p.URLs("demo-alpha", Gateway{})
 	if u.Web != "http://localhost:41006" || u.API != "http://localhost:41000" || u.Ports["portal_web"] != "http://localhost:41003" {
 		t.Fatalf("plain URLs %+v", u)
 	}
 	if URLVar("portal_web") != "FLASHPOINT_URL_PORTAL_WEB" {
 		t.Fatal(URLVar("portal_web"))
+	}
+}
+
+func TestServiceAddr(t *testing.T) {
+	g := Gateway{Web: 8000, Postgres: 5432}
+	for _, c := range []struct {
+		s             Service
+		shown, off, v string
+	}{
+		{Service{Name: "postgres", Target: 5432, Kind: PostgresPort, Main: true, Port: 41001}, "postgres.alpha.localhost:5432", "localhost:41001", "POSTGRES"},
+		{Service{Name: "object_store", Target: 9001, Kind: HTTPPort, Port: 41002}, "object-store-9001.alpha.localhost:8000", "localhost:41002", "OBJECT_STORE_9001"},
+		{Service{Name: "redis", Target: 6379, Kind: TCPPort, Main: true, Port: 41005}, "localhost:41005", "localhost:41005", "REDIS"},
+	} {
+		if got := c.s.Shown("alpha", g); got != c.shown {
+			t.Errorf("%s: %q", c.s.Name, got)
+		}
+		if got := c.s.Shown("alpha", Gateway{}); got != c.off || c.s.Addr() != c.off {
+			t.Errorf("%s without a gateway: %q, %q", c.s.Name, got, c.s.Addr())
+		}
+		if c.s.Var() != c.v {
+			t.Errorf("%s: var %q", c.s.Name, c.s.Var())
+		}
 	}
 }

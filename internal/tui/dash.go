@@ -481,6 +481,9 @@ func (d *dashModel) crumb() string {
 		for _, name := range slices.Sorted(maps.Keys(w.info.Ports)) {
 			left += sDim.Render(fmt.Sprintf("  %s :%d", name, w.info.Ports[name]))
 		}
+		for _, name := range slices.Sorted(maps.Keys(w.info.Addrs)) {
+			left += sDim.Render("  " + w.info.Addrs[name])
+		}
 	} else {
 		left += sKey.Render(d.cur) + sDim.Render("  (not up)")
 	}

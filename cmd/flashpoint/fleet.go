@@ -94,7 +94,8 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	builds := fs.Int("builds", envInt("FLASHPOINT_BUILD_SLOTS", 2), "how many builds may run at once across all worktrees ($FLASHPOINT_BUILD_SLOTS)")
 	tests := fs.Int("tests", envInt("FLASHPOINT_TEST_SLOTS", 2), "how many flashpoint test runs may run at once across all worktrees ($FLASHPOINT_TEST_SLOTS)")
-	routerPort := fs.Int("router-port", envIntOrZero("FLASHPOINT_ROUTER_PORT", 8000), "the hostname router's port: <name>.localhost:<port> reaches each worktree; 0 runs none ($FLASHPOINT_ROUTER_PORT)")
+	routerPort := fs.Int("router-port", envIntOrZero("FLASHPOINT_ROUTER_PORT", 8000), "the gateway's port: <name>.localhost:<port> reaches each worktree; 0 runs no gateway ($FLASHPOINT_ROUTER_PORT)")
+	pgPort := fs.Int("postgres-port", envInt("FLASHPOINT_POSTGRES_PORT", 5432), "the port every worktree's Postgres shares on the gateway; if taken, 15432 or 25432 ($FLASHPOINT_POSTGRES_PORT)")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--tests 2] [--router-port 8000]   run the daemon in the foreground\n       flashpoint daemon stop                                           stop it and every stack it runs\n\n")
 		fs.PrintDefaults()
@@ -132,7 +133,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
 	checkEvery, _ := time.ParseDuration(os.Getenv("FLASHPOINT_WORKTREE_CHECK")) // tests shorten it
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, Log: stderr, CheckEvery: checkEvery,
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery,
 		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
@@ -302,7 +303,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tHTTP\tLAST BUILD\tAPI URL\tWEB URL\tPORTS\tROOT")
+	fmt.Fprintln(tw, "NAME\tAPI\tWEB\tHTTP\tLAST BUILD\tAPI URL\tWEB URL\tSERVICES\tROOT")
 	for _, in := range list {
 		web, webURL := "-", "-"
 		if in.Status.Web != nil {
@@ -316,7 +317,7 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		if capture == "" {
 			capture = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, capture, build, in.Status.API.URL, webURL, portList(in.Ports), in.Root)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Name, in.Status.API.State, web, capture, build, in.Status.API.URL, webURL, serviceNames(in), in.Root)
 	}
 	tw.Flush()
 	return exitOK
@@ -409,13 +410,15 @@ func dash(args []string, stdout, stderr io.Writer) int {
 }
 
 // portList is "postgres:41002 rustfs:41003", or "-".
-func portList(ports map[string]int) string {
-	if len(ports) == 0 {
-		return "-"
+// serviceNames are the worktree's other servers; flashpoint status in the
+// worktree gives their addresses, which are too long for a table.
+func serviceNames(in daemon.Info) string {
+	var out []string
+	for _, s := range in.Status.Services {
+		out = append(out, s.Name)
 	}
-	out := make([]string, 0, len(ports))
-	for _, name := range slices.Sorted(maps.Keys(ports)) {
-		out = append(out, fmt.Sprintf("%s:%d", name, ports[name]))
+	if len(out) == 0 {
+		return "-"
 	}
 	return strings.Join(out, " ")
 }
@@ -469,10 +472,11 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("C", ".", "the project, as for flashpoint")
 	queue := fs.Bool("queue", false, "show the test queue and exit")
 	asJSON := fs.Bool("json", false, "with --queue, print it as JSON")
-	noPrepare := fs.Bool("no-prepare", false, "skip [test] prepare")
+	noPrepare := fs.Bool("no-prepare", false, "skip [test] prepare, as a command after -- does")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: flashpoint test [--no-prepare] [-C dir] [-- command...]\n       flashpoint test --queue [--json]\n\n"+
 			"Runs [test] command (or the command after --) once one of the daemon's test slots is free.\n"+
+			"[test] prepare runs first, but not before a command after --, which it was not written for.\n"+
 			"Queue updates go to stderr; the exit code is the tests'.\n\n")
 		fs.PrintDefaults()
 	}
@@ -518,6 +522,8 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 			return fail(stderr, exitUsage, errors.New("no test command: set [test] command in flashpoint.toml, or pass one after --"))
 		}
 		argv = []string{"sh", "-c", f.Test.Command}
+	} else {
+		*noPrepare = true
 	}
 	name := config.Name(root)
 	if n, err := worktreeFor(c, root); err == nil {

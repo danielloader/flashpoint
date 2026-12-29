@@ -56,7 +56,9 @@ type control struct {
 	ln                      net.Listener
 	sigs                    chan os.Signal
 	requests                chan request
-	http                    http.Handler // the capture proxy's routes, if any
+	http                    http.Handler // the HTTP capture's routes, if any
+	svc                     *services    // for the compose services' logs
+	vars                    []string     // flashpoint's own variables
 }
 
 func openControl(root string, signals bool) (*control, error) {
@@ -137,8 +139,9 @@ func (c *control) serve(ctx context.Context, status func() event.Status, logs *l
 //	POST /reload[?wait=1]   rebuild; with wait, 200 when ready, 422 on failure
 //	POST /restart-web       restart the dev server
 //	GET  /status            both processes' states, URLs and the last build
-//	GET  /logs/{stream}     the tail of a log stream
-//	/http...                the HTTP capture (see capture.Proxy.Handler)
+//	GET  /logs/{stream}     the tail of a log stream, or of a compose service
+//	GET  /env               flashpoint's own variables, one NAME=value a line
+//	/http...                the HTTP capture (see capture.Recorder.Handler)
 func (c *control) handler(ctx context.Context, send func(request) bool, status func() event.Status, logs *logfile.Sink) http.Handler {
 	mux := http.NewServeMux()
 	queue := func(w http.ResponseWriter, r *http.Request, kind reqKind) {
@@ -177,6 +180,12 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 		d.Logs = logs.Paths()
 		writeJSON(w, http.StatusOK, d)
 	})
+	mux.HandleFunc("GET /env", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		for _, kv := range c.vars {
+			fmt.Fprintln(w, kv)
+		}
+	})
 	capt := c.http
 	if capt == nil {
 		capt = http.HandlerFunc(capture.Off)
@@ -186,9 +195,19 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 	mux.HandleFunc("GET /logs/{stream}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		since := r.URL.Query().Get("since_build")
-		lines, ok := logs.Tail(r.PathValue("stream"), n, since != "" && since != "0" && since != "false")
+		sinceBuild := since != "" && since != "0" && since != "false"
+		name := r.PathValue("stream")
+		lines, ok := logs.Tail(name, n, sinceBuild)
 		if !ok {
-			http.Error(w, "unknown stream; use api, web, flashpoint or all", http.StatusNotFound)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			lctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			defer context.AfterFunc(ctx, cancel)()
+			if ok, err := c.svc.logs(lctx, name, n, sinceBuild, r.URL.Query().Get("follow") != "", flushing{w}); !ok {
+				http.Error(w, fmt.Sprintf("no log named %s; use %s", name, strings.Join(c.svc.streams(), ", ")), http.StatusNotFound)
+			} else if err != nil && lctx.Err() == nil {
+				fmt.Fprintf(w, "docker compose logs: %v\n", err)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -197,6 +216,15 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 		}
 	})
 	return mux
+}
+
+// flushing sends each write on at once, for a log being followed.
+type flushing struct{ w http.ResponseWriter }
+
+func (f flushing) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	http.NewResponseController(f.w).Flush()
+	return n, err
 }
 
 var stopping = Result{State: "stopping", Detail: "flashpoint is stopping"}
@@ -220,9 +248,10 @@ type StatusDoc struct {
 		ReadyMs  int64  `json:"readyMs"`
 		Watching bool   `json:"watching"`
 	} `json:"api"`
-	// HTTP is "on" or "off" with a capture proxy, absent without one.
+	// HTTP is "on" or "off" behind the gateway, absent without one.
 	HTTP       string            `json:"http,omitempty"`
-	ProbeDials int64             `json:"probeDials"`
+	Services   []event.Service   `json:"services,omitempty"`
+	ProbeDials int64             `json:"probeDials"` // connections flashpoint opened to see whether servers are up
 	Logs       map[string]string `json:"logs,omitempty"`
 	Web        *WebStatus        `json:"web,omitempty"`
 }
@@ -242,7 +271,7 @@ func statusJSON(s event.Status) StatusDoc {
 	d.API.State, d.API.Detail, d.API.Serving, d.API.URL = s.API.String(), s.APIDetail, s.Serving, s.APIURL
 	d.API.Watching = s.Watching
 	d.API.BuildMs, d.API.ReadyMs = s.LastBuild.Milliseconds(), s.LastReady.Milliseconds()
-	d.ProbeDials = s.ProbeDials
+	d.ProbeDials, d.Services = s.ProbeDials, s.Services
 	if s.HTTP != event.HTTPNone {
 		d.HTTP = s.HTTP.String()
 	}
@@ -257,7 +286,11 @@ func (d StatusDoc) Text() string {
 	var b strings.Builder
 	api := fmt.Sprintf("api  %-12s %s", d.API.State, d.API.URL)
 	if d.API.BuildMs > 0 {
-		api += fmt.Sprintf("  (last build %dms, ready in %dms)", d.API.BuildMs, d.API.ReadyMs)
+		api += fmt.Sprintf("  (last build %dms", d.API.BuildMs)
+		if d.API.ReadyMs > 0 {
+			api += fmt.Sprintf(", ready in %dms", d.API.ReadyMs)
+		}
+		api += ")"
 	}
 	if d.API.Detail != "" {
 		api += "  " + d.API.Detail
@@ -269,6 +302,16 @@ func (d StatusDoc) Text() string {
 			web += "  " + d.Web.Detail
 		}
 		b.WriteString(web + "\n")
+	}
+	for _, s := range d.Services {
+		line := fmt.Sprintf("%-12s %s", s.Name, s.Address)
+		if s.Note != "" {
+			line += "  (" + s.Note + ")"
+		}
+		if s.Local != s.Address && "http://"+s.Local != s.Address {
+			line += "  or " + s.Local
+		}
+		b.WriteString(line + "\n")
 	}
 	if d.HTTP != "" {
 		fmt.Fprintf(&b, "http capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)

@@ -9,30 +9,90 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/logfile"
 )
 
 // services runs the project's compose stacks. Up starts them once; the API
 // waits for it before its first start, so a build overlaps the containers
 // starting.
 type services struct {
-	plan  *config.Plan
-	log   *logger
-	base  []string // the project's environment, with flashpoint's variables
-	root  string
-	mu    sync.Mutex
-	up    bool
-	stack []stack
+	plan *config.Plan
+	log  *logger
+	base []string // the project's environment, with flashpoint's variables
+	root string
+	// attach, when set, is called once every stack is up: the daemon joins
+	// its gateway to their networks and waits until the routes work.
+	attach func(context.Context) error
+	mu     sync.Mutex
+	up     bool
+	stack  []stack
+	built  atomic.Int64 // when the last build started, in Unix nanoseconds
+}
+
+// streams names every log there is to read.
+func (s *services) streams() []string {
+	out := slices.Clone(logfile.Streams)
+	for _, c := range s.plan.Compose {
+		out = append(out, c.Names...)
+	}
+	return out
+}
+
+// logs writes a compose service's log to w: the last n lines (0 for all),
+// or those since the last build started, and with follow each new one until
+// ctx ends. ok is false when the project has no such service.
+func (s *services) logs(ctx context.Context, service string, n int, sinceBuild, follow bool, w io.Writer) (ok bool, err error) {
+	for i, c := range s.plan.Compose {
+		if !slices.Contains(c.Names, service) {
+			continue
+		}
+		st := s.stack[i]
+		args := []string{"compose", "-p", st.project, "logs", "--no-color", "--no-log-prefix"}
+		if n > 0 {
+			args = append(args, "--tail", strconv.Itoa(n))
+		}
+		if at := s.built.Load(); sinceBuild && at > 0 {
+			args = append(args, "--since", time.Unix(0, at).UTC().Format(time.RFC3339Nano))
+		}
+		if follow {
+			args = append(args, "--follow")
+		}
+		return true, s.output(ctx, st, append(args, service), w)
+	}
+	return false, nil
+}
+
+// output runs a compose command by project name, sending what it prints to
+// w.
+func (s *services) output(ctx context.Context, st stack, args []string, w io.Writer) error {
+	dir, err := os.MkdirTemp("", "flashpoint-compose-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Dir, cmd.Env = dir, withoutCompose(st.env)
+	cmd.Stdout, cmd.Stderr = w, w
+	return cmd.Run()
+}
+
+// withoutCompose is env without what steers compose to a project's files.
+func withoutCompose(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, "COMPOSE_") })
 }
 
 type stack struct {
 	project string
 	args    []string // -p … -f … for every command
+	over    string   // flashpoint's own compose file, for up
 	files   []string
 	env     []string
 	names   []string
@@ -67,6 +127,7 @@ func newServices(plan *config.Plan, log *logger, base []string) *services {
 			project: project,
 			args:    args,
 			files:   c.Files,
+			over:    c.Override,
 			env:     append(slices.Clone(base), expandEnv(c.Env, get)...),
 			names:   c.Services,
 		})
@@ -96,6 +157,12 @@ func (s *services) Up(ctx context.Context) error {
 			return fmt.Errorf("compose project %s: %w", st.project, err)
 		}
 	}
+	if s.attach != nil {
+		if err := s.attach(ctx); err != nil {
+			s.log.errorf(event.System, "gateway: %v", err)
+			return fmt.Errorf("gateway: %w", err)
+		}
+	}
 	s.up = true
 	return nil
 }
@@ -103,7 +170,11 @@ func (s *services) Up(ctx context.Context) error {
 func (s *services) upStack(ctx context.Context, st stack, what string) error {
 	s.log.infof(event.System, "compose: starting %s in project %s", what, st.project)
 	t0 := time.Now()
-	args := append(slices.Clone(st.args), "up", "-d", "--wait")
+	args := slices.Clone(st.args)
+	if st.over != "" {
+		args = append(args, "-f", st.over)
+	}
+	args = append(args, "up", "-d", "--wait")
 	if err := s.run(ctx, st, append(args, st.names...)); err != nil {
 		return err
 	}
@@ -167,7 +238,7 @@ func (s *services) runAs(ctx context.Context, st stack, args []string, byName bo
 		}
 		defer os.RemoveAll(dir)
 		cmd.Dir = dir
-		cmd.Env = slices.DeleteFunc(slices.Clone(st.env), func(kv string) bool { return strings.HasPrefix(kv, "COMPOSE_") })
+		cmd.Env = withoutCompose(st.env)
 	}
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw

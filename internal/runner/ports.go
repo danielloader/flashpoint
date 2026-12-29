@@ -6,6 +6,8 @@ import (
 	"net"
 	"strconv"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/event"
 )
 
 // PortError is a port something else already holds. flashpoint never kills
@@ -19,11 +21,8 @@ type PortError struct {
 
 func (e *PortError) Error() string {
 	flag := "--api-port"
-	switch e.Name {
-	case "web":
+	if e.Name == "web" {
 		flag = "--web-port"
-	case "API listen":
-		flag = "http.listen_port"
 	}
 	by := ""
 	if e.Holder != "" {
@@ -61,4 +60,21 @@ func inUse(port int) error {
 		return err
 	}
 	return ln.Close()
+}
+
+// captureToggled logs each switch, so the API log shows when capture ran,
+// and puts it in the status, so ls, status and the dashboard show it. then
+// returns once the gateway acts on it.
+func captureToggled(log *logger, then func(bool)) func(bool) {
+	return func(on bool) {
+		state := event.HTTPOff
+		if on {
+			state = event.HTTPOn
+		}
+		if then != nil {
+			then(on)
+		}
+		log.infof(event.API, "http capture %s", state)
+		log.update(func(s *event.Status) { s.HTTP = state })
+	}
 }

@@ -12,9 +12,11 @@ import (
 )
 
 func TestControlAPI(t *testing.T) {
-	p, url := setup(t, echo(), Options{})
+	p := New(Options{})
+	defer p.Close()
+	hit := func(path string, status int) { tap(t, p, "POST", path, status, side{}, side{}) }
 	var toggles []bool
-	ctl := httptest.NewServer(p.Handler(8080, func(on bool) { toggles = append(toggles, on) }))
+	ctl := httptest.NewServer(p.Handler("http://api.a.localhost:8000", func(on bool) { toggles = append(toggles, on) }))
 	defer ctl.Close()
 
 	resp, err := http.Post(ctl.URL+"/http/capture", "text/plain", strings.NewReader("on"))
@@ -24,7 +26,7 @@ func TestControlAPI(t *testing.T) {
 	var st Status
 	json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
-	if !st.Capture || st.Port != 8080 || !p.Capturing() {
+	if !st.Capture || st.URL != "http://api.a.localhost:8000" || !p.Capturing() {
 		t.Fatalf("status after on: %+v", st)
 	}
 	http.Post(ctl.URL+"/http/capture?state=on", "", nil) // no change, no log line
@@ -33,14 +35,11 @@ func TestControlAPI(t *testing.T) {
 	}
 
 	p.SetBuild(1)
-	post(t, url+"/api/a", "application/json", "{}")
+	hit("/api/a", 200)
 	p.SetBuild(2)
-	post(t, url+"/api/b/1", "application/json", "{}")
-	http.Get(url + "/elsewhere")
-	// The one failure: answered by the proxy while the app is down.
-	p.Offline("down")
-	post(t, url+"/api/b/2", "application/json", "{}")
-	p.Ready()
+	hit("/api/b/1", 200)
+	hit("/elsewhere", 200)
+	hit("/api/b/2", 503)
 
 	list := func(q string) []Exchange {
 		resp, err := http.Get(ctl.URL + "/http?" + q)
@@ -96,8 +95,8 @@ func TestControlAPI(t *testing.T) {
 	if !strings.Contains(first, `"id":4`) {
 		t.Fatalf("first followed line %q", first)
 	}
-	post(t, url+"/other", "application/json", "{}")
-	post(t, url+"/api/c", "application/json", "{}")
+	hit("/other", 200)
+	hit("/api/c", 200)
 	got := make(chan string, 1)
 	go func() {
 		l, _ := br.ReadString('\n')

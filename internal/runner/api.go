@@ -29,8 +29,9 @@ const readyTimeout = 60 * time.Second
 // trigger is one reason to build: saved files, or a request.
 type trigger struct {
 	files   []string
-	reasons []string // "signal", "cli", "key"
-	force   bool     // restart even if the binary did not change
+	saved   time.Time // no later than this, for files
+	reasons []string  // "signal", "cli", "key"
+	force   bool      // restart even if the binary did not change
 	waiters []chan<- Result
 }
 
@@ -75,6 +76,9 @@ func (q *queue) push(t trigger) {
 		q.t = &trigger{}
 	}
 	q.t.files = append(q.t.files, t.files...)
+	if t.saved.After(q.t.saved) {
+		q.t.saved = t.saved
+	}
 	q.t.reasons = append(q.t.reasons, t.reasons...)
 	q.t.waiters = append(q.t.waiters, t.waiters...)
 	q.t.force = q.t.force || t.force
@@ -109,19 +113,21 @@ type apiServer struct {
 	env      []string
 	envFiles []string // relative to the root, as the watcher names them
 	started  bool
+	read     time.Time // when the last build began to read the sources
 
-	p      *proc.Proc
-	gate   func(context.Context, func()) (func(), bool)
-	svc    *services
-	sum    [sha256.Size]byte // of bin, when the build writes a file at $OUT
-	built  bool              // a build has succeeded, so a restart alone can run it
-	off    *offline
-	front  *capture.Proxy // the HTTP proxy on the API port, or nil
-	exited chan *proc.Proc
-	tail   *tail
-	dials  *dialCounter
-	builds int
-	logs   map[string]string
+	p       *proc.Proc
+	gate    func(context.Context, func()) (func(), bool)
+	svc     *services
+	sum     [sha256.Size]byte // of bin, when the build writes a file at $OUT
+	built   bool              // a build has succeeded, so a restart alone can run it
+	off     *offline
+	rec     *capture.Recorder // the HTTP capture, or nil
+	gateway bool              // the daemon's gateway must reach the API
+	exited  chan *proc.Proc
+	tail    *tail
+	dials   *dialCounter
+	builds  int
+	logs    map[string]string
 }
 
 func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
@@ -139,8 +145,11 @@ func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
 			if !ok {
 				continue
 			}
+			if a.covers(t) {
+				continue
+			}
 			a.builds++
-			a.front.SetBuild(a.builds)
+			a.svc.built.Store(time.Now().UnixNano())
 			why := "start"
 			switch {
 			case len(t.reasons) > 0:
@@ -173,7 +182,16 @@ func (a *apiServer) loop(ctx context.Context, q *queue, rescan func()) {
 	}
 }
 
+// covers reports whether the last build already read the files of t. A
+// reload right after a save builds at once, and the watcher then reports
+// the save: building it again would only push the first build's log lines
+// out of --since-build.
+func (a *apiServer) covers(t trigger) bool {
+	return len(t.files) > 0 && len(t.reasons) == 0 && !t.force && t.saved.Before(a.read)
+}
+
 func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
+	began := time.Now()
 	changed := a.reloadEnv()
 	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.built
 	for _, f := range t.files {
@@ -193,6 +211,7 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 		a.log.infof(event.API, "environment changed (%s)", strings.Join(changed, ", "))
 		t.force = true
 	}
+	a.read = began
 	if a.plan.Build == "" {
 		// Nothing to build: every change is a restart.
 		switch {
@@ -252,7 +271,7 @@ func (a *apiServer) cycle(ctx context.Context, t trigger) Result {
 			os.Remove(a.next())
 			msg := fmt.Sprintf("no change (%s)", event.Seconds(tb))
 			a.log.infof(event.API, "%s", msg)
-			a.log.update(func(s *event.Status) { s.API, s.APIDetail, s.LastBuild = event.APIReady, "", tb })
+			a.log.update(func(s *event.Status) { s.API, s.APIDetail, s.LastBuild, s.LastReady = event.APIReady, "", tb, 0 })
 			return Result{OK: true, State: "no_change", BuildMs: tb.Milliseconds(), Detail: msg, took: tb}
 		}
 		if err := os.Rename(a.next(), a.bin); err != nil {
@@ -279,13 +298,13 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		return Result{State: "not_ready", BuildMs: tb.Milliseconds(), Detail: detail}
 	}
 	t1 := time.Now()
-	// New requests wait in the proxy, if there is one, rather than fail;
-	// those already sent finish as the old server drains.
-	a.front.Hold()
+	// The gateway retries new requests until the next server answers; those
+	// already sent finish as the old one drains.
 	a.stopChild()
 	a.off.stop()
 	a.off = nil
 	a.waitPortFree()
+	a.rec.SetBuild(a.builds)
 	if err := a.startChild(); err != nil {
 		a.log.errorf(event.API, "start: %v", err)
 		a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIOffline, false, err.Error() })
@@ -305,7 +324,9 @@ func (a *apiServer) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		msg = fmt.Sprintf("ready in %s (restart only)", event.Seconds(total))
 	}
 	a.log.infof(event.API, "%s", msg)
-	a.front.Ready()
+	if a.gateway && !onIPv4(ctx, a.dials, a.plan.APIPort) {
+		a.log.errorf(event.API, "%s", ipv6Only(a.plan.APIPort))
+	}
 	a.log.update(func(s *event.Status) {
 		s.API, s.APIDetail, s.Serving, s.LastBuild, s.LastReady = event.APIReady, "", true, tb, total
 	})
@@ -409,7 +430,7 @@ func (a *apiServer) buildFailed(out []byte, tb time.Duration) string {
 	}
 	running := a.p.Running()
 	a.log.update(func(s *event.Status) {
-		s.API, s.APIDetail, s.ErrorSeq, s.LastBuild, s.Serving = event.APIBuildFailed, summary, first, tb, running
+		s.API, s.APIDetail, s.ErrorSeq, s.LastBuild, s.LastReady, s.Serving = event.APIBuildFailed, summary, first, tb, 0, running
 	})
 	if !running {
 		a.goOffline("the API build failed:\n\n" + string(out))
@@ -442,7 +463,7 @@ func (a *apiServer) waitPortFree() {
 			return
 		}
 		if time.Now().After(deadline) {
-			a.log.errorf(event.API, "port %d still in use %s after the old server stopped", a.plan.APIListen, portFreeTimeout)
+			a.log.errorf(event.API, "port %d still in use %s after the old server stopped", a.plan.APIPort, portFreeTimeout)
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -452,7 +473,7 @@ func (a *apiServer) waitPortFree() {
 // addr is where the app listens: the API port, or the internal one behind
 // the HTTP proxy.
 func (a *apiServer) addr() string {
-	return ":" + strconv.Itoa(a.plan.APIListen)
+	return ":" + strconv.Itoa(a.plan.APIPort)
 }
 
 func (a *apiServer) startChild() error {
@@ -493,15 +514,12 @@ func (a *apiServer) stopChild() {
 
 // notListening is the hint for a server that never accepts on its port.
 func (a *apiServer) notListening() string {
-	if a.front != nil {
-		return fmt.Sprintf("API not listening on :%d (listen on $FLASHPOINT_API_LISTEN; the proxy has :%d)", a.plan.APIListen, a.plan.APIPort)
-	}
 	return fmt.Sprintf("API not listening on :%d (check --api-port)", a.plan.APIPort)
 }
 
 // accepts reports whether the app accepts connections on its port.
 func (a *apiServer) accepts(ctx context.Context) bool {
-	return dialable(ctx, a.dials, a.plan.APIListen)
+	return dialable(ctx, a.dials, a.plan.APIPort)
 }
 
 // waitReady waits for the new server to accept on its port. After
@@ -521,7 +539,6 @@ func (a *apiServer) waitReady(ctx context.Context) bool {
 		if time.Now().After(deadline) {
 			hint := a.notListening()
 			a.log.errorf(event.API, "%s after %s", hint, a.plan.ReadyTimeout)
-			a.front.Offline("flashpoint: " + hint)
 			a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIOffline, false, hint })
 			go a.watchLate(ctx, p)
 			return false
@@ -548,8 +565,7 @@ func (a *apiServer) watchLate(ctx context.Context, p *proc.Proc) {
 			return
 		case <-t.C:
 			if a.accepts(ctx) {
-				a.log.infof(event.API, "now listening on :%d", a.plan.APIListen)
-				a.front.Ready()
+				a.log.infof(event.API, "now listening on :%d", a.plan.APIPort)
 				a.log.update(func(s *event.Status) { s.API, s.Serving, s.APIDetail = event.APIReady, true, "" })
 				return
 			}
@@ -558,15 +574,10 @@ func (a *apiServer) watchLate(ctx context.Context, p *proc.Proc) {
 }
 
 // goOffline answers on the API port while no server runs, until the next
-// start, which closes it first. Behind the proxy, the proxy answers.
+// start, which closes it first.
 func (a *apiServer) goOffline(text string) {
 	a.off.stop()
-	body := "flashpoint: " + text
-	if a.front != nil {
-		a.front.Offline(body)
-		return
-	}
-	a.off = serveOffline(a.addr(), body)
+	a.off = serveOffline(a.addr(), "flashpoint: "+text)
 }
 
 // summarise names the changed files for a log line.

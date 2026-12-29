@@ -97,6 +97,8 @@ type Status struct {
 	// Watching is false when rebuilds happen only on request.
 	Watching  bool
 	LastBuild time.Duration
+	// Services are the stack's other addresses.
+	Services  []Service
 	LastReady time.Duration // save to serving, for the last restart
 	// ErrorSeq is the first line of the last failed build's output.
 	ErrorSeq uint64
@@ -127,4 +129,16 @@ func Seconds(d time.Duration) string {
 		return fmt.Sprintf("%dms", d.Milliseconds())
 	}
 	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+// Service is one more server of the stack: a compose service or a [ports]
+// entry.
+type Service struct {
+	Name string `json:"name"`
+	// Address is where a person reaches it: a URL, or host:port.
+	Address string `json:"address"`
+	// Local is its own port on this machine, which needs no name lookup.
+	Local string `json:"local"`
+	// Note is what it takes to use Address, if anything.
+	Note string `json:"note,omitempty"`
 }

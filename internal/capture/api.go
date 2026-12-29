@@ -11,8 +11,7 @@ import (
 // Status is GET /http/capture.
 type Status struct {
 	Capture bool   `json:"capture"`
-	Port    int    `json:"port"`   // the proxy's, $FLASHPOINT_API_PORT
-	Target  int    `json:"target"` // the app's, $FLASHPOINT_API_LISTEN
+	URL     string `json:"url"` // the API's; requests to it are recorded
 	Build   int    `json:"build"`
 	Kept    int    `json:"kept"`
 	File    string `json:"file,omitempty"`
@@ -27,11 +26,11 @@ type Status struct {
 //	GET  /http/capture   Status
 //	POST /http/capture   body (or ?state=) "on" or "off"; returns Status
 //
-// onToggle is told of each change, for the log.
-func (p *Proxy) Handler(port int, onToggle func(on bool)) http.Handler {
+// url is the API's. onToggle is told of each change, before the answer.
+func (p *Recorder) Handler(url string, onToggle func(on bool)) http.Handler {
 	mux := http.NewServeMux()
 	status := func() Status {
-		return Status{Capture: p.Capturing(), Port: port, Target: p.opts.Target, Build: int(p.build.Load()), Kept: p.store.Len(), File: p.store.File()}
+		return Status{Capture: p.Capturing(), URL: url, Build: int(p.build.Load()), Kept: p.store.Len(), File: p.store.File()}
 	}
 	mux.HandleFunc("GET /http/capture", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, status())
@@ -136,9 +135,9 @@ func parseQuery(r *http.Request) (Query, error) {
 
 func truthy(s string) bool { return s != "" && s != "0" && s != "false" }
 
-// Off answers the capture routes when the project has no proxy.
+// Off answers the capture routes when the worktree has no gateway.
 func Off(w http.ResponseWriter, r *http.Request) {
-	http.Error(w, "the HTTP proxy is off; set [http] proxy = true in flashpoint.toml and restart flashpoint", http.StatusNotFound)
+	http.Error(w, ErrNoGateway.Error(), http.StatusNotFound)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

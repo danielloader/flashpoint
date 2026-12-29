@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/logfile"
 	"github.com/danielloader/flashpoint/internal/plain"
 	"github.com/danielloader/flashpoint/internal/proc"
 	"github.com/danielloader/flashpoint/internal/runner"
@@ -85,8 +87,9 @@ Usage:
   flashpoint reload [--wait] [--timeout 60s]   rebuild the running instance
   flashpoint logs api|web|flashpoint|all [-n 100] [--since-build]
   flashpoint status [--json]
+  flashpoint env [NAME]
   flashpoint http [on|off|status|show id] [--failed] [--since-build] [-f]
-                                               the API's captured requests ([http] proxy = true)
+                                               the API's captured requests, under the daemon
 
   flashpoint up [--name n] [--wait]            run this worktree under the daemon
   flashpoint down [name...] [--all]            stop worktrees under the daemon
@@ -159,6 +162,9 @@ Docs: https://github.com/danielloader/flashpoint
 		stop()
 	}()
 
+	if err := runner.Prepare(ctx, plan, runner.Options{}, nil); err != nil {
+		return fail(stderr, exitError, err)
+	}
 	if !*noTUI && tui.Supported(os.Stdin, os.Stdout) {
 		err = tui.Run(ctx, plan, versionString(), func(ctx context.Context, sink event.Sink, ctl <-chan runner.Control) error {
 			return runner.Run(ctx, plan, sink, ctl, runner.Options{Color: true})
@@ -281,7 +287,7 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	all := fs.Bool("all", false, "every worktree the daemon runs, labelled (needs flashpoint up)")
 	follow := fs.Bool("f", false, "keep printing new lines (needs flashpoint up)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n       flashpoint logs [api|web|flashpoint|all] [--all] [-f] [-n 100]\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n       flashpoint logs <compose service> [-n 100] [--since-build] [-f]\n       flashpoint logs [api|web|flashpoint|all] [--all] [-f] [-n 100]\n\nall is the API, the web server and flashpoint; each compose service has a log of its own.\n\n")
 		fs.PrintDefaults()
 	}
 	// The stream may come before or after the flags.
@@ -298,7 +304,11 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	if stream == "" && fs.NArg() > 0 {
 		stream = fs.Arg(0)
 	}
-	if *all || *follow {
+	service := stream != "" && !slices.Contains(logfile.Streams, stream)
+	if *all && service {
+		return fail(stderr, exitUsage, fmt.Errorf("--all shows api, web, flashpoint or all, not %s", stream))
+	}
+	if *all || *follow && !service {
 		if *since {
 			return fail(stderr, exitUsage, errors.New("--since-build does not combine with --all or -f"))
 		}
@@ -325,6 +335,10 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	if *since {
 		url += "&since_build=1"
 	}
+	if *follow {
+		url += "&follow=1"
+		c.Timeout = 0
+	}
 	resp, err := c.Get(url)
 	if err != nil {
 		return fail(stderr, exitError, err)
@@ -344,13 +358,13 @@ var subcommands map[string]command
 
 func init() {
 	subcommands = map[string]command{
-		"reload": reload, "logs": logs, "status": status,
+		"reload": reload, "logs": logs, "status": status, "env": env,
 		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
 	}
 }
 
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status", "http", "up", "down", "ls", "dash", "daemon", "test"}
+var commands = []string{"reload", "logs", "status", "env", "http", "up", "down", "ls", "dash", "daemon", "test"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {
@@ -382,6 +396,50 @@ func distance(a, b string) int {
 		prev = cur
 	}
 	return prev[len(b)]
+}
+
+// env prints the variables flashpoint gives the running stack, for a script
+// or an agent that needs an address: psql "postgres://…@$(flashpoint env
+// FLASHPOINT_ADDR_POSTGRES)/app".
+func env(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("flashpoint env", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("C", ".", "the project, as for flashpoint")
+	fs.Usage = func() {
+		fmt.Fprint(stderr, "Usage: flashpoint env [-C dir] [NAME]\n\nPrints the running stack's FLASHPOINT_* variables: its ports, addresses and URLs.\nWith a NAME, prints only that one's value.\n\n")
+		fs.PrintDefaults()
+	}
+	if code, done := parse(fs, args); done {
+		return code
+	}
+	if fs.NArg() > 1 {
+		return fail(stderr, exitUsage, fmt.Errorf("unexpected %q", fs.Arg(1)))
+	}
+	root, err := config.FindRoot(*dir)
+	if err != nil {
+		return fail(stderr, exitNotRunning, err)
+	}
+	c, err := runner.Client(root)
+	if err != nil {
+		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+	}
+	c.Timeout = 5 * time.Second
+	resp, err := c.Get("http://flashpoint/env")
+	body, code := readOK(resp, err, stderr)
+	if body == nil {
+		return code
+	}
+	if fs.NArg() == 0 {
+		stdout.Write(body)
+		return exitOK
+	}
+	for line := range strings.Lines(string(body)) {
+		if k, v, _ := strings.Cut(strings.TrimSpace(line), "="); k == fs.Arg(0) {
+			fmt.Fprintln(stdout, v)
+			return exitOK
+		}
+	}
+	return fail(stderr, exitError, fmt.Errorf("this stack has no %s; flashpoint env lists what it has", fs.Arg(0)))
 }
 
 // status prints the running instance's state: readable, or as JSON.

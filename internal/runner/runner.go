@@ -15,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/logfile"
@@ -49,9 +51,18 @@ type Options struct {
 	// Name is the worktree's name, exported as $FLASHPOINT_NAME and the
 	// default compose project; default the project directory's name.
 	Name string
-	// RouterPort is the daemon's hostname router, when it runs one: the
-	// worktree's URLs are then http://<name>.localhost:<port> and the like.
-	RouterPort int
+	// Gateway is the daemon's gateway, when it runs one: the worktree's URLs
+	// are then http://<name>.localhost:<port> and the like.
+	Gateway config.Gateway
+	// Attach is called once the compose stacks are up, before the API first
+	// starts: the daemon joins its gateway to their networks and returns
+	// when the services can be reached.
+	Attach func(context.Context) error
+	// Recorder keeps the HTTP exchanges the gateway reports; nil without a
+	// gateway. Captured is called after each `flashpoint http on|off` and
+	// returns once the gateway acts on it.
+	Recorder *capture.Recorder
+	Captured func(on bool)
 	// OnStart is called once the ports are free and the control socket is
 	// open, so a caller can tell a project that started from one that
 	// failed to (Run returns early with the error).
@@ -88,8 +99,9 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		}
 	}
 	log.update(func(s *event.Status) {
-		u := plan.URLs(worktreeName(plan, opts), opts.RouterPort)
+		u := plan.URLs(worktreeName(plan, opts), opts.Gateway)
 		s.API, s.APIURL, s.WebURL = event.APIStarting, u.API, u.Web
+		s.Services = serviceList(plan, worktreeName(plan, opts), opts.Gateway)
 		if plan.Web != nil {
 			s.Web = event.WebStarting
 		}
@@ -150,17 +162,17 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 		return err
 	}
 	api.env = apiEnv(plan, base)
-	front, stopFront, err := startFront(plan, log)
-	if err != nil {
-		return err
-	}
-	defer stopFront()
-	if front != nil {
-		api.front = front
-		ctlr.http = front.Handler(plan.APIPort, captureToggled(log))
+	api.svc.attach = opts.Attach
+	ctlr.svc, ctlr.vars = api.svc, api.vars
+	api.gateway = opts.Gateway.On()
+	if rec := opts.Recorder; rec != nil {
+		defer rec.Close()
+		api.rec = rec
+		toggled := captureToggled(log, opts.Captured)
+		ctlr.http = rec.Handler(plan.URLs(worktreeName(plan, opts), opts.Gateway).API, toggled)
 		log.update(func(s *event.Status) {
 			s.HTTP = event.HTTPOff
-			if front.Capturing() {
+			if rec.Capturing() {
 				s.HTTP = event.HTTPOn
 			}
 		})
@@ -171,7 +183,7 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 
 	var web *webServer
 	if plan.Web != nil {
-		web = &webServer{plan: plan.Web, log: log, env: webEnv(plan, base, opts.Color), dials: &webDials}
+		web = &webServer{plan: plan.Web, log: log, gateway: opts.Gateway.On(), env: webEnv(plan, base, opts.Color), dials: &webDials}
 		_, pkg := os.Stat(filepath.Join(plan.Web.Dir, "package.json"))
 		if _, mods := os.Stat(filepath.Join(plan.Web.Dir, "node_modules")); pkg == nil && mods != nil {
 			log.errorf(event.Web, "no node_modules in %s; install its dependencies first", rel(plan.Root, plan.Web.Dir))
@@ -197,7 +209,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, ctl <-chan Con
 	if w != nil {
 		go func() {
 			for files := range w.Changes {
-				q.push(trigger{files: files})
+				// The batch comes once nothing has changed for Debounce.
+				q.push(trigger{files: files, saved: time.Now().Add(-plan.Debounce)})
 			}
 		}()
 	}
@@ -323,10 +336,7 @@ func envFiles(plan *config.Plan) ([]string, error) {
 // flashpointVars are flashpoint's own variables, which no env file can
 // override.
 func flashpointVars(plan *config.Plan, opts Options) []string {
-	var base []string
-	// With the HTTP proxy on, the proxy holds the API port and the app
-	// listens on FLASHPOINT_API_LISTEN; without it the two are the same.
-	base = append(base, "FLASHPOINT_API_PORT="+strconv.Itoa(plan.APIPort), "FLASHPOINT_API_LISTEN="+strconv.Itoa(plan.APIListen))
+	base := []string{"FLASHPOINT_API_PORT=" + strconv.Itoa(plan.APIPort)}
 	if plan.Web != nil {
 		base = append(base, "FLASHPOINT_WEB_PORT="+strconv.Itoa(plan.Web.Port))
 	}
@@ -334,10 +344,10 @@ func flashpointVars(plan *config.Plan, opts Options) []string {
 		base = append(base, config.PortVar(name)+"="+strconv.Itoa(plan.Ports[name]))
 	}
 	name := worktreeName(plan, opts)
-	// Where browsers and people reach each server: the router's hostnames
+	// Where browsers and people reach each server: the gateway's hostnames
 	// under the daemon, localhost ports otherwise. A config uses these for
 	// the app's public URLs (PUBLIC_URL = "${FLASHPOINT_WEB_URL}").
-	u := plan.URLs(name, opts.RouterPort)
+	u := plan.URLs(name, opts.Gateway)
 	base = append(base, "FLASHPOINT_API_URL="+u.API)
 	if u.Web != "" {
 		base = append(base, "FLASHPOINT_WEB_URL="+u.Web)
@@ -345,7 +355,43 @@ func flashpointVars(plan *config.Plan, opts Options) []string {
 	for _, n := range slices.Sorted(maps.Keys(u.Ports)) {
 		base = append(base, config.URLVar(n)+"="+u.Ports[n])
 	}
+	// Where the stack's own processes reach the API and the compose services
+	// (FLASHPOINT_ADDR_POSTGRES is host:port), and where a browser reaches
+	// an HTTP service (FLASHPOINT_URL_DEX).
+	base = append(base, "FLASHPOINT_API_ENDPOINT="+plan.APIEndpoint(name, opts.Gateway))
+	for _, s := range plan.Services {
+		if s.Addr() == "" {
+			continue
+		}
+		base = append(base, "FLASHPOINT_ADDR_"+s.Var()+"="+s.Addr())
+		if s.Kind == config.HTTPPort {
+			base = append(base, config.URLVar(s.Var())+"=http://"+s.Shown(name, opts.Gateway))
+		}
+	}
 	return append(base, "FLASHPOINT_NAME="+name)
+}
+
+// serviceList is every server but the API and the web app.
+func serviceList(plan *config.Plan, name string, g config.Gateway) []event.Service {
+	var out []event.Service
+	urls := plan.URLs(name, g).Ports
+	for _, n := range slices.Sorted(maps.Keys(plan.Ports)) {
+		out = append(out, event.Service{Name: config.RouteLabel(n), Address: urls[n], Local: fmt.Sprintf("localhost:%d", plan.Ports[n])})
+	}
+	for _, s := range plan.Services {
+		if s.Addr() == "" {
+			continue
+		}
+		sv := event.Service{Name: s.Label(), Address: s.Shown(name, g), Local: s.Addr()}
+		switch {
+		case s.Kind == config.HTTPPort:
+			sv.Address = "http://" + sv.Address
+		case s.Kind == config.PostgresPort && sv.Address != sv.Local:
+			sv.Note = "needs TLS: sslmode=require"
+		}
+		out = append(out, sv)
+	}
+	return out
 }
 
 func worktreeName(plan *config.Plan, opts Options) string {

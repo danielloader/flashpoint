@@ -341,7 +341,7 @@ func TestAllocateKeepsNeighboursPorts(t *testing.T) {
 	if p, _ := d.allocate("w", "api.port", prefer); p != 43200 {
 		t.Fatalf("api.port got %d", p)
 	}
-	if p, _ := d.allocate("w", "http.listen_port", prefer); p == 43201 || p == 43200 {
+	if p, _ := d.allocate("w", "compose.db.5432", prefer); p == 43201 || p == 43200 {
 		t.Fatalf("the new key took a neighbour's port: %d", p)
 	}
 	if p, _ := d.allocate("w", "ports.dex", prefer); p != 43201 {
@@ -392,8 +392,16 @@ func TestRemovedWorktreeLosesItsStack(t *testing.T) {
 		c.Close()
 		t.Fatal("its API still answers")
 	}
-	if b, _ := os.ReadFile(filepath.Join(state, "registry.json")); strings.Contains(string(b), root) {
-		t.Fatalf("still in the registry: %s", b)
+	// The registry is written once the stack has stopped, after it leaves
+	// the list.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(filepath.Join(state, "registry.json"))
+		if !strings.Contains(string(b), root) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still in the registry: %s", b)
+		}
 	}
 }
 

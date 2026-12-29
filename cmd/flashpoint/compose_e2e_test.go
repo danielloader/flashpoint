@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -39,17 +40,14 @@ func TestComposeLifecycle(t *testing.T) {
 	state, _ := filepath.EvalSymlinks(t.TempDir())
 	src, _ := filepath.EvalSymlinks(t.TempDir())
 	root := autoProject(t, src, "boxed")
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
-	svcPort := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	project := fmt.Sprintf("fp-e2e-%d", svcPort)
+	project := fmt.Sprintf("fp-e2e-%d", os.Getpid())
 	t.Cleanup(func() { exec.Command("docker", "compose", "-p", project, "down", "-v").Run() })
 
 	os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
   svc:
     image: busybox:1.37
     command: ["sh", "-c", "mkdir -p /www && echo hello-from-svc > /www/index.html && exec httpd -f -p 80 -h /www"]
-    ports: ["127.0.0.1:${SVC_PORT}:80"]
+    ports: ["127.0.0.1:8080:80"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost/"]
       interval: 30s
@@ -58,21 +56,29 @@ func TestComposeLifecycle(t *testing.T) {
 `), 0o644)
 	cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
 	os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte(fmt.Sprintf(`
-[ports]
-svc = %d
-
 [[compose]]
 files = ["compose.yaml"]
 project = "%s"
-env = { SVC_PORT = "${FLASHPOINT_PORT_SVC}" }
-`, svcPort, project))...), 0o644)
+`, project))...), 0o644)
 
+	url := ""
 	up := func() {
 		t.Helper()
 		if code, out := fp(t, state, root, "up", "--wait"); code != 0 {
 			t.Fatalf("up: exit %d: %s", code, out)
 		}
-		if body, err := get(fmt.Sprintf("http://127.0.0.1:%d/", svcPort)); err != nil || !strings.Contains(body, "hello-from-svc") {
+		// This daemon runs no gateway, so the port the file publishes is
+		// replaced with one of the worktree's own.
+		_, js := fp(t, state, root, "ls", "--json")
+		var ls []struct{ URLs map[string]string }
+		if err := json.Unmarshal([]byte(js), &ls); err != nil || len(ls) != 1 || strings.HasSuffix(ls[0].URLs["svc"], ":8080") {
+			t.Fatalf("ls: %v %s", err, js)
+		}
+		if url != "" && ls[0].URLs["svc"] != url {
+			t.Fatalf("the service moved from %s to %s", url, ls[0].URLs["svc"])
+		}
+		url = ls[0].URLs["svc"]
+		if body, err := get(url); err != nil || !strings.Contains(body, "hello-from-svc") {
 			t.Fatalf("svc: %q %v", body, err)
 		}
 		if got := containers(t, project); got != "svc running" {

@@ -23,11 +23,8 @@ func Line(e Exchange) string {
 	}
 	s := fmt.Sprintf("#%-4d b%-3d %s  %-6s %s  %s  %s  req %s  resp %s", e.ID, e.Build, e.Time.Local().Format("15:04:05.000"),
 		e.Method, e.URL, status, ms(e.DurationMs), bytesize(e.Request.Size), bytesize(e.Response.Size))
-	if e.Response.Omitted == "stream" || e.Response.Omitted == "upgrade" {
+	if e.Response.Omitted == "upgrade" {
 		s += "  (" + e.Response.Omitted + ")"
-	}
-	if e.HeldMs > 0 {
-		s += "  (held " + ms(e.HeldMs) + " for a restart)"
 	}
 	if e.Error != "" {
 		s += "  error: " + e.Error

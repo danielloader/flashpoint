@@ -34,7 +34,7 @@ func newStore(opts Options) *Store {
 	return &Store{
 		opts:          opts,
 		redactHeaders: lowerSet(DefaultRedactHeaders, opts.RedactHeaders),
-		redactFields:  lowerSet(opts.RedactFields),
+		redactFields:  lowerSet(DefaultRedactFields, opts.RedactFields),
 		subs:          map[chan Exchange]bool{},
 	}
 }
@@ -66,7 +66,7 @@ func (s *Store) add(e Exchange) {
 	for c := range s.subs {
 		select {
 		case c <- e:
-		default: // a slow follower misses lines rather than slow the proxy
+		default: // a slow follower misses lines rather than slow the gateway
 		}
 	}
 	s.write(&e)

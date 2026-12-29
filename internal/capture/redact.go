@@ -17,7 +17,13 @@ func redact(ex *Exchange, headers, fields map[string]bool) {
 				}
 			}
 		}
-		if len(fields) == 0 || m.Body == "" {
+		// A redirect during sign-in carries its secrets in the URL.
+		for _, name := range []string{"Location", "Referer"} {
+			for i, v := range m.Headers[name] {
+				m.Headers[name][i] = redactURL(v, fields)
+			}
+		}
+		if m.Body == "" {
 			continue
 		}
 		mt, _, _ := mime.ParseMediaType(m.ContentType)
@@ -28,11 +34,30 @@ func redact(ex *Exchange, headers, fields map[string]bool) {
 			m.Body = redactJSON(m.Body, fields)
 		}
 	}
-	if len(fields) > 0 {
-		if path, q, ok := strings.Cut(ex.URL, "?"); ok {
-			ex.URL = path + "?" + redactForm(q, fields)
-		}
+	ex.URL = redactURL(ex.URL, fields)
+	if ex.Status >= 300 && ex.Status < 400 && strings.HasPrefix(ex.Response.ContentType, "text/html") {
+		ex.Response.Body, ex.Response.Omitted = "", "redirect"
 	}
+}
+
+func redactURL(u string, fields map[string]bool) string {
+	path, q, ok := strings.Cut(u, "?")
+	if !ok {
+		return u
+	}
+	return path + "?" + redactForm(q, fields)
+}
+
+// isSignIn reports whether the form's names are those of an OAuth request
+// (client_id, response_type), callback (code, state) or token request
+// (grant_type).
+func isSignIn(parts []string) bool {
+	has := map[string]bool{}
+	for _, kv := range parts {
+		k, _, _ := strings.Cut(kv, "=")
+		has[strings.ToLower(k)] = true
+	}
+	return has["code"] && has["state"] || has["client_id"] && has["response_type"] || has["grant_type"]
 }
 
 func lowerSet(lists ...[]string) map[string]bool {
@@ -49,13 +74,14 @@ func lowerSet(lists ...[]string) map[string]bool {
 // everything else byte for byte.
 func redactForm(s string, fields map[string]bool) string {
 	parts := strings.Split(s, "&")
+	signIn := isSignIn(parts)
 	for i, kv := range parts {
 		k, _, ok := strings.Cut(kv, "=")
 		name, err := url.QueryUnescape(k)
 		if err != nil {
 			name = k
 		}
-		if ok && fields[strings.ToLower(name)] {
+		if n := strings.ToLower(name); ok && (fields[n] || signIn && signInFields[n]) {
 			parts[i] = k + "=" + url.QueryEscape(Redacted)
 		}
 	}

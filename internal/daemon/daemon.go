@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
 	"github.com/danielloader/flashpoint/internal/gitlock"
@@ -69,9 +70,14 @@ type Options struct {
 	// Tests is how many `flashpoint test` runs may run at once across all
 	// worktrees; the rest queue.
 	Tests int
-	// RouterPort is where the hostname router listens on loopback
-	// (<name>.localhost:<port>); 0 runs none.
-	RouterPort int
+	// RouterPort is where the gateway answers on loopback
+	// (<name>.localhost:<port>); 0 runs none. PostgresPort is the port
+	// every worktree's Postgres shares there.
+	RouterPort   int
+	PostgresPort int
+	// GatewayProject is the gateway's compose project; default
+	// flashpoint-gateway. Tests set their own.
+	GatewayProject string
 	// Build identifies the daemon's binary (BinaryID), so a client from
 	// another build can say the daemon is stale.
 	Build BuildInfo
@@ -94,8 +100,11 @@ type Daemon struct {
 	hub   *hub
 	slots chan struct{}
 	tests *testQueue
-	// routerPort is the router's port once it listens, else 0.
-	routerPort int
+	// gw is the gateway, nil without one. ready closes once that is known
+	// and the worktrees of the last run are back: a client's Up that came
+	// between would be replaced by its own older registration.
+	gw    *gateway
+	ready chan struct{}
 
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
@@ -111,7 +120,8 @@ type worktree struct {
 	Env  []string
 
 	plan    *config.Plan
-	lockDir string // git's directory for the worktree, while flashpoint locks it
+	rec     *capture.Recorder // nil without a gateway
+	lockDir string            // git's directory for the worktree, while flashpoint locks it
 	ctl     chan runner.Control
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -138,8 +148,15 @@ type Info struct {
 	APIPort int    `json:"apiPort"`
 	WebPort int    `json:"webPort,omitempty"`
 	// Ports are the named ports from [ports].
-	Ports  map[string]int   `json:"ports,omitempty"`
-	Status runner.StatusDoc `json:"status"`
+	Ports map[string]int `json:"ports,omitempty"`
+	// URLs are the [ports] entries' and the HTTP compose services', by
+	// name; Addrs are the other compose services', as host:port. Local is
+	// each compose service's own port, for a program that cannot resolve a
+	// *.localhost name.
+	URLs   map[string]string `json:"urls,omitempty"`
+	Addrs  map[string]string `json:"addrs,omitempty"`
+	Local  map[string]string `json:"local,omitempty"`
+	Status runner.StatusDoc  `json:"status"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -158,6 +175,7 @@ func New(opts Options) *Daemon {
 		hub:   newHub(),
 		slots: make(chan struct{}, opts.Builds),
 		tests: newTestQueue(opts.Tests),
+		ready: make(chan struct{}),
 		wts:   map[string]*worktree{},
 		held:  map[int]string{},
 	}
@@ -175,17 +193,20 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	defer stop()
 	srv := &http.Server{Handler: d.handler(stop), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
-	// The router first: worktrees brought back take their URLs from it.
+	// The gateway first: worktrees brought back take their URLs from it.
 	if d.opts.RouterPort > 0 {
-		if lns, err := listenRouter(d.opts.RouterPort); err != nil {
-			d.logf("no hostname router: %v; worktrees get localhost URLs", err)
+		if gw, err := d.openGateway(ctx); err != nil {
+			d.logf("no gateway: %v; worktrees get localhost ports", err)
 		} else {
-			d.routerPort = d.opts.RouterPort
-			d.serveRouter(ctx, lns)
-			d.logf("router on http://localhost:%d (<name>.localhost:%d for each worktree)", d.routerPort, d.routerPort)
+			d.gw = gw
+			defer gw.close()
+			d.logf("gateway on http://localhost:%d (<name>.localhost:%d for each worktree), Postgres on :%d", gw.ports.Web, gw.ports.Web, gw.ports.Postgres)
 		}
 	}
-	go d.restore()
+	go func() {
+		defer close(d.ready)
+		d.restore()
+	}()
 	go d.watchGone(ctx)
 	<-ctx.Done()
 	d.logf("stopping")
@@ -221,7 +242,7 @@ func (d *Daemon) restore() {
 		return
 	}
 	for _, r := range recs {
-		_, err := d.Up(r)
+		_, err := d.up(r)
 		switch {
 		case err == nil:
 		case errors.Is(err, config.ErrNoConfig) || errors.Is(err, os.ErrNotExist):
@@ -282,6 +303,11 @@ func nameFor(root string) string { return config.Name(root) }
 // the same environment changes nothing; with a different one, the stack
 // restarts with it.
 func (d *Daemon) Up(r UpRequest) (Info, error) {
+	<-d.ready
+	return d.up(r)
+}
+
+func (d *Daemon) up(r UpRequest) (Info, error) {
 	// Only what passes to a stack is kept, so the registry holds no
 	// secret from an agent's shell (older clients sent everything).
 	r.Env = config.Passthrough(r.Env)
@@ -358,6 +384,11 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
+	opts := runner.Options{Name: name, Env: env, Gateway: d.gateway()}
+	err = runner.Prepare(context.Background(), plan, opts, func(key string) (int, error) { return d.allocate(name, key, prefer) })
+	if err != nil {
+		return nil, &UpError{"config", err}
+	}
 	ports := []int{plan.APIPort}
 	if plan.Web != nil {
 		ports = append(ports, plan.Web.Port)
@@ -376,17 +407,35 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	w := &worktree{Name: name, Root: root, Env: env, plan: plan, ctl: make(chan runner.Control, 4), cancel: cancel, done: make(chan struct{})}
 	started := make(chan struct{})
 	errc := make(chan error, 1)
+	opts.Color, opts.NoSignals, opts.BuildGate = true, true, d.gate
+	opts.OnStart = func() { close(started) }
+	if d.gw != nil {
+		w.rec = capture.New(capture.Options{
+			Capture:       plan.HTTP.Capture,
+			MaxBody:       plan.HTTP.MaxBody,
+			RedactHeaders: plan.HTTP.RedactHeaders,
+			RedactFields:  plan.HTTP.RedactFields,
+			File:          filepath.Join(root, runner.StateDirName, "logs", "http.jsonl"),
+			FileMaxSize:   plan.Logs.MaxSize,
+			Warn:          func(err error) { d.logf("%s: %v; carrying on without it", name, err) },
+		})
+		opts.Recorder = w.rec
+		opts.Captured = func(bool) {
+			if err := d.gw.settle(ctx); err != nil {
+				d.logf("%s: %v", name, err)
+			}
+		}
+		opts.Attach = func(ctx context.Context) error {
+			// Up holds mu until the worktree is registered, and only then
+			// are its routes served.
+			d.mu.Lock()
+			d.mu.Unlock() //nolint:staticcheck // waiting, not guarding
+			return d.gw.attach(ctx, w.networks())
+		}
+	}
 	go func() {
 		defer close(w.done)
-		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, runner.Options{
-			Name:       name,
-			RouterPort: d.routerPort,
-			Color:      true,
-			Env:        env,
-			NoSignals:  true,
-			OnStart:    func() { close(started) },
-			BuildGate:  d.gate,
-		})
+		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, opts)
 	}()
 	select {
 	case <-started:
@@ -400,6 +449,23 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 		}
 		return nil, &UpError{"config", err}
 	}
+}
+
+// gateway is the gateway's ports, or none.
+func (d *Daemon) gateway() config.Gateway {
+	if d.gw == nil {
+		return config.Gateway{}
+	}
+	return d.gw.ports
+}
+
+// networks are the compose networks the gateway joins for w.
+func (w *worktree) networks() []string {
+	var out []string
+	for _, c := range w.plan.Compose {
+		out = append(out, c.Networks...)
+	}
+	return out
 }
 
 // allocate gives key the port it had last time (prefer[key]) if that is
@@ -465,6 +531,9 @@ func (d *Daemon) gate(ctx context.Context, queued func()) (func(), bool) {
 func (d *Daemon) stop(w *worktree, reason string) {
 	w.cancel()
 	<-w.done
+	if d.gw != nil {
+		d.gw.detach(w.networks())
+	}
 	d.mu.Lock()
 	d.releasePorts(w.Name)
 	d.mu.Unlock()
@@ -489,7 +558,7 @@ func (d *Daemon) down(name string, purge bool, reason string) error {
 	d.logf("down %s", name)
 	d.save()
 	if purge {
-		if err := runner.Purge(w.plan, logSink{d}, runner.Options{Name: name, Env: w.Env}); err != nil {
+		if err := runner.Purge(w.plan, logSink{d}, runner.Options{Name: name, Env: w.Env, Gateway: d.gateway()}); err != nil {
 			return err
 		}
 		d.logf("purged %s", name)
@@ -517,6 +586,19 @@ func (d *Daemon) Info(name string) (Info, error) {
 	in := Info{Name: name, Root: w.Root, APIPort: w.plan.APIPort, Ports: w.plan.Ports, Status: runner.StatusOf(st)}
 	if w.plan.Web != nil {
 		in.WebPort = w.plan.Web.Port
+	}
+	g := d.gateway()
+	in.URLs, in.Addrs = w.plan.URLs(name, g).Ports, map[string]string{}
+	in.Local = map[string]string{}
+	for _, s := range w.plan.Services {
+		in.Local[s.Label()] = s.Addr()
+		switch addr := s.Shown(name, g); {
+		case addr == "":
+		case s.Kind == config.HTTPPort:
+			in.URLs[s.Label()] = "http://" + addr
+		default:
+			in.Addrs[s.Label()] = addr
+		}
 	}
 	return in, nil
 }

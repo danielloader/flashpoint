@@ -45,8 +45,6 @@ flashpoint builds the new server in the background while the old one keeps answe
 
 flashpoint needs to know the ports your API server and web dev server listen on: `api.port` and `web.port` in `flashpoint.toml`, which `--api-port` and `--web-port` override. flashpoint uses them to show the URLs, to tell when each server is ready (its port accepts connections), to wait for the API port to be free before starting a new build, and to serve the 503 page while no server is up. If a declared port never comes up, the status bar says so, for example "API not listening on :8080 (check --api-port)".
 
-With the [HTTP capture](#http-capture) proxy on, the proxy holds `api.port` and serves the 503 page itself, and flashpoint checks readiness on the app's own port, `$FLASHPOINT_API_LISTEN`.
-
 Choosing ports is your app's job. To run two checkouts side by side, configure each one to use different ports, then tell flashpoint: `flashpoint --api-port 8501 --web-port 5501`.
 
 If a port is taken when flashpoint starts, it says which process holds it (read from the kernel's socket list, as `netstat` does) and exits with code 3. **It never kills the holder.**
@@ -119,22 +117,20 @@ command = "pnpm run dev"     # required; runs under sh -c
 port = 5173                  # required; the port your dev server listens on, or "auto"
 env = { VITE_FLAG = "1" }
 
-[ports]                      # more ports the stack uses; each a number or "auto"
-postgres = "auto"            # exported as $FLASHPOINT_PORT_POSTGRES
+[ports]                      # more ports your own processes listen on; each a number or "auto"
+metrics = "auto"             # exported as $FLASHPOINT_PORT_METRICS
 
 [[compose]]                  # docker compose stacks that are this worktree's own
 files = ["docker-compose.yaml"]
 services = ["postgres"]      # default: every service
 project = "shop-${FLASHPOINT_NAME}"  # default $FLASHPOINT_NAME
-env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }  # for compose's own ${VAR}
+env = { SEED = "small" }     # for compose's own ${VAR}; $FLASHPOINT_* are there already
 
 [http]                       # optional; see HTTP capture
-proxy = true                 # a capturing proxy holds api.port; the app moves to $FLASHPOINT_API_LISTEN
 capture = false              # whether capture starts on; flashpoint http on|off switches it
 max_body = "64KB"            # per body; the rest is cut and marked
 redact_headers = ["X-Api-Key"]   # on top of Authorization, Cookie, Set-Cookie, Proxy-Authorization
 redact_fields = ["password", "token"]  # JSON fields, form fields and query parameters
-listen_port = "auto"         # the app's own port behind the proxy; default "auto"
 
 [test]                       # what flashpoint test runs
 prepare = "go test -count=1 -exec true ./... >/dev/null"  # before queueing: compile, no slot held
@@ -164,28 +160,39 @@ Most stacks have a database behind the server. `[[compose]]` runs docker compose
 - **Start:** flashpoint runs `docker compose up -d --wait` while the first build runs, and the API starts only once the services are healthy. If they fail to start, the API stays offline with the error, and a reload tries again.
 - **Stop:** when the stack stops, flashpoint runs `docker compose stop`, so the containers and volumes stay for next time. `flashpoint down --purge` removes them, data included.
 
-Every container belongs to one worktree. The compose project name (default `$FLASHPOINT_NAME`, the worktree's name) keeps each worktree's containers and volumes apart. Give each published port a `[ports]` entry and pass it to compose's interpolation, so two worktrees never clash:
+Every container belongs to one worktree. The compose project name (default `$FLASHPOINT_NAME`, the worktree's name) keeps each worktree's containers and volumes apart, and **an ordinary compose file needs no changes**: under `flashpoint up`, flashpoint asks compose what the file says (`docker compose config`) and adds a small override of its own, which:
+- **replaces the published ports** with free ones that stay the worktree's own,
+- **removes `container_name`**, and renames volumes and networks whose `name` is fixed, which every worktree would otherwise share. `external: true` ones are shared on purpose and stay as they are.
 
-```yaml
-# docker-compose.yaml
-services:
-  postgres:
-    ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
-```
+A service with `network_mode: host` can't be kept apart, so flashpoint refuses it. Run without the daemon, or with plain `docker compose up`, the file's own ports stand.
+
+The config refers to each service by name:
+
+| | |
+|---|---|
+| `FLASHPOINT_ADDR_<SERVICE>` | `localhost:<port>`, for the stack's own processes |
+| `FLASHPOINT_URL_<SERVICE>` | an HTTP service's address for a browser: `http://dex.<worktree>.localhost:8000` |
 
 ```toml
-[ports]
-postgres = "auto"
-
 [api.env]
-DATABASE_URL = "postgres://app:app@localhost:${FLASHPOINT_PORT_POSTGRES}/app?sslmode=disable"
+DATABASE_URL = "postgres://app:app@${FLASHPOINT_ADDR_POSTGRES}/app"
 
 [[compose]]
 files = ["docker-compose.yaml"]
-env = { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }
 ```
 
-A service whose config needs its own published URL, such as an OIDC provider's issuer, can take it from compose's inline `configs:` with `content:`, which compose interpolates too.
+A service with several ports has one such pair for its main port, the first, and more for the others, such as `FLASHPOINT_ADDR_RUSTFS_9001`. The label `flashpoint.port: "9001"` makes another port the main one, and `flashpoint.protocol: http`, `postgres` or `tcp` corrects flashpoint's guess at its protocol.
+
+**A service that must know its own address,** such as an OIDC provider's issuer, takes the variable in the compose file, with a default for plain compose. Compose's inline `configs:` with `content:` are interpolated too:
+
+```yaml
+configs:
+  dex:
+    content: |
+      issuer: http://${FLASHPOINT_ADDR_DEX:-localhost:5556}/dex
+```
+
+The address above is a `localhost` port because a browser and the API must agree on the issuer, and a Go or Node program can't count on finding `dex.<worktree>.localhost`. To have the hostname there, make the app treat `*.localhost` as this machine in development, as browsers do (in Go, a `DialContext` that swaps in `127.0.0.1`), and use `FLASHPOINT_URL_DEX`.
 
 **Initialising a service** (a bucket, a database extension, a seed) belongs in a compose [`post_start` hook](https://docs.docker.com/compose/how-tos/lifecycle/), not in flashpoint:
 - **It's waited for:** `docker compose up --wait` waits for the hook, and fails if the hook fails. So the API starts only once the hook has finished, and a failing hook keeps the API offline with its output, as a failed container does.
@@ -225,9 +232,10 @@ Each process starts from these layers, with later ones winning:
 flashpoint never sets your app's port. It adds a few variables the config can use:
 
 - `FLASHPOINT_API_PORT` and `FLASHPOINT_WEB_PORT`, the two ports, and `FLASHPOINT_PORT_<NAME>` for each `[ports]` entry.
-- `FLASHPOINT_API_LISTEN`, the port the API server should listen on. It is `FLASHPOINT_API_PORT` unless the [HTTP capture](#http-capture) proxy is on, so `PORT = "${FLASHPOINT_API_LISTEN}"` works either way.
+- `FLASHPOINT_API_ENDPOINT`, where the stack's own processes should call the API, such as Vite's `/api` proxy. Under the daemon it goes through the [gateway](#running-several-worktrees-at-once), so [HTTP capture](#http-capture) sees those requests; otherwise it is `http://localhost:<api port>`.
+- `FLASHPOINT_ADDR_<SERVICE>` and `FLASHPOINT_URL_<SERVICE>` for each compose service (see [Containers](#containers)).
 - `FLASHPOINT_NAME`, the worktree's name: its directory's name, or `flashpoint up --name`.
-- `FLASHPOINT_WEB_URL`, `FLASHPOINT_API_URL` and `FLASHPOINT_URL_<NAME>`, where a browser reaches each server: the daemon's router hostnames, or `http://localhost:<port>` outside the daemon.
+- `FLASHPOINT_WEB_URL`, `FLASHPOINT_API_URL` and `FLASHPOINT_URL_<NAME>`, where a browser reaches each server: the gateway's hostnames, or `http://localhost:<port>` outside the daemon. Use them for the app's public URLs, not for calls between processes.
 - `OUT`, the build output, for `api.build` and `api.run`.
 - `FORCE_COLOR=1`, for the web dev server in the TUI, so that Vite keeps its colours although its output goes to a pipe.
 
@@ -240,8 +248,8 @@ env = { PORT = "${FLASHPOINT_API_PORT}" }
 
 [web]
 port = "auto"
-command = "pnpm run dev --port $FLASHPOINT_WEB_PORT --strictPort"
-env = { API_TARGET = "http://127.0.0.1:${FLASHPOINT_API_PORT}" }   # for Vite's /api proxy
+command = "pnpm run dev --host 127.0.0.1 --port $FLASHPOINT_WEB_PORT --strictPort"
+env = { API_TARGET = "${FLASHPOINT_API_ENDPOINT}" }   # for Vite's /api proxy
 ```
 
 ### Env files
@@ -308,6 +316,7 @@ By default flashpoint rebuilds on every save. An agent that edits several files 
 | `kill -USR1 $(cat .flashpoint/pid)` | fire and forget; no dependencies |
 | `flashpoint reload` | the same, from the CLI |
 | `flashpoint status [--json]` | what is running, its state and URLs; exit 4 when nothing is |
+| `flashpoint env [NAME]` | the stack's `FLASHPOINT_*` variables, or one's value: `psql "postgres://app:app@$(flashpoint env FLASHPOINT_ADDR_POSTGRES)/app"` |
 | `flashpoint reload --wait` | blocks until the build is done: exit 0 once the new API answers, 1 with the compiler errors on stderr if it failed |
 | `curl --unix-socket .flashpoint/ctl -X POST 'http://flashpoint/reload?wait=1'` | the same over HTTP: `200 {"ok":true,"buildMs":812,…}`, or `422` with `"errors": [...]` |
 
@@ -320,7 +329,7 @@ flashpoint keeps its per-project state in `.flashpoint/` at the project root. Th
 | `POST /reload[?wait=1]` | rebuild; with `wait`, 200 when ready, 422 on a build failure |
 | `POST /restart-web` | restart the dev server |
 | `GET /status` | the API and web states, the URLs, the last build and ready times, the log paths |
-| `GET /logs/{api,web,flashpoint,all}?n=100&since_build=1` | the tail of a stream (also `flashpoint logs`) |
+| `GET /logs/{api,web,flashpoint,all}?n=100&since_build=1` | the tail of a stream (also `flashpoint logs`); a compose service's name gives its container's log, and `&follow=1` keeps following that |
 | `GET /http?n=20&failed=1&since_build=1&path=/api[&follow=1]` | captured exchanges, one JSON object per line (also `flashpoint http`) |
 | `GET /http/{id}` · `GET /http/capture` · `POST /http/capture` (`on` or `off`) | one exchange; the capture state; switch capture |
 
@@ -370,30 +379,33 @@ If you'd rather not use a hook, end the agent's edit step with `flashpoint reloa
 
 ## HTTP capture
 
-An agent debugging an HTTP contract needs the requests and responses as they were, headers and bodies. With `[http] proxy = true`, flashpoint puts a reverse proxy in front of the API for the session. Capture is off until you turn it on, and switching it never restarts anything:
+An agent debugging an HTTP contract needs the requests and responses as they were, headers and bodies. Under `flashpoint up`, the [gateway](#running-several-worktrees-at-once) can record what reaches the API. Capture is off until you turn it on, and switching it restarts nothing:
 
 ```
-flashpoint http on                      # start recording; the API log says "http capture on"
-curl localhost:8080/api/orders -d '{"sku":"x"}'
+flashpoint http on                      # start recording; it returns once recording has begun
+curl http://api.demo.localhost:8000/orders -d '{"sku":"x"}'
 flashpoint http                         # the last 20 exchanges, one line each
-flashpoint http --failed --since-build  # 4xx, 5xx and no-answer since the last build started
+flashpoint http --failed --since-build  # 4xx, 5xx and no-answer from the latest build
 flashpoint http show 12                 # one exchange in full: request line, headers, bodies
 flashpoint http off
 ```
 
 ```
-#12   b3   15:04:02.113  POST   /api/orders  422  3.1ms  req 13B  resp 41B
+#12   b3   15:04:02.113  POST   /orders  422  3.1ms  req 13B  resp 41B
 ```
 
-**Ports.** The proxy takes the public API port, `api.port` (`$FLASHPOINT_API_PORT`), which Vite, agents and the URLs use. The app moves to an internal port, `$FLASHPOINT_API_LISTEN`, picked like `"auto"` ports (from the daemon's pool under `flashpoint up`, on the same port next time), or set with `http.listen_port`. Configure the app to listen there: `env = { PORT = "${FLASHPOINT_API_LISTEN}" }`. Without the proxy, `FLASHPOINT_API_LISTEN` equals `FLASHPOINT_API_PORT` and nothing else changes.
+**What is seen.** Requests to the API's hostname, `$FLASHPOINT_API_URL`, and to `$FLASHPOINT_API_ENDPOINT`. Point Vite's `/api` proxy at the endpoint and what the browser asks is recorded too. Requests straight to the API's own port are not.
 
-**Restarts are smoother behind the proxy.** While a new build starts, the proxy holds requests, for up to `api.ready_timeout`, instead of refusing them, and sends them on once the new server answers. When no server runs, after a failed build or a crash, the proxy answers with the same 503 page that says why.
+**What's recorded,** per exchange: an id, the time, the build that answered (so `--since-build` means what your latest running build answered), the method and URL, both sets of headers, both bodies, the status, the duration, the sizes and whether a body was cut. Bodies are kept for text only (JSON, text, forms, XML, event streams), up to `max_body` each; others are recorded by size and content type. A gzip body is decoded for the record only. A stream is recorded once it ends, and of a WebSocket only the upgrade is.
 
-**What's recorded,** per exchange: an id, the time, the build number (the build that had last started, so `--since-build` means since your last build), the method and URL, both sets of headers, both bodies, the status, the duration, the sizes, whether a body was cut, how long the request was held for a restart, and any proxy error, such as the app not answering. Bodies are kept for text only (JSON, text, forms, XML), up to `max_body` each; other bodies are recorded by size and content type. A gzip response is decoded for the record only: the client still gets it compressed. Server-sent events, other streams and WebSocket upgrades pass straight through: their headers are recorded and the stream is not.
+**Redaction** happens before anything is stored. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are always masked, plus any `redact_headers`. So are the OAuth tokens, and the codes and state of a sign-in, wherever they appear in a URL, form or JSON body. Any `redact_fields` are masked in JSON bodies (at any depth, even in a body cut at the cap), in form bodies and in the query string. The client and the app always see the real values.
 
-**Redaction** happens before anything is stored. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are always masked, plus any `redact_headers`. Any `redact_fields` are masked in JSON bodies (at any depth, even in a body cut at the cap), in form bodies and in the query string. The client and the app always see the real values.
+```toml
+[http]
+redact_fields = ["password", "token"]
+```
 
-**Storage.** The latest 500 exchanges are kept in memory for the CLI, and every one is appended to `.flashpoint/logs/http.jsonl`, one JSON object per line, rotated at `logs.max_size` like the log files. The file is written in the background, so a slow disk never delays a request. With capture off, the proxy only forwards: it buffers and records nothing.
+**Storage.** The latest 500 exchanges are kept in memory for the CLI, and every one is appended to `.flashpoint/logs/http.jsonl` (readable by you alone), one JSON object per line, rotated at `logs.max_size` like the log files.
 
 | | |
 |---|---|
@@ -402,9 +414,9 @@ flashpoint http off
 | `flashpoint http ... -f` | keep printing new exchanges as they come |
 | `flashpoint http ... --har` | export them as a HAR 1.2 file, for browser dev tools and HAR viewers |
 | `flashpoint http show <id> [--json]` | one exchange in full; JSON bodies are indented |
-| `flashpoint http on\|off\|status` | switch capture, or show its state, the ports and the file |
+| `flashpoint http on\|off\|status` | switch capture, or show its state, the API's URL and the file |
 
-Each worktree has its own proxy and capture state, standalone or under the daemon, read through its own control socket. `flashpoint http` exits 4 when no flashpoint runs for the project, and 1 when the project has no proxy.
+Each worktree has its own capture state. `flashpoint http` exits 4 when no flashpoint runs for the project, and 1 when there is no gateway, as outside the daemon.
 
 ## Running several worktrees at once
 
@@ -419,7 +431,7 @@ flashpoint dash                                      # the dashboard
 flashpoint down                                      # stop this worktree's stack
 ```
 
-Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environment](#environment) and [Containers](#containers)). The daemon takes them from 41000–41999 and never hands one port to two worktrees. Inside a worktree, `flashpoint reload --wait`, `flashpoint logs` and `flashpoint status` work as they do in standalone mode.
+Give each server its own port with `port = "auto"`, and name any more that your own processes listen on in `[ports]` (see [Environment](#environment)). Containers need nothing (see [Containers](#containers)). The daemon takes the ports from 41000–41999 and never hands one port to two worktrees. Inside a worktree, `flashpoint reload --wait`, `flashpoint logs` and `flashpoint status` work as they do in standalone mode.
 
 | | |
 |---|---|
@@ -429,22 +441,29 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
 | `flashpoint logs [stream] --all [-f]` | every worktree's logs, each line labelled with its worktree; `-f` keeps following |
 | `flashpoint test [-- command]` / `test --queue` | run the tests once a test slot is free (below), or show the queue |
 | `flashpoint dash [name]` | the dashboard (below) |
-| `flashpoint daemon [--builds 2] [--tests 2] [--router-port 8000]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
+| `flashpoint daemon [--builds 2] [--tests 2] [--router-port 8000] [--postgres-port 5432]` / `daemon stop` | run the daemon in the foreground, or stop it and every stack |
 
-**Each worktree gets hostnames.** The daemon runs a router on `127.0.0.1:8000` and `[::1]:8000`, and browsers and curl resolve `*.localhost` to loopback themselves, so there's nothing to set up:
+**Each worktree gets hostnames,** the same for its containers as for its own servers, on ports every worktree shares:
 
 | | |
 |---|---|
 | `http://<name>.localhost:8000` | the worktree's web dev server (its API if it has none) |
 | `http://api.<name>.localhost:8000` | its API |
 | `http://<port>.<name>.localhost:8000` | a `[ports]` entry, with `_` written `-`: `portal-web.demo.localhost:8000` |
+| `http://<service>.<name>.localhost:8000` | an HTTP compose service: `dex.demo.localhost:8000` |
+| `<service>.<name>.localhost:5432` | its Postgres, for `psql` and database clients |
 | `http://localhost:8000` | a page listing every worktree and its links |
 
-- **Cookies:** browsers keep cookies per hostname but not per port. So worktrees on `localhost:<port>` overwrite each other's sign-in, and worktrees on their own `.localhost` hostnames don't. Point the app's public URL at the router to get this: `PUBLIC_URL = "${FLASHPOINT_WEB_URL}"`.
-- **Passing through:** the router passes the `Host` header, WebSockets (Vite's hot reload) and streamed responses through unchanged. It reaches servers on `127.0.0.1` or `::1`, which matters because Node binds Vite to `::1`.
-- **URL variables:** `FLASHPOINT_WEB_URL`, `FLASHPOINT_API_URL` and `FLASHPOINT_URL_<NAME>` hold the router URLs under the daemon, and `http://localhost:<port>` URLs otherwise, so one config works both ways.
-- **Changing the port:** `flashpoint daemon --router-port N` (or `$FLASHPOINT_ROUTER_PORT`) moves the router, and `0` turns it off.
-- **OIDC providers:** a provider may need each worktree's callback registered, since many accept any `localhost` port but not a subdomain. Dex is one. Pass `${FLASHPOINT_WEB_URL}` to it through `[[compose]] env`.
+`flashpoint status` in a worktree lists its own. The gateway behind them is one [Traefik](https://traefik.io) container that the daemon starts, tells what to route, and removes when it stops. It joins each stack's network, and needs no access to the Docker socket.
+
+- **Names are for people, addresses for processes.** Browsers, curl and `psql` on macOS find `*.localhost` by themselves or through your network's DNS, but a program can't count on it. So the stack's own processes use `FLASHPOINT_ADDR_<SERVICE>` and `FLASHPOINT_API_ENDPOINT`, which need no lookup.
+- **Cookies:** browsers keep cookies per hostname but not per port. So worktrees on `localhost:<port>` overwrite each other's sign-in, and worktrees on their own hostnames don't. Point the app's public URL at its hostname to get this: `PUBLIC_URL = "${FLASHPOINT_WEB_URL}"`.
+- **Dev servers must listen on `127.0.0.1`.** Vite listens on `::1` alone by default, which a container can't reach: add `--host 127.0.0.1`. flashpoint says so when it finds one.
+- **An API restart drops no request.** While nothing listens, the gateway tries again until the new server answers.
+- **Databases:** Postgres says which host it wants when it uses TLS, so every worktree's can share 5432: ask for `sslmode=require` (the certificate is Traefik's own). If 5432 is taken, the gateway uses 15432 or 25432. MySQL, Redis and the like can't say, so they're reached on their own port, which `flashpoint status` shows.
+- **OIDC providers:** a provider may need each worktree's callback registered, since many accept any `localhost` port but not a subdomain. Dex is one. `${FLASHPOINT_WEB_URL}` in the compose file fills it in.
+- **Changing the ports:** `flashpoint daemon --router-port N` (or `$FLASHPOINT_ROUTER_PORT`) and `--postgres-port N`. `--router-port 0` turns the gateway off.
+- **Without it,** on Linux for now, without Docker, or with port 8000 taken, everything still runs: each server is on its own `localhost` port, the URL variables say so, and only HTTP capture is missing.
 
 **Tests share a queue.** Integration tests that start containers are heavy, and a machine runs only a couple of suites well at once. `flashpoint test` runs `[test] command` only while it holds one of the daemon's test slots (two by default: `flashpoint daemon --tests N` or `$FLASHPOINT_TEST_SLOTS`). Runs are served first come, first served.
 
@@ -454,7 +473,7 @@ Give each stack its own ports with `port = "auto"` and `[ports]` (see [Environme
   flashpoint ▸ test slot granted after 2m4s; running sh -c task test
   flashpoint ▸ tests passed in 3m1s
   ```
-- **Before queueing,** `[test] prepare` runs first without a slot, so compiling doesn't spend one.
+- **Before queueing,** `[test] prepare` runs first without a slot, so compiling doesn't spend one. It's skipped for a command after `--`.
 - **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
 - **Exit code:** `flashpoint test` exits with the tests' own exit code. `flashpoint test -- go test ./pkg/...` runs another command under the same queue.
 - **Seeing the queue:** `flashpoint test --queue` prints it, and `ls` and the dashboard show it too.
@@ -527,7 +546,7 @@ Choose air if you want one mature tool for any Go project with proxy-based live 
 - **macOS and Linux only.**
 - **Drain before exiting.** flashpoint stops the old server with SIGINT and waits for it. `http.Server.Serve` returns as soon as `Shutdown` begins, so a `main` that returns at that point cuts off requests still in flight. Wait for `Shutdown` to finish, as [`examples/basic`](examples/basic/main.go) does.
 - **State held in memory is lost on each restart**, like any restart-based reloader.
-- **There is a brief gap on each restart.** Requests during it are refused, and a browser or Vite's proxy may show an error. It's a dev server, so this is accepted.
+- **There is a brief gap on each restart.** Requests during it are refused, and a browser or Vite's proxy may show an error, unless they come through the daemon's gateway, which tries again.
 - **Commands run under `sh -c`**, so flashpoint needs `sh`, plus whatever your build, run and web commands use.
 
 ## Releasing

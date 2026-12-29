@@ -21,7 +21,8 @@ const httpUsage = `Usage: flashpoint http [--failed] [--since-build] [-n 20] [--
        flashpoint http show <id> [--json]
        flashpoint http on|off|status [--json]
 
-Lists the requests the API's proxy captured (needs [http] proxy = true).
+Lists the requests that reached the API through the daemon's gateway while
+capture was on. Requests to the API's own port are not recorded.
 
 `
 
@@ -35,7 +36,7 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "print JSON: one exchange per line, for jq")
 	asHAR := fs.Bool("har", false, "print the exchanges as a HAR 1.2 file")
 	failed := fs.Bool("failed", false, "only failures: 4xx, 5xx, or no response from the app")
-	since := fs.Bool("since-build", false, "only requests since the last build started")
+	since := fs.Bool("since-build", false, "only what the latest running build answered")
 	n := fs.Int("n", 20, "the last n exchanges; 0 for all kept")
 	path := fs.String("path", "", "only URLs at or under this `path`")
 	follow := fs.Bool("f", false, "keep printing new exchanges")
@@ -73,7 +74,7 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	switch verb {
 	case "on", "off":
-		c.Timeout = 5 * time.Second
+		c.Timeout = 20 * time.Second // it answers once the gateway acts on it
 		return printCaptureStatus(c.Post("http://flashpoint/http/capture?state="+verb, "", nil))(*asJSON, stdout, stderr)
 	case "status":
 		c.Timeout = 5 * time.Second
@@ -151,7 +152,7 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		enc.Encode(capture.ToHAR(all, "localhost:"+strconv.Itoa(st.Port), versionString()))
+		enc.Encode(capture.ToHAR(all, strings.TrimPrefix(st.URL, "http://"), versionString()))
 	}
 	return exitOK
 }
@@ -201,7 +202,7 @@ func printCaptureStatus(resp *http.Response, err error) func(bool, io.Writer, io
 		if st.Capture {
 			state = "on"
 		}
-		fmt.Fprintf(stdout, "http capture %s · proxy :%d → app :%d · %d exchanges kept\n", state, st.Port, st.Target, st.Kept)
+		fmt.Fprintf(stdout, "http capture %s · %s · %d exchanges kept\n", state, st.URL, st.Kept)
 		if st.File != "" {
 			fmt.Fprintf(stdout, "file: %s\n", st.File)
 		}

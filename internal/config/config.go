@@ -52,17 +52,13 @@ type File struct {
 	// ".env.worktree"]. A missing file is skipped. Every process of the
 	// stack gets them: the build, the API, the web server and compose.
 	EnvFiles []string `toml:"env_files"`
-	// HTTP puts a capturing reverse proxy in front of the API.
+	// HTTP tunes the HTTP capture.
 	HTTP HTTP `toml:"http"`
 }
 
-// HTTP configures the proxy flashpoint can put in front of the API, which
-// records requests and responses while capture is on.
+// HTTP tunes the HTTP capture, which records the requests that reach the API
+// through the daemon's gateway.
 type HTTP struct {
-	// Proxy = true runs the proxy for the whole session: it takes the
-	// public API port ($FLASHPOINT_API_PORT) and the app listens on an
-	// internal one ($FLASHPOINT_API_LISTEN).
-	Proxy bool `toml:"proxy"`
 	// Capture is whether capture starts on; `flashpoint http on|off`
 	// switches it at runtime.
 	Capture bool `toml:"capture"`
@@ -75,13 +71,6 @@ type HTTP struct {
 	// RedactFields are JSON body fields, form fields and query parameters
 	// whose values are masked, e.g. ["password", "token"].
 	RedactFields []string `toml:"redact_fields"`
-	// ListenPort is the app's internal port: a number, or "auto" (the
-	// default).
-	ListenPort any `toml:"listen_port"`
-}
-
-func (h HTTP) configured() bool {
-	return h.Capture || h.MaxBody.Bytes > 0 || len(h.RedactHeaders) > 0 || len(h.RedactFields) > 0 || h.ListenPort != nil
 }
 
 // Test configures `flashpoint test`, which runs the tests only while it
@@ -112,7 +101,7 @@ type Compose struct {
 	// default $FLASHPOINT_NAME, the worktree's name.
 	Project string `toml:"project"`
 	// Env is passed to compose for its own ${VAR} interpolation, expanded
-	// like api.env, e.g. { PG_PORT = "${FLASHPOINT_PORT_POSTGRES}" }.
+	// like api.env. The FLASHPOINT_* variables are there already.
 	Env map[string]string `toml:"env"`
 }
 
@@ -253,11 +242,13 @@ func Parse(b []byte) (File, error) {
 // removed are keys from before the config became explicit, with what to
 // write instead.
 var removed = map[string]string{
-	"api.main":        `build it with api.build, e.g. api.build = "go build -o $OUT ./cmd/server", and set api.run = "$OUT"`,
-	"api.build_flags": `put the flags in api.build, e.g. "go build -tags=dev -o $OUT ./cmd/server"`,
-	"api.args":        `put the arguments in api.run, e.g. "$OUT -v"`,
-	"watch.include":   `list every pattern that should rebuild the API in api.watch`,
-	"api.env_file":    `use env_files at the top level, which every process of the stack gets: env_files = [".env", ".env.local", ".env.worktree"]`,
+	"api.main":         `build it with api.build, e.g. api.build = "go build -o $OUT ./cmd/server", and set api.run = "$OUT"`,
+	"api.build_flags":  `put the flags in api.build, e.g. "go build -tags=dev -o $OUT ./cmd/server"`,
+	"api.args":         `put the arguments in api.run, e.g. "$OUT -v"`,
+	"watch.include":    `list every pattern that should rebuild the API in api.watch`,
+	"http.proxy":       `the daemon's gateway captures every worktree's API; remove it, and turn capture on with flashpoint http on`,
+	"http.listen_port": `remove it; the app listens on $FLASHPOINT_API_PORT`,
+	"api.env_file":     `use env_files at the top level, which every process of the stack gets: env_files = [".env", ".env.local", ".env.worktree"]`,
 }
 
 // ErrNoConfig means no flashpoint.toml was found.

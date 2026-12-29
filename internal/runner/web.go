@@ -20,6 +20,8 @@ type webServer struct {
 	log   *logger
 	env   []string
 	dials *dialCounter
+	// gateway is whether the daemon's gateway must reach the server.
+	gateway bool
 
 	mu sync.Mutex
 	p  *proc.Proc
@@ -72,7 +74,12 @@ func (w *webServer) monitor(ctx context.Context, p *proc.Proc) {
 		case <-t.C:
 			if dialable(ctx, w.dials, w.plan.Port) {
 				w.log.infof(event.Web, "ready on http://localhost:%d", w.plan.Port)
-				w.log.update(func(s *event.Status) { s.Web, s.WebDetail = event.WebReady, "" })
+				detail := ""
+				if w.gateway && !onIPv4(ctx, w.dials, w.plan.Port) {
+					detail = ipv6Only(w.plan.Port) + " (Vite: add --host 127.0.0.1 to web.command)"
+					w.log.errorf(event.Web, "%s", detail)
+				}
+				w.log.update(func(s *event.Status) { s.Web, s.WebDetail = event.WebReady, detail })
 				continue // the timer is not reset: no more dials, only the exit
 			}
 			if !hinted && time.Now().After(deadline) {

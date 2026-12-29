@@ -42,13 +42,9 @@ type Plan struct {
 	Args     []string
 	Env      []string
 	EnvFiles []string // absolute, read in order for every process
-	// APIPort is the public API port, $FLASHPOINT_API_PORT. APIListen is
-	// where the app itself listens, $FLASHPOINT_API_LISTEN: the same port,
-	// unless the HTTP proxy holds APIPort.
-	APIPort   int
-	APIListen int
-	// HTTP is the capture proxy's settings; nil when it is off.
-	HTTP *HTTPPlan
+	// APIPort is where the API listens, $FLASHPOINT_API_PORT.
+	APIPort int
+	HTTP    HTTPPlan
 	// ReadyTimeout bounds the wait for a new server to accept on APIPort.
 	ReadyTimeout time.Duration
 	StopSignal   syscall.Signal
@@ -59,6 +55,9 @@ type Plan struct {
 	// Ports are the named ports from [ports], resolved.
 	Ports   map[string]int
 	Compose []ComposePlan
+	// Services are the ports of the compose stacks' services. The runner
+	// fills them in (runner.Prepare), as only compose can read its files.
+	Services []Service
 
 	Logs     LogPlan
 	Watch    bool     // rebuild on file changes, not only on request
@@ -67,7 +66,7 @@ type Plan struct {
 	Debounce time.Duration
 }
 
-// HTTPPlan configures the capture proxy.
+// HTTPPlan configures the HTTP capture.
 type HTTPPlan struct {
 	Capture       bool
 	MaxBody       int64
@@ -131,22 +130,31 @@ type ComposePlan struct {
 	Services []string
 	Project  string
 	Env      []string
+	// Override is a compose file flashpoint wrote for this stack, which `up`
+	// adds after Files; "" for none. Networks are the networks its routed
+	// services are on.
+	Override string
+	Networks []string
+	// Names are the stack's services, for reading their logs.
+	Names []string
 }
 
 var portName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // PortKeys are the plan's ports by config key: "api.port", "web.port",
-// "http.listen_port" and "ports.<name>".
+// "ports.<name>" and "compose.<service>.<container port>".
 func (p *Plan) PortKeys() map[string]int {
 	m := map[string]int{"api.port": p.APIPort}
-	if p.APIListen != p.APIPort {
-		m["http.listen_port"] = p.APIListen
-	}
 	if p.Web != nil {
 		m["web.port"] = p.Web.Port
 	}
 	for name, n := range p.Ports {
 		m["ports."+name] = n
+	}
+	for _, s := range p.Services {
+		if s.Port > 0 {
+			m[s.Key()] = s.Port
+		}
 	}
 	return m
 }
@@ -228,8 +236,9 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	if p.APIPort, err = checkPort("API", apiPort); err != nil {
 		return nil, err
 	}
-	if err := resolveHTTP(p, f.HTTP, o.Allocate); err != nil {
-		return nil, err
+	p.HTTP = HTTPPlan{Capture: f.HTTP.Capture, MaxBody: f.HTTP.MaxBody.Bytes, RedactHeaders: f.HTTP.RedactHeaders, RedactFields: f.HTTP.RedactFields}
+	if p.HTTP.MaxBody == 0 {
+		p.HTTP.MaxBody = defaultMaxBody
 	}
 	for _, name := range f.EnvFiles {
 		if !filepath.IsAbs(name) {
@@ -259,7 +268,7 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 	if w.Port, err = checkPort("web", n); err != nil {
 		return nil, err
 	}
-	if w.Port == p.APIPort || w.Port == p.APIListen {
+	if w.Port == p.APIPort {
 		return nil, fmt.Errorf("the API and web ports are both %d", w.Port)
 	}
 	for name, n := range p.Ports {
@@ -273,42 +282,6 @@ func Resolve(root string, f File, o Overrides) (*Plan, error) {
 
 const defaultMaxBody = 64 << 10
 
-// resolveHTTP sets up the capture proxy, if [http] asks for it, and the
-// port the app listens on behind it.
-func resolveHTTP(p *Plan, h HTTP, allocate func(string) (int, error)) error {
-	p.APIListen = p.APIPort
-	if !h.Proxy {
-		if h.configured() {
-			return errors.New("[http] settings need http.proxy = true")
-		}
-		return nil
-	}
-	file := h.ListenPort
-	if file == nil {
-		file = "auto"
-	}
-	n, err := port("http.listen_port", nil, file, allocate)
-	if err != nil {
-		return err
-	}
-	if p.APIListen, err = checkPort("http.listen_port", n); err != nil {
-		return err
-	}
-	if p.APIListen == p.APIPort {
-		return fmt.Errorf("http.listen_port and the API port are both %d; the proxy holds the API port", n)
-	}
-	p.HTTP = &HTTPPlan{
-		Capture:       h.Capture,
-		MaxBody:       h.MaxBody.Bytes,
-		RedactHeaders: h.RedactHeaders,
-		RedactFields:  h.RedactFields,
-	}
-	if p.HTTP.MaxBody == 0 {
-		p.HTTP.MaxBody = defaultMaxBody
-	}
-	return nil
-}
-
 // resolveExtras fills in the named ports and the compose stacks.
 func resolveExtras(p *Plan, root string, f File, allocate func(string) (int, error)) error {
 	names := make([]string, 0, len(f.Ports))
@@ -318,9 +291,6 @@ func resolveExtras(p *Plan, root string, f File, allocate func(string) (int, err
 	sort.Strings(names)
 	p.Ports = map[string]int{}
 	seen := map[int]string{p.APIPort: "the API port"}
-	if p.APIListen != p.APIPort {
-		seen[p.APIListen] = "the API's listen port"
-	}
 	for _, name := range names {
 		if !portName.MatchString(name) {
 			return fmt.Errorf("ports.%s: a port's name is lower-case letters, digits and _, starting with a letter", name)

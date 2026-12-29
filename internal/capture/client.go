@@ -12,8 +12,8 @@ import (
 	"strings"
 )
 
-// ErrNoProxy means the worktree runs no capture proxy ([http] proxy is off).
-var ErrNoProxy = errors.New("this worktree has no HTTP capture proxy; set [http] proxy = true in flashpoint.toml")
+// ErrNoGateway means nothing reports the worktree's requests.
+var ErrNoGateway = errors.New("HTTP capture needs the daemon's gateway: start this worktree with flashpoint up, with Docker running")
 
 // Client reads a worktree's capture through its control socket; HTTP is
 // the client runner.Client returns for the worktree's root.
@@ -26,7 +26,7 @@ func (c Client) json(resp *http.Response, err error, v any) error {
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		return ErrNoProxy
+		return ErrNoGateway
 	case resp.StatusCode >= 400:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
@@ -65,7 +65,7 @@ func (c Client) Follow(ctx context.Context, n int) (<-chan Exchange, error) {
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
-		return nil, ErrNoProxy
+		return nil, ErrNoGateway
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()

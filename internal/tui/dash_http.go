@@ -33,7 +33,7 @@ func openCapture(root string) (capturer, error) {
 	return capture.Client{HTTP: c}, nil
 }
 
-// httpKept is how many exchanges the tab holds, as the proxy keeps 500.
+// httpKept is how many exchanges the tab holds, as the recorder keeps 500.
 const httpKept = 500
 
 type httpPane struct {
@@ -47,7 +47,7 @@ type httpPane struct {
 	err    string
 
 	sel    int  // index into visible(); -1 follows the newest
-	failed bool // only 4xx, 5xx and proxy errors
+	failed bool // only 4xx, 5xx and gateway errors
 	detail bool
 	scroll int // lines scrolled in the detail
 }
@@ -172,8 +172,8 @@ func (d *dashModel) httpUpdate(msg tea.Msg) tea.Cmd {
 		}
 		if msg.err != nil {
 			h.err = msg.err.Error()
-			if errors.Is(msg.err, capture.ErrNoProxy) {
-				h.err = capture.ErrNoProxy.Error()
+			if errors.Is(msg.err, capture.ErrNoGateway) {
+				h.err = capture.ErrNoGateway.Error()
 			}
 			return nil
 		}
@@ -303,7 +303,7 @@ func (d *dashModel) renderHTTP() string {
 	if h.failed {
 		filter = sDim.Render(" · failed only")
 	}
-	rows = append(rows, " "+sTabOn.Render("4 HTTP")+"  "+state+sDim.Render(fmt.Sprintf("  %d shown of %d kept · proxy :%d → app :%d", len(vis), len(h.ex), h.status.Port, h.status.Target))+filter)
+	rows = append(rows, " "+sTabOn.Render("4 HTTP")+"  "+state+sDim.Render(fmt.Sprintf("  %d shown of %d kept · %s", len(vis), len(h.ex), h.status.URL))+filter)
 	body := d.height - 3
 	switch {
 	case h.err != "":
@@ -321,7 +321,7 @@ func (d *dashModel) renderHTTP() string {
 			msg = "Capture is on; requests to this worktree's API appear here as they happen."
 		}
 		if h.failed {
-			msg = "No failed requests (4xx, 5xx or proxy errors) among those kept. f shows them all."
+			msg = "No failed requests (4xx, 5xx or gateway errors) among those kept. f shows them all."
 		}
 		rows = append(rows, "", "  "+sDim.Render(msg))
 	default:
