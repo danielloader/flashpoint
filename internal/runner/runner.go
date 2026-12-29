@@ -54,8 +54,9 @@ type Options struct {
 	// Gateway is the daemon's gateway, when it runs one: the worktree's URLs
 	// are then http://<name>.localhost:<port> and the like.
 	Gateway config.Gateway
-	// Attach is called once the compose stacks are up, before the API first
-	// starts, and returns when the gateway has their routes.
+	// Attach is called once the compose stacks are up, if there are any,
+	// before the API first starts. It returns when the gateway has the
+	// worktree's routes, so what is ready can be reached by name.
 	Attach func(context.Context) error
 	// Recorder keeps the HTTP exchanges the gateway reports; nil without a
 	// gateway. Captured is called after each `flashpoint http on|off` and

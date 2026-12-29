@@ -28,8 +28,8 @@ type services struct {
 	log  *logger
 	base []string // the project's environment, with flashpoint's variables
 	root string
-	// attach, when set, is called once every stack is up, and waits until
-	// the gateway has their routes.
+	// attach, when set, is called once every stack is up, or at once without
+	// any, and waits until the gateway has the worktree's routes.
 	attach func(context.Context) error
 	mu     sync.Mutex
 	up     bool
@@ -139,7 +139,7 @@ func newServices(plan *config.Plan, log *logger, base []string) *services {
 // it succeeds once it returns at once; after a failure the next call tries
 // again, so a reload retries.
 func (s *services) Up(ctx context.Context) error {
-	if s == nil || len(s.stack) == 0 {
+	if s == nil {
 		return nil
 	}
 	s.mu.Lock()

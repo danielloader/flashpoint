@@ -287,6 +287,14 @@ func (g *gateway) routes() obj {
 	d := g.d
 	server := func(url string) obj { return obj{"loadBalancer": obj{"servers": []obj{{"url": url}}}} }
 	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.either, port)) }
+	// The API gets a new connection for each request. Traefik does not retry
+	// what it has already sent, so a request on a connection kept open would
+	// be lost if a restart closed it just then.
+	fresh := func(port int) obj {
+		o := here(port)
+		o["loadBalancer"].(obj)["serversTransport"] = "fresh"
+		return o
+	}
 	container := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.host, port)) }
 	// Read before the routes: they are then at least as new as it says.
 	gen := g.gen.Load()
@@ -321,7 +329,7 @@ func (g *gateway) routes() obj {
 			middlewares[name+"--tap"] = obj{"tap": obj{"request": to, "response": to}}
 			api = []string{name + "--tap", "restart"} // outermost: one record, however many tries
 		}
-		add("api", here(w.plan.APIPort), api...)
+		add("api", fresh(w.plan.APIPort), api...)
 		// The same by path, for the worktree's own processes. The prefix goes
 		// first, so the API and the capture see the plain request.
 		middlewares[name+"--strip"] = obj{"stripPrefix": obj{"prefixes": []string{config.APIPath(name)}}}
@@ -334,7 +342,7 @@ func (g *gateway) routes() obj {
 		if w.plan.Web != nil {
 			add("", here(w.plan.Web.Port))
 		} else {
-			add("", here(w.plan.APIPort), api...)
+			add("", fresh(w.plan.APIPort), api...)
 		}
 		for n, p := range w.plan.Ports {
 			add(config.RouteLabel(n), here(p))
@@ -351,7 +359,7 @@ func (g *gateway) routes() obj {
 			}
 		}
 	}
-	out := obj{"http": obj{"routers": routers, "services": services, "middlewares": middlewares}}
+	out := obj{"http": obj{"routers": routers, "services": services, "middlewares": middlewares, "serversTransports": obj{"fresh": obj{"maxIdleConnsPerHost": -1}}}}
 	if len(tcpRouters) > 0 { // Traefik rejects an empty section
 		out["tcp"] = obj{"routers": tcpRouters, "services": tcpServices}
 		// libpq 17 and later insist on this protocol name.
