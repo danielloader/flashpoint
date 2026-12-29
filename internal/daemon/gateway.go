@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -26,19 +26,13 @@ import (
 	"github.com/danielloader/flashpoint/internal/runner"
 )
 
-// The gateway is one Traefik container that gives every worktree hostnames
-// on ports they all share, so nobody needs to know any other port and a
-// browser keeps each worktree's cookies apart:
+// The gateway is one Traefik container that gives everything in a worktree a
+// hostname, on ports every worktree shares:
 //
-//	<name>.localhost             the web dev server (the API without one)
-//	api.<name>.localhost         the API
-//	<port>.<name>.localhost      a [ports] entry, "_" written "-"
-//	<service>.<name>.localhost   a compose service; Postgres on its own port
-//	localhost                    a page listing every worktree
-//
-// Those are for people. A stack's own processes use localhost ports, and
-// 127.0.0.1/_flashpoint/<name> for the API, as most programs cannot resolve
-// a *.localhost name without the network's help.
+//	<name>.<worktree>.localhost    a component or a compose service
+//	*.<name>.<worktree>.localhost  the same one, to make of it what it likes
+//	<worktree>.localhost           a page with links to all of them
+//	localhost                      a page listing every worktree
 //
 // Traefik fetches its routes from the daemon every second. It reaches every
 // server, containers included, on the port it has on this machine, so it
@@ -89,18 +83,16 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 	if err := g.docker(ctx, "compose", "-p", g.project, "down", "--remove-orphans"); err != nil {
 		return nil, err
 	}
-	if !runner.PortFree(d.opts.RouterPort) {
-		return nil, fmt.Errorf("port %d is in use; pick another with flashpoint daemon --router-port", d.opts.RouterPort)
+	// Addresses are written down in people's configs, so the ports are what
+	// they are: say who has one rather than move to another.
+	if err := runner.CheckFree("every worktree's address", d.opts.RouterPort); err != nil {
+		return nil, err
 	}
-	g.ports = config.Gateway{Web: d.opts.RouterPort, IPv4Only: !g.shares}
-	for _, p := range []int{d.opts.PostgresPort, 15432, 25432} {
-		if p > 0 && runner.PortFree(p) {
-			g.ports.Postgres = p
-			break
-		}
-	}
-	if g.ports.Postgres == 0 {
-		return nil, fmt.Errorf("port %d is in use, and so are 15432 and 25432; pick another with flashpoint daemon --postgres-port", d.opts.PostgresPort)
+	g.ports = config.Gateway{Web: d.opts.RouterPort, Postgres: d.opts.PostgresPort, IPv4Only: !g.shares}
+	if err := runner.CheckFree("Postgres's address", d.opts.PostgresPort); err != nil {
+		// Only worktrees with a Postgres need it; Prepare refuses those.
+		d.logf("%v", err)
+		g.ports.Postgres = 0
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -171,12 +163,26 @@ func (g *gateway) compose() []byte {
 		"TRAEFIK_GLOBAL_SENDANONYMOUSUSAGE":           "false",
 		"TRAEFIK_GLOBAL_CHECKNEWVERSION":              "false",
 	}
-	listen := func(name, addr string) { env["TRAEFIK_ENTRYPOINTS_"+strings.ToUpper(name)+"_ADDRESS"] = addr }
+	listen := func(name, addr string) {
+		entry := "TRAEFIK_ENTRYPOINTS_" + strings.ToUpper(name)
+		env[entry+"_ADDRESS"] = addr
+		if strings.HasPrefix(name, "web") {
+			// Only this machine can connect, so a server sees a request as if
+			// sent to it directly: what a tunnel or a dev server's proxy says
+			// of its client stays, and nothing is added. Traefik would add its
+			// peer, which on macOS is Docker's own address, not loopback.
+			env[entry+"_FORWARDEDHEADERS_INSECURE"] = "true"
+			env[entry+"_FORWARDEDHEADERS_NOTAPPENDXFORWARDEDFOR"] = "true"
+		}
+	}
 	var ports []string
 	for _, e := range []struct {
 		name         string
 		inside, port int
 	}{{"web", 8000, g.ports.Web}, {"postgres", 5432, g.ports.Postgres}} {
+		if e.port == 0 {
+			continue
+		}
 		if g.shares {
 			// This machine's own addresses, so nobody else can connect.
 			listen(e.name, fmt.Sprintf("127.0.0.1:%d", e.port))
@@ -264,7 +270,7 @@ func (g *gateway) handler() http.Handler {
 		// also brings this hostname here, does not.
 		fmt.Fprint(w, r.Header.Get(versionHeader))
 	})
-	mux.HandleFunc("POST "+own+"tap/{name}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+own+"tap/{name}/{to}", func(w http.ResponseWriter, r *http.Request) {
 		g.d.mu.Lock()
 		wt := g.d.wts[r.PathValue("name")]
 		g.d.mu.Unlock()
@@ -272,7 +278,7 @@ func (g *gateway) handler() http.Handler {
 			http.Error(w, "no such worktree", http.StatusNotFound)
 			return
 		}
-		if err := wt.rec.Tap(r.Body); err != nil {
+		if err := wt.rec.Tap(r.PathValue("to"), r.Body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
 	})
@@ -287,7 +293,7 @@ func (g *gateway) routes() obj {
 	d := g.d
 	server := func(url string) obj { return obj{"loadBalancer": obj{"servers": []obj{{"url": url}}}} }
 	here := func(port int) obj { return server(fmt.Sprintf("http://%s:%d", g.either, port)) }
-	// The API gets a new connection for each request. Traefik does not retry
+	// What is rebuilt gets a new connection for each request. Traefik does not retry
 	// what it has already sent, so a request on a connection kept open would
 	// be lost if a restart closed it just then.
 	fresh := func(port int) obj {
@@ -306,55 +312,49 @@ func (g *gateway) routes() obj {
 	services := obj{"flashpoint": server(g.own())}
 	middlewares := obj{
 		"version": obj{"headers": obj{"customRequestHeaders": obj{versionHeader: strconv.FormatInt(gen, 10)}}},
-		// Between one build of the API and the next nothing listens for a
+		// Between one build of a component and the next nothing listens for a
 		// moment; try again rather than fail the request.
 		"restart": obj{"retry": obj{"attempts": 40, "initialInterval": "100ms"}},
+		// Traefik's other word for its peer (see compose).
+		"direct": obj{"headers": obj{"customRequestHeaders": obj{"X-Real-Ip": ""}}},
 	}
 	tcpRouters, tcpServices := obj{}, obj{}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for name, w := range d.wts {
-		add := func(sub string, service obj, mw ...string) {
-			id := name + "--" + sub
-			r := obj{"rule": "Host(`" + config.RouteHost(name, sub) + "`)", "service": id}
-			if len(mw) > 0 {
-				r["middlewares"] = mw
+		// add routes a name, and any name in front of it, to a server.
+		add := func(label string, service obj, mw ...string) {
+			id, host := name+"--"+label, config.Host(name, label)
+			if w.rec.Capturing(label) {
+				to := obj{"service": "flashpoint", "path": "/" + g.token + "/tap/" + name + "/" + label, "recordBody": true, "maxRecordBodySize": w.rec.MaxBody(), "timeout": "2s"}
+				middlewares[id+"--tap"] = obj{"tap": obj{"request": to, "response": to}}
+				mw = append([]string{id + "--tap"}, mw...) // outermost: one record, however many tries
 			}
+			mw = append(mw, "direct")
+			r := obj{"rule": "Host(`" + host + "`) || HostRegexp(`^.+\\." + regexp.QuoteMeta(host) + "$`)", "service": id, "middlewares": mw}
 			routers[id], services[id] = r, service
 		}
-		api := []string{"restart"}
-		if w.rec.Capturing() {
-			to := obj{"service": "flashpoint", "path": "/" + g.token + "/tap/" + name, "recordBody": true, "maxRecordBodySize": w.rec.MaxBody(), "timeout": "2s"}
-			middlewares[name+"--tap"] = obj{"tap": obj{"request": to, "response": to}}
-			api = []string{name + "--tap", "restart"} // outermost: one record, however many tries
+		for _, c := range w.plan.Components {
+			switch {
+			case c.Port == 0:
+			case c.Rebuilt():
+				add(c.Name, fresh(c.Port), "restart")
+			default:
+				add(c.Name, here(c.Port))
+			}
 		}
-		add("api", fresh(w.plan.APIPort), api...)
-		// The same by path, for the worktree's own processes. The prefix goes
-		// first, so the API and the capture see the plain request.
-		middlewares[name+"--strip"] = obj{"stripPrefix": obj{"prefixes": []string{config.APIPath(name)}}}
-		middlewares[name+"--host"] = obj{"headers": obj{"customRequestHeaders": obj{"Host": config.RouteHost(name, "api") + ":" + strconv.Itoa(g.ports.Web)}}}
-		routers[name+"--path"] = obj{
-			"rule":        "Host(`127.0.0.1`) && PathPrefix(`" + config.APIPath(name) + "/`)",
-			"service":     name + "--api",
-			"middlewares": append([]string{name + "--strip", name + "--host"}, api...),
-		}
-		if w.plan.Web != nil {
-			add("", here(w.plan.Web.Port))
-		} else {
-			add("", fresh(w.plan.APIPort), api...)
-		}
-		for n, p := range w.plan.Ports {
-			add(config.RouteLabel(n), here(p))
-		}
-		for _, s := range w.plan.Services {
+		for _, s := range w.plan.Services() {
 			switch s.Kind {
 			case config.HTTPPort:
 				add(s.Label(), container(s.Port))
 			case config.PostgresPort:
+				if g.ports.Postgres == 0 {
+					continue
+				}
 				id := name + "--" + s.Label()
 				// Traefik ends the TLS, with a certificate of its own.
-				tcpRouters[id] = obj{"entryPoints": g.entryPoints("postgres"), "rule": "HostSNI(`" + config.RouteHost(name, s.Label()) + "`)", "service": id, "tls": obj{"options": "postgres"}}
+				tcpRouters[id] = obj{"entryPoints": g.entryPoints("postgres"), "rule": "HostSNI(`" + config.Host(name, s.Label()) + "`)", "service": id, "tls": obj{"options": "postgres"}}
 				tcpServices[id] = obj{"loadBalancer": obj{"servers": []obj{{"address": net.JoinHostPort(g.host, strconv.Itoa(s.Port))}}}}
 			}
 		}
@@ -384,23 +384,27 @@ func loopbackName(host string) bool {
 
 var indexPage = template.Must(template.New("index").Parse(`<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>flashpoint</title>
+<title>{{if .One}}{{.One}} · {{end}}flashpoint</title>
 <style>
 body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:860px;margin:40px auto;padding:0 16px;color:#17202b;background:#f4f6f8}
-h1{font-size:20px} table{border-collapse:collapse;width:100%;background:#fff} td,th{padding:8px 10px;border-bottom:1px solid #dde3ea;text-align:left;vertical-align:top}
-th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#5b6878} code,a{font-family:ui-monospace,Menlo,monospace;font-size:13px}
+h1{font-size:20px} h2{font-size:17px;margin:28px 0 6px} small{color:#5b6878}
+table{border-collapse:collapse;width:100%;background:#fff} td{padding:8px 10px;border-bottom:1px solid #dde3ea;text-align:left;vertical-align:top}
+td:first-child{width:22%} td:nth-child(2){width:18%} code,a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
 .miss{background:#fde8e6;padding:10px 14px;border-radius:6px}
-@media (prefers-color-scheme:dark){body{background:#12171d;color:#e3e8ee}table{background:#1a2129}td,th{border-color:#35414e}.miss{background:#3a1f1c}a{color:#4fc3c7}}
+@media (prefers-color-scheme:dark){body{background:#12171d;color:#e3e8ee}table{background:#1a2129}td{border-color:#35414e}small{color:#93a1b1}.miss{background:#3a1f1c}a{color:#4fc3c7}}
 </style>
-<h1>⚡ flashpoint</h1>
-{{if .Missing}}<p class="miss">No worktree serves <code>{{.Host}}</code>.{{if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</p>{{end}}
-{{if .Rows}}<table><tr><th>Worktree</th><th>API</th><th>Web</th><th>Links</th></tr>
-{{range .Rows}}<tr><td><b>{{.Name}}</b><br><small>{{.Root}}</small></td><td>{{.API}}</td><td>{{.Web}}</td><td>{{range .Links}}<a href="{{.}}">{{.}}</a><br>{{end}}{{range .Addrs}}<code>{{.}}</code><br>{{end}}</td></tr>
-{{end}}</table>{{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
+<h1>⚡ flashpoint{{if .One}} <small><a href="{{.Home}}">every worktree</a></small>{{end}}</h1>
+{{if .Missing}}<p class="miss">Nothing answers at <code>{{.Host}}</code>.{{if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</p>{{end}}
+{{range .Rows}}<h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2><small>{{.Root}}</small>
+<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td>{{.State}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
+{{end}}{{range .Status.Services}}<tr><td>{{.Name}}</td><td>container</td><td>{{if .HTTP}}<a href="{{.Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}{{if .Note}}<br><small>{{.Note}}</small>{{end}}</td></tr>
+{{end}}</table>
+{{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
 `))
 
-// index answers what no route matches: localhost itself gets every worktree
-// and its links, and another hostname also why nothing serves it.
+// index answers what no route matches: localhost gets every worktree and
+// its links, a worktree's own name just that one, and any other name also
+// why nothing answers there.
 func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 	// Only loopback names: a page whose own domain rebinds to 127.0.0.1
 	// sends its own Host, and must learn nothing here.
@@ -412,32 +416,24 @@ func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	code, name := http.StatusOK, ""
-	if rest, ok := strings.CutSuffix(strings.TrimSuffix(host, "."), ".localhost"); ok {
-		code, name = http.StatusNotFound, rest[strings.LastIndex(rest, ".")+1:]
+	page := struct {
+		Rows                  []Info
+		One, Home, Host, Name string
+		Missing               bool
+	}{Rows: d.List(), Host: r.Host, Home: d.gateway().URL("localhost")}
+	if rest, ok := strings.CutSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost"); ok {
+		i := slices.IndexFunc(page.Rows, func(in Info) bool { return in.Name == rest })
+		if i >= 0 {
+			page.One, page.Rows = rest, page.Rows[i:i+1]
+		} else {
+			page.Missing, page.Name = true, rest[strings.LastIndex(rest, ".")+1:]
+		}
 	}
-	type row struct {
-		Name, Root, API, Web string
-		Links, Addrs         []string
-	}
-	var rows []row
-	for _, in := range d.List() {
-		links := []string{in.Status.API.URL}
-		web := "-"
-		if in.Status.Web != nil {
-			web = in.Status.Web.State
-			links = append([]string{in.Status.Web.URL}, links...)
-		}
-		for _, n := range slices.Sorted(maps.Keys(in.URLs)) {
-			links = append(links, in.URLs[n])
-		}
-		var addrs []string
-		for _, n := range slices.Sorted(maps.Keys(in.Addrs)) {
-			addrs = append(addrs, in.Addrs[n])
-		}
-		rows = append(rows, row{Name: in.Name, Root: in.Root, API: in.Status.API.State, Web: web, Links: links, Addrs: addrs})
+	code := http.StatusOK
+	if page.Missing {
+		code = http.StatusNotFound
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
-	indexPage.Execute(w, map[string]any{"Rows": rows, "Missing": code == http.StatusNotFound, "Host": r.Host, "Name": name})
+	indexPage.Execute(w, page)
 }

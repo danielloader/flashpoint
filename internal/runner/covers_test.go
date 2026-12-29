@@ -7,7 +7,7 @@ import (
 
 func TestReloadCoversTheSaveBeforeIt(t *testing.T) {
 	began := time.Now()
-	a := &apiServer{read: began}
+	a := &component{read: began}
 	for name, c := range map[string]struct {
 		t    trigger
 		want bool
@@ -21,7 +21,7 @@ func TestReloadCoversTheSaveBeforeIt(t *testing.T) {
 			t.Errorf("%s: %v", name, got)
 		}
 	}
-	if (&apiServer{}).covers(trigger{files: []string{"a.go"}, saved: began}) {
+	if (&component{}).covers(trigger{files: []string{"a.go"}, saved: began}) {
 		t.Error("covered by a build that never ran")
 	}
 	// Merged saves count as late as the latest.

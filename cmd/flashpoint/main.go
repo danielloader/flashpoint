@@ -1,28 +1,20 @@
-// Command flashpoint runs a Go HTTP server and a Vite app together, rebuilds
-// the server on save while the old one keeps serving, then restarts it.
+// Command flashpoint runs a project's components in every worktree at once,
+// rebuilds each on save while the old one keeps running, and gives
+// everything a hostname.
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
-	"path/filepath"
 	"runtime/debug"
-	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/config"
-	"github.com/danielloader/flashpoint/internal/event"
-	"github.com/danielloader/flashpoint/internal/logfile"
-	"github.com/danielloader/flashpoint/internal/plain"
 	"github.com/danielloader/flashpoint/internal/proc"
 	"github.com/danielloader/flashpoint/internal/runner"
 	"github.com/danielloader/flashpoint/internal/tui"
@@ -54,157 +46,68 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+const usage = `flashpoint: runs your project in every worktree at once, and rebuilds it on save.
+
+Usage:
+  flashpoint                                   run this worktree, and show the dashboard on it
+  flashpoint up [--name n] [--wait]            run this worktree
+  flashpoint down [name...] [--all] [--purge]  stop it, or others
+  flashpoint reload [component...] [--wait]    rebuild it now
+  flashpoint status [--json]                   its components, containers and their addresses
+  flashpoint logs <name> [-n 100] [--since-build] [-f]
+                                               the log of a component or a container; all, or flashpoint
+  flashpoint http [on|off|status|show id] [--failed] [--since-build] [-f]
+                                               its requests and responses, bodies included
+  flashpoint env [NAME]                        the variables flashpoint gives it
+  flashpoint test [-- command]                 run the tests once a test slot is free
+
+  flashpoint ls [--json]                       every worktree
+  flashpoint logs [name] --all [-f]            every worktree's logs, labelled
+  flashpoint dash [name]                       the dashboard (q detaches)
+  flashpoint daemon [stop]                     run the daemon, or stop it and every stack
+  flashpoint --version
+
+flashpoint.toml at the project root says what there is to run.
+Docs: https://github.com/danielloader/flashpoint
+`
+
+// run is flashpoint with no command: this worktree up, and the dashboard on
+// it.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flashpoint", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var (
-		o        config.Overrides
-		dir      = fs.String("C", ".", "run in `dir` (the project root is found from there)")
-		noTUI    = fs.Bool("no-tui", false, "print labelled lines instead of the TUI (the default when not on a terminal or under CI)")
-		showVers = fs.Bool("version", false, "print the version and exit")
-	)
-	fs.Func("api-port", "the `port` your API server listens on (overrides api.port)", portFlag(&o.APIPort))
-	fs.Func("web-port", "the `port` your web dev server listens on (overrides web.port)", portFlag(&o.WebPort))
-	fs.BoolVar(&o.NoWeb, "no-web", false, "run the API only")
-	fs.StringVar(&o.Logs.Dir, "log-dir", "", "write api.log, web.log, flashpoint.log and all.log in `dir` (agents: .flashpoint/logs)")
-	fs.StringVar(&o.Logs.API, "log-api", "", "tee the API's output to `path`")
-	fs.StringVar(&o.Logs.Web, "log-web", "", "tee the web server's output to `path`")
-	fs.StringVar(&o.Logs.Flashpoint, "log-flashpoint", "", "write flashpoint's build, restart and reload events to `path`")
-	fs.StringVar(&o.Logs.All, "log-all", "", "write every stream, interleaved and labelled, to `path`")
-	logTimes := fs.Bool("log-timestamps", true, "prefix each log file line with an RFC 3339 timestamp")
-	fs.BoolVar(&o.Logs.Truncate, "log-truncate", false, "truncate the log files at start instead of appending")
-	fs.Func("log-max-size", "rotate a log file to .1 past `size` (default 10MB)", func(v string) error {
-		n, err := config.ParseSize(v)
-		o.Logs.MaxSize.Bytes = n
-		return err
-	})
-	watchFiles := fs.Bool("watch", true, "rebuild on file changes; with --watch=false, only on SIGUSR1 or `flashpoint reload`")
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, `flashpoint: hot reload for an API server and a web dev server.
-
-Usage:
-  flashpoint [flags] [-- server args]
-  flashpoint reload [--wait] [--timeout 60s]   rebuild the running instance
-  flashpoint logs api|web|flashpoint|all [-n 100] [--since-build]
-  flashpoint status [--json]
-  flashpoint env [NAME]
-  flashpoint http [on|off|status|show id] [--failed] [--since-build] [-f]
-                                               the API's captured requests, under the daemon
-
-  flashpoint up [--name n] [--wait]            run this worktree under the daemon
-  flashpoint down [name...] [--all]            stop worktrees under the daemon
-  flashpoint ls [--json]                       list the daemon's worktrees
-  flashpoint logs [stream] --all [-f]          every worktree's logs, labelled
-  flashpoint dash [name]                       the dashboard (q detaches)
-  flashpoint daemon [stop]                     run the daemon, or stop it
-  flashpoint test [-- command]                 run the tests once a test slot is free
-
-Flags:
-`)
-		fs.PrintDefaults()
-		fmt.Fprintf(stderr, `
-Configuration lives in %s at the project root.
-Docs: https://github.com/danielloader/flashpoint
-`, config.FileName)
-	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
-		return exitUsage
+	dir := fs.String("C", ".", "the project")
+	showVers := fs.Bool("version", false, "print the version and exit")
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	if code, done := parse(fs, args); done {
+		return code
 	}
 	if *showVers {
 		fmt.Fprintln(stdout, "flashpoint", versionString())
 		return exitOK
 	}
-	o.Args = fs.Args()
-	// Server arguments must follow "--": a stray word is a mistyped
-	// subcommand, and must not start a stack.
-	if start := len(args) - len(o.Args); len(o.Args) > 0 && (start == 0 || args[start-1] != "--") {
-		msg := fmt.Sprintf("unknown command %q", o.Args[0])
-		if s := suggest(o.Args[0]); s != "" {
+	if fs.NArg() > 0 {
+		msg := fmt.Sprintf("unknown command %q", fs.Arg(0))
+		if s := suggest(fs.Arg(0)); s != "" {
 			msg += fmt.Sprintf(" (did you mean %s?)", s)
 		}
-		fmt.Fprintf(stderr, "flashpoint: %s\n  server arguments go after --: flashpoint -- %s\n", msg, strings.Join(o.Args, " "))
-		return exitUsage
+		return fail(stderr, exitUsage, errors.New(msg))
 	}
-	o.NoWatch = !*watchFiles
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "log-timestamps" {
-			o.LogTimes = logTimes
-		}
-	})
-	for _, p := range []*string{&o.Logs.Dir, &o.Logs.API, &o.Logs.Web, &o.Logs.Flashpoint, &o.Logs.All} {
-		if *p != "" {
-			*p, _ = filepath.Abs(*p)
-		}
+	if !tui.Supported(os.Stdin, os.Stdout) {
+		return up([]string{"-C", *dir, "--wait"}, stdout, stderr)
 	}
-
-	root, err := config.FindRoot(*dir)
+	if code := up([]string{"-C", *dir}, stdout, stderr); code != exitOK {
+		return code
+	}
+	c, _, code := connect(stderr)
+	if c == nil {
+		return code
+	}
+	name, err := worktreeFor(c, *dir)
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
-	file, err := config.Load(root)
-	if err != nil {
-		return fail(stderr, exitUsage, err)
-	}
-	plan, err := config.Resolve(root, file, o)
-	if err != nil {
-		return fail(stderr, exitUsage, err)
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		// A second signal ends flashpoint at once; the shims still stop the
-		// children when their pipes close.
-		stop()
-	}()
-
-	if err := runner.Prepare(ctx, plan, runner.Options{}, nil); err != nil {
-		return fail(stderr, exitError, err)
-	}
-	if !*noTUI && tui.Supported(os.Stdin, os.Stdout) {
-		err = tui.Run(ctx, plan, versionString(), func(ctx context.Context, sink event.Sink, ctl <-chan runner.Control) error {
-			return runner.Run(ctx, plan, sink, ctl, runner.Options{Color: true})
-		})
-	} else {
-		color := isTerminal(os.Stdout) && os.Getenv("NO_COLOR") == ""
-		sink := plain.New(stdout, color)
-		sink.Line(event.Line{Source: event.System, Kind: event.Info, Text: describe(plan)})
-		err = runner.Run(ctx, plan, sink, nil, runner.Options{Color: color})
-		if err == nil {
-			sink.Line(event.Line{Source: event.System, Kind: event.Info, Text: "stopped"})
-		}
-	}
-	var pe *runner.PortError
-	switch {
-	case errors.As(err, &pe):
-		return fail(stderr, exitPort, err)
-	case err != nil:
-		return fail(stderr, exitError, err)
-	}
-	return exitOK
-}
-
-func describe(p *config.Plan) string {
-	s := "api " + p.APIDisplayURL()
-	if p.Web != nil {
-		s += " · web " + p.WebURL()
-	}
-	return s
-}
-
-func portFlag(dst **int) func(string) error {
-	return func(s string) error {
-		n, err := strconv.Atoi(s)
-		if err != nil {
-			return fmt.Errorf("%q is not a port", s)
-		}
-		*dst = &n
-		return nil
-	}
+	return dash([]string{name}, stdout, stderr)
 }
 
 func fail(w io.Writer, code int, err error) int {
@@ -227,39 +130,44 @@ func isTerminal(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-// reload asks the flashpoint running for this project to rebuild, over its
-// control socket.
+// words splits args into flags, which fs parses, and words, in any order.
+func words(fs *flag.FlagSet, args []string) (rest []string, code int, done bool) {
+	for {
+		if code, done := parse(fs, args); done {
+			return nil, code, true
+		}
+		if args = fs.Args(); len(args) == 0 {
+			return rest, 0, false
+		}
+		rest, args = append(rest, args[0]), args[1:]
+	}
+}
+
+// reload rebuilds the worktree's components, over its control socket.
 func reload(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flashpoint reload", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("C", ".", "the project, as for flashpoint")
-	wait := fs.Bool("wait", false, "wait for the rebuild: exit 0 once the API is ready, 1 if the build fails")
+	dir := fs.String("C", ".", "the project")
+	wait := fs.Bool("wait", false, "wait: exit 0 once they are ready, 1 if a build fails")
 	timeout := fs.Duration("timeout", 60*time.Second, "give up waiting after this long (exit 124)")
-	web := fs.Bool("web", false, "restart the web dev server instead")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint reload [--wait] [--timeout 60s] [--web] [-C dir]\n\n")
+		fmt.Fprint(stderr, "Usage: flashpoint reload [component...] [--wait] [--timeout 60s] [-C dir]\n\nRebuilds and restarts the components named, or every one flashpoint rebuilds.\n\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
-		return exitUsage
+	names, code, done := words(fs, args)
+	if done {
+		return code
 	}
 	root, err := config.FindRoot(*dir)
 	if err != nil {
 		return fail(stderr, exitNotRunning, err)
 	}
-	path := "/reload"
-	if *web {
-		path = "/restart-web"
-	}
-	res, err := runner.Request(root, path, *wait, *timeout)
+	res, err := runner.Reload(root, names, *wait, *timeout)
 	switch {
 	case errors.Is(err, runner.ErrNotRunning):
 		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
 	case errors.Is(err, runner.ErrTimeout):
-		return fail(stderr, exitTimeout, fmt.Errorf("%w after %s", err, *timeout))
+		return fail(stderr, exitTimeout, err)
 	case err != nil:
 		return fail(stderr, exitError, err)
 	}
@@ -267,7 +175,11 @@ func reload(args []string, stdout, stderr io.Writer) int {
 		for _, l := range res.Errors {
 			fmt.Fprintln(stderr, l)
 		}
-		return fail(stderr, exitError, fmt.Errorf("%s: %s", strings.ReplaceAll(res.State, "_", " "), res.Detail))
+		code := exitError
+		if res.State == "unknown" {
+			code = exitUsage
+		}
+		return fail(stderr, code, errors.New(res.Detail))
 	}
 	if res.Detail != "" {
 		fmt.Fprintln(stdout, res.Detail)
@@ -277,46 +189,36 @@ func reload(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// logs prints the tail of one stream from the running instance.
+// logs prints the tail of one log, or follows it.
 func logs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flashpoint logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("C", ".", "the project, as for flashpoint")
+	dir := fs.String("C", ".", "the project")
 	n := fs.Int("n", 100, "lines to print; 0 prints all that are kept")
 	since := fs.Bool("since-build", false, "only lines since the last build started")
-	all := fs.Bool("all", false, "every worktree the daemon runs, labelled (needs flashpoint up)")
-	follow := fs.Bool("f", false, "keep printing new lines (needs flashpoint up)")
+	all := fs.Bool("all", false, "every worktree's, labelled")
+	follow := fs.Bool("f", false, "keep printing new lines")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint logs api|web|flashpoint|all [-n 100] [--since-build] [-C dir]\n       flashpoint logs <compose service> [-n 100] [--since-build] [-f]\n       flashpoint logs [api|web|flashpoint|all] [--all] [-f] [-n 100]\n\nall is the API, the web server and flashpoint; each compose service has a log of its own.\n\n")
+		fmt.Fprint(stderr, "Usage: flashpoint logs <name> [-n 100] [--since-build] [-f] [-C dir]\n       flashpoint logs [name] --all [-n 100] [-f]\n\n"+
+			"The name is a component's or a container's; or flashpoint, for what flashpoint did; or all,\nfor those and every component. flashpoint status lists the names.\n\n")
 		fs.PrintDefaults()
 	}
-	// The stream may come before or after the flags.
-	var stream string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		stream, args = args[0], args[1:]
+	names, code, done := words(fs, args)
+	if done {
+		return code
 	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
-		return exitUsage
+	if len(names) > 1 {
+		return fail(stderr, exitUsage, errors.New("one log at a time; all has every component's"))
 	}
-	if stream == "" && fs.NArg() > 0 {
-		stream = fs.Arg(0)
+	stream := ""
+	if len(names) == 1 {
+		stream = names[0]
 	}
-	service := stream != "" && !slices.Contains(logfile.Streams, stream)
-	if *all && service {
-		return fail(stderr, exitUsage, fmt.Errorf("--all shows api, web, flashpoint or all, not %s", stream))
-	}
-	if *all || *follow && !service {
+	if *all {
 		if *since {
-			return fail(stderr, exitUsage, errors.New("--since-build does not combine with --all or -f"))
+			return fail(stderr, exitUsage, errors.New("--since-build does not combine with --all"))
 		}
-		n := *n
-		if n == 0 {
-			n = -1
-		}
-		return followLogs(stream, *dir, *all, *follow, n, stdout, stderr)
+		return followLogs(stream, *n, *follow, stdout, stderr)
 	}
 	if stream == "" {
 		fs.Usage()

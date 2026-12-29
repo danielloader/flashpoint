@@ -5,36 +5,34 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/event"
 )
 
 // PortError is a port something else already holds. flashpoint never kills
-// the holder: it might be another checkout's dev stack.
+// the holder.
 type PortError struct {
-	Name   string
+	For    string // what wanted it
 	Port   int
-	Holder string // "node (pid 4242)", when the kernel says
+	Holder string // "nginx (pid 4242)", when the kernel says
 	Err    error
 }
 
 func (e *PortError) Error() string {
-	flag := "--api-port"
-	if e.Name == "web" {
-		flag = "--web-port"
-	}
-	by := ""
+	by := "something"
 	if e.Holder != "" {
-		by = " by " + e.Holder
+		by = e.Holder
 	}
-	return fmt.Sprintf("%s port %d is already in use%s\n  stop it, or move your app to another port and pass that with %s", e.Name, e.Port, by, flag)
+	return fmt.Sprintf("%s needs port %d, which %s holds; stop that first", e.For, e.Port, by)
 }
 
-// checkFree fails with a PortError if anything answers on port or holds it.
-func checkFree(name string, port int) error {
+// CheckFree fails with a PortError if anything answers on port or holds it.
+func CheckFree(what string, port int) error {
 	if err := inUse(port); err != nil {
-		return &PortError{Name: name, Port: port, Holder: holder(port), Err: err}
+		return &PortError{For: what, Port: port, Holder: holder(port), Err: err}
 	}
 	return nil
 }
@@ -56,25 +54,31 @@ func inUse(port int) error {
 		}
 	}
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	if errors.Is(err, syscall.EACCES) {
+		// Linux keeps ports under 1024 from ordinary programs. Nothing
+		// answered, and Docker, which will bind it, may.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	return ln.Close()
 }
 
-// captureToggled logs each switch, so the API log shows when capture ran,
-// and puts it in the status, so ls, status and the dashboard show it. then
+// captureToggled logs each switch, so the log shows when capture ran, and
+// puts it in the status, so ls, status and the dashboard show it. then
 // returns once the gateway acts on it.
-func captureToggled(log *logger, then func(bool)) func(bool) {
-	return func(on bool) {
-		state := event.HTTPOff
-		if on {
-			state = event.HTTPOn
-		}
+func captureToggled(log *logger, then func(bool)) func([]string) {
+	return func(names []string) {
+		on := len(names) > 0
 		if then != nil {
 			then(on)
 		}
-		log.infof(event.API, "http capture %s", state)
+		state, what := event.HTTPOff, "off"
+		if on {
+			state, what = event.HTTPOn, "on for "+strings.Join(names, ", ")
+		}
+		log.infof(event.System, "http capture %s", what)
 		log.update(func(s *event.Status) { s.HTTP = state })
 	}
 }

@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
 
 // ErrNoGateway means nothing reports the worktree's requests.
-var ErrNoGateway = errors.New("HTTP capture needs the daemon's gateway: start this worktree with flashpoint up, with Docker running")
+var ErrNoGateway = errors.New("HTTP capture needs the daemon's gateway: start this worktree with flashpoint up")
 
 // Client reads a worktree's capture through its control socket; HTTP is
 // the client runner.Client returns for the worktree's root.
@@ -25,11 +26,13 @@ func (c Client) json(resp *http.Response, err error, v any) error {
 	}
 	defer resp.Body.Close()
 	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return ErrNoGateway
 	case resp.StatusCode >= 400:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		msg := strings.TrimSpace(string(b))
+		if msg == ErrNoGateway.Error() {
+			return ErrNoGateway
+		}
+		return errors.New(msg)
 	}
 	return json.NewDecoder(resp.Body).Decode(v)
 }
@@ -41,14 +44,15 @@ func (c Client) Status() (Status, error) {
 	return s, c.json(resp, err, &s)
 }
 
-// Set turns recording on or off.
-func (c Client) Set(on bool) (Status, error) {
-	state := "off"
+// Set records requests to the names, or with none to the usual ones; or
+// turns recording off.
+func (c Client) Set(on bool, names ...string) (Status, error) {
+	q := url.Values{"state": {"off"}}
 	if on {
-		state = "on"
+		q = url.Values{"state": {"on"}, "name": names}
 	}
 	var s Status
-	resp, err := c.HTTP.Post("http://flashpoint/http/capture?state="+state, "text/plain", nil)
+	resp, err := c.HTTP.Post("http://flashpoint/http/capture?"+q.Encode(), "", nil)
 	return s, c.json(resp, err, &s)
 }
 

@@ -18,9 +18,13 @@ type fakeCapture struct {
 }
 
 func (f *fakeCapture) Status() (capture.Status, error) {
-	return capture.Status{Capture: f.on, URL: "http://api.alpha.localhost:8000"}, nil
+	st := capture.Status{}
+	if f.on {
+		st.On = []string{"api"}
+	}
+	return st, nil
 }
-func (f *fakeCapture) Set(on bool) (capture.Status, error) {
+func (f *fakeCapture) Set(on bool, _ ...string) (capture.Status, error) {
 	f.on = on
 	f.sets = append(f.sets, on)
 	return f.Status()
@@ -35,7 +39,7 @@ func httpDash(t *testing.T, f *fakeCapture) *dashModel {
 	d.capture = func(string) (capturer, error) { return f, nil }
 	d.Update(dashListMsg{list: []daemon.Info{{Name: "feat-auth", Root: "/src/feat-auth"}}})
 	dashPress(d, "enter") // feat-auth's logs
-	_, cmd := d.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
+	_, cmd := d.Update(tea.KeyPressMsg{Code: 'H', Text: "H"})
 	_, next := d.Update(cmd()) // opened; the next batch is pending
 	if d.view != viewHTTP || d.http == nil {
 		t.Fatalf("not in the HTTP tab: view %d", d.view)
@@ -55,7 +59,7 @@ func feed(d *dashModel, f *fakeCapture, ex ...capture.Exchange) {
 func TestDashHTTPTabShowsLiveExchanges(t *testing.T) {
 	f := &fakeCapture{ch: make(chan capture.Exchange, 8)}
 	d := httpDash(t, f)
-	if s := dashScreen(d); !strings.Contains(s, "capture off") || !strings.Contains(s, "Nothing recorded yet") || !strings.Contains(s, "http://api.alpha.localhost:8000") {
+	if s := dashScreen(d); !strings.Contains(s, "capture off") || !strings.Contains(s, "Nothing recorded yet") {
 		t.Fatalf("empty tab:\n%s", s)
 	}
 	feed(d, f,
@@ -88,7 +92,7 @@ func TestDashHTTPTabTogglesCapture(t *testing.T) {
 	d := httpDash(t, f)
 	_, cmd := d.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	d.Update(cmd())
-	if len(f.sets) != 1 || !f.sets[0] || !strings.Contains(dashScreen(d), "● capture on") {
+	if len(f.sets) != 1 || !f.sets[0] || !strings.Contains(dashScreen(d), "● capture on for api") {
 		t.Fatalf("sets %v:\n%s", f.sets, dashScreen(d))
 	}
 }
@@ -97,13 +101,13 @@ func TestDashHTTPTabWithoutAGateway(t *testing.T) {
 	d, _, _ := testDash()
 	d.capture = func(string) (capturer, error) { return nil, capture.ErrNoGateway }
 	dashPress(d, "enter")
-	_, cmd := d.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
+	_, cmd := d.Update(tea.KeyPressMsg{Code: 'H', Text: "H"})
 	d.Update(cmd())
 	if s := dashScreen(d); !strings.Contains(s, "flashpoint up") {
 		t.Fatalf("no gateway:\n%s", s)
 	}
-	// 1 goes back to the logs; esc from the tab goes to the overview.
-	dashPress(d, "1")
+	// H goes back to the logs; esc goes to the overview.
+	dashPress(d, "H")
 	if d.view != viewWorktree || d.http != nil {
 		t.Fatalf("view %d, http %v", d.view, d.http)
 	}

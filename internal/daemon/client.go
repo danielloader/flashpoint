@@ -164,14 +164,11 @@ func (c *Client) Get(name string) (Info, error) {
 	return in, c.do("GET", "/worktrees/"+url.PathEscape(name), nil, &in)
 }
 
-// Reload rebuilds a worktree's API.
-func (c *Client) Reload(name string) error {
-	return c.do("POST", "/worktrees/"+url.PathEscape(name)+"/reload", nil, nil)
-}
-
-// RestartWeb restarts a worktree's web dev server.
-func (c *Client) RestartWeb(name string) error {
-	return c.do("POST", "/worktrees/"+url.PathEscape(name)+"/restart-web", nil, nil)
+// Reload rebuilds the named components of a worktree, or without names
+// every one flashpoint rebuilds.
+func (c *Client) Reload(name string, components ...string) error {
+	q := url.Values{"component": components}
+	return c.do("POST", "/worktrees/"+url.PathEscape(name)+"/reload?"+q.Encode(), nil, nil)
 }
 
 // Shutdown stops the daemon and every stack it runs.

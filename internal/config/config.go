@@ -1,6 +1,6 @@
 // Package config reads flashpoint.toml. flashpoint detects nothing: the file
-// says how to build and run the API, how to start the web dev server, which
-// files to watch and which ports to expect.
+// names the project's components and says how to build and run each one and
+// which files to watch.
 package config
 
 import (
@@ -9,10 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,171 +35,63 @@ var nonName = regexp.MustCompile(`[^a-z0-9]+`)
 // FileName is the config file at the project root.
 const FileName = "flashpoint.toml"
 
-// File is flashpoint.toml. [api] is required; [web] is optional.
+// File is flashpoint.toml: a few reserved keys, and a table for each
+// component under its own name.
 type File struct {
-	API   API   `toml:"api"`
-	Web   Web   `toml:"web"`
-	Watch Watch `toml:"watch"`
-	Logs  Logs  `toml:"logs"`
-	// Ports names more ports the stack uses, such as a database's: each a
-	// number or "auto", exported as $FLASHPOINT_PORT_<NAME>.
-	Ports map[string]any `toml:"ports"`
-	// Compose are docker compose stacks to run beside the API.
-	Compose []Compose `toml:"compose"`
+	// Compose is the project's docker compose files, relative to the root.
+	Compose []string
+	// EnvFiles are dotenv files, relative to the root, read in order with
+	// the last value winning; a missing one is skipped. They win over Env
+	// and every component's own env, so a developer can override either.
+	EnvFiles []string
+	// Env is given to every component and to compose.
+	Env map[string]string
 	// Test is what `flashpoint test` runs.
-	Test Test `toml:"test"`
-	// EnvFiles are dotenv files, relative to the project root, read in
-	// order with the last value winning, e.g. [".env", ".env.local",
-	// ".env.worktree"]. A missing file is skipped. Every process of the
-	// stack gets them: the build, the API, the web server and compose.
-	EnvFiles []string `toml:"env_files"`
-	// HTTP tunes the HTTP capture.
-	HTTP HTTP `toml:"http"`
+	Test Test
+	// Components are in the order the file has them.
+	Components []Component
 }
 
-// HTTP tunes the HTTP capture, which records the requests that reach the API
-// through the daemon's gateway.
-type HTTP struct {
-	// Capture is whether capture starts on; `flashpoint http on|off`
-	// switches it at runtime.
-	Capture bool `toml:"capture"`
-	// MaxBody caps each recorded body; the rest is cut and marked. Default
-	// 64KB.
-	MaxBody Size `toml:"max_body"`
-	// RedactHeaders are masked in addition to Authorization, Cookie,
-	// Set-Cookie and Proxy-Authorization.
-	RedactHeaders []string `toml:"redact_headers"`
-	// RedactFields are JSON body fields, form fields and query parameters
-	// whose values are masked, e.g. ["password", "token"].
-	RedactFields []string `toml:"redact_fields"`
-}
-
-// Test configures `flashpoint test`, which runs the tests only while it
-// holds one of the daemon's test slots, so the machine runs only so many
-// container-heavy suites at once.
-type Test struct {
-	// Command runs the tests under sh -c in the project root, while holding
-	// a slot.
-	Command string `toml:"command"`
-	// Prepare runs first, before queueing, without a slot: compiling, say,
-	// so the slot is spent on the tests alone. Optional.
-	Prepare string `toml:"prepare"`
-	// Env is added to the caller's environment, expanded like api.env.
-	Env map[string]string `toml:"env"`
-}
-
-// Compose is one docker compose stack that belongs to this worktree alone.
-// flashpoint starts it with the API (which waits until its services are
-// healthy) and stops it when the stack stops; its volumes stay until
-// `flashpoint down --purge`.
-type Compose struct {
-	// Files are compose files, relative to the project root. Required.
-	Files []string `toml:"files"`
-	// Services limits it to these services; default all of them.
-	Services []string `toml:"services"`
-	// Project is the compose project name, which keeps one worktree's
-	// containers and volumes apart from another's. It expands ${VAR};
-	// default $FLASHPOINT_NAME, the worktree's name.
-	Project string `toml:"project"`
-	// Env is passed to compose for its own ${VAR} interpolation, expanded
-	// like api.env. The FLASHPOINT_* variables are there already.
-	Env map[string]string `toml:"env"`
-}
-
-// Logs tees each stream into a file. Paths are relative to the project root.
-type Logs struct {
-	// Dir writes api.log, web.log, flashpoint.log and all.log there.
-	Dir        string `toml:"dir"`
-	API        string `toml:"api"`
-	Web        string `toml:"web"`
-	Flashpoint string `toml:"flashpoint"`
-	All        string `toml:"all"`
-	Timestamps *bool  `toml:"timestamps"`
-	Truncate   bool   `toml:"truncate"`
-	MaxSize    Size   `toml:"max_size"`
-}
-
-// Size reads "10MB"-style strings (B, KB, MB, GB; powers of 1024).
-type Size struct{ Bytes int64 }
-
-// UnmarshalText implements encoding.TextUnmarshaler.
-func (s *Size) UnmarshalText(b []byte) error {
-	n, err := ParseSize(string(b))
-	s.Bytes = n
-	return err
-}
-
-// ParseSize parses "10MB", "512KB", "1GB" or a plain byte count.
-func ParseSize(v string) (int64, error) {
-	t := strings.ToUpper(strings.TrimSpace(v))
-	mult := int64(1)
-	for _, u := range []struct {
-		suffix string
-		mult   int64
-	}{{"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10}, {"B", 1}} {
-		if strings.HasSuffix(t, u.suffix) {
-			t, mult = strings.TrimSpace(strings.TrimSuffix(t, u.suffix)), u.mult
-			break
-		}
-	}
-	n, err := strconv.ParseInt(t, 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("size %q: use e.g. 10MB", v)
-	}
-	return n * mult, nil
-}
-
-// API configures the backend server.
-type API struct {
-	// Build is a shell command that builds the server, e.g.
-	// "go build -o $OUT ./cmd/server". It runs under sh -c in the project
-	// root with $OUT set to a path flashpoint chooses. Empty: no build step,
-	// so a change only restarts Run.
+// Component is one part of the project: something to build, to run, or
+// both.
+type Component struct {
+	Name string `toml:"-"`
+	// Dir is where Build and Run run, relative to the root; default ".".
+	Dir string `toml:"dir"`
+	// Build is a shell command. A failed one leaves what runs alone.
 	Build string `toml:"build"`
-	// Run is the shell command that starts the server, e.g. "$OUT -v". It
-	// runs under sh -c with $OUT set to the last good build. Required.
+	// Run is the shell command that starts it, listening on $PORT.
 	Run string `toml:"run"`
-	// Watch are the globs, relative to the project root, whose changes
-	// rebuild and restart the server, e.g. ["**/*.go", "go.mod"]. Required
-	// while file watching is on.
+	// Watch are the globs, relative to the root, whose changes build and
+	// restart it, e.g. ["**/*.go", "go.mod"]. Without any, only a reload
+	// does: right for a dev server that reloads itself.
 	Watch []string `toml:"watch"`
-	// Port is the port your server listens on: a number, or "auto" for a
-	// free port that flashpoint picks and exports as $FLASHPOINT_API_PORT
-	// for the config to pass on. flashpoint never sets the app's port
-	// itself. Required.
-	Port any               `toml:"port"`
-	Env  map[string]string `toml:"env"`
-	// ReadyTimeout is how long a new server may take to accept on Port
-	// before flashpoint says it is not listening there.
+	// Exclude are globs that never count, besides DefaultExclude.
+	Exclude []string `toml:"exclude"`
+	// Env is given to this component alone, and wins over the shared one.
+	Env map[string]string `toml:"env"`
+	// Address = false says it listens on nothing, such as a queue worker,
+	// so it has no hostname and is ready as soon as it runs.
+	Address *bool `toml:"address"`
+	// ReadyTimeout is how long a start may take to accept on $PORT before
+	// flashpoint says it is not listening; default 60s.
 	ReadyTimeout Duration `toml:"ready_timeout"`
 	StopSignal   string   `toml:"stop_signal"`
 	StopTimeout  Duration `toml:"stop_timeout"`
 }
 
-// Web configures the front end's dev server. Without a [web] table there is
-// none.
-type Web struct {
-	Enabled *bool `toml:"enabled"`
-	// Dir is where Command runs, relative to the project root; default ".".
-	Dir string `toml:"dir"`
-	// Command starts the dev server, e.g. "pnpm run dev". It runs under
-	// sh -c. Required.
-	Command string `toml:"command"`
-	// Port is the port your dev server listens on: a number, or "auto"
-	// ($FLASHPOINT_WEB_PORT). Required.
-	Port any               `toml:"port"`
-	Env  map[string]string `toml:"env"`
+// Test is what `flashpoint test` runs, while it holds one of the daemon's
+// test slots, so the machine runs only so many container-heavy suites.
+type Test struct {
+	// Build runs first, before queueing, without a slot: compiling, say.
+	Build string `toml:"build"`
+	Run   string `toml:"run"`
+	// Env is added to the caller's environment.
+	Env map[string]string `toml:"env"`
 }
 
-// Watch tunes file watching; api.watch says what to watch.
-type Watch struct {
-	// Enabled = false turns file watching off: rebuilds happen only on
-	// SIGUSR1 or `flashpoint reload`.
-	Enabled *bool `toml:"enabled"`
-	// Exclude are globs never to rebuild for, even when api.watch matches.
-	Exclude  []string `toml:"exclude"`
-	Debounce Duration `toml:"debounce"`
-}
+// DefaultExclude are the globs no component is rebuilt for.
+var DefaultExclude = []string{"**/*_test.go", "**/testdata/**"}
 
 // Duration reads "150ms"-style strings.
 type Duration struct{ time.Duration }
@@ -213,22 +106,37 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// componentName is a component's name: a hostname label.
+var componentName = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
+
+// notComponents are names a component cannot have, and why. Some were
+// tables before the config was a list of components.
+var notComponents = map[string]string{
+	"ports":      "list no ports: each component is given one in $PORT, and is reached by its name",
+	"http":       "remove it: flashpoint http on needs no configuration",
+	"watch":      "give each component its own watch and exclude",
+	"logs":       "remove it: flashpoint logs <component> has them",
+	"flashpoint": "it is the name of flashpoint's own log",
+	"all":        "it is the name of the log of everything",
+}
+
+// oldKeys are a component's keys from before, with what to write instead.
+var oldKeys = map[string]string{
+	"port":        `flashpoint gives it a port in $PORT, and reaches it by its name`,
+	"command":     `it is called run now`,
+	"main":        `build it with build, e.g. build = "go build -o bin/server ./cmd/server", and set run = "bin/server"`,
+	"build_flags": `put the flags in build`,
+	"args":        `put the arguments in run`,
+	"env_file":    `use env_files at the top of the file, which every component gets`,
+	"enabled":     `remove the component instead`,
+}
+
 // Parse decodes a flashpoint.toml, rejecting unknown keys so a typo is not
 // silently ignored.
 func Parse(b []byte) (File, error) {
 	var f File
-	dec := toml.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		var sm *toml.StrictMissingError
-		if errors.As(err, &sm) {
-			for _, e := range sm.Errors {
-				if hint, ok := removed[strings.Join(e.Key(), ".")]; ok {
-					return f, fmt.Errorf("%s is no longer supported: %s", strings.Join(e.Key(), "."), hint)
-				}
-			}
-			return f, fmt.Errorf("unknown key: %s", sm.String())
-		}
+	var raw map[string]any
+	if err := toml.Unmarshal(b, &raw); err != nil {
 		var de *toml.DecodeError
 		if errors.As(err, &de) {
 			row, col := de.Position()
@@ -236,19 +144,110 @@ func Parse(b []byte) (File, error) {
 		}
 		return f, err
 	}
+	for _, key := range slices.SortedFunc(maps.Keys(raw), inFileOrder(b)) {
+		v := raw[key]
+		var err error
+		switch key {
+		case "compose":
+			if _, old := v.([]map[string]any); old {
+				err = errors.New(`list the files: compose = "docker-compose.yaml"`)
+			} else if f.Compose, err = stringList(v); err != nil {
+				err = fmt.Errorf("%w; [[compose]] is now compose = \"docker-compose.yaml\"", err)
+			}
+		case "env_files":
+			f.EnvFiles, err = stringList(v)
+		case "env":
+			var t struct {
+				Env map[string]string `toml:"env"`
+			}
+			err = strict(map[string]any{"env": v}, &t)
+			f.Env = t.Env
+		case "test":
+			err = strict(v, &f.Test)
+		default:
+			if why, ok := notComponents[key]; ok {
+				return f, fmt.Errorf("[%s] cannot be a component: %s", key, why)
+			}
+			if !componentName.MatchString(key) {
+				return f, fmt.Errorf("%q: a component's name is its hostname, so it is lower-case letters, digits and dashes, starting with a letter", key)
+			}
+			if _, table := v.(map[string]any); !table {
+				return f, fmt.Errorf("unknown key %s; a component is a table, [%s], with build, run and watch", key, key)
+			}
+			c := Component{Name: key}
+			err = strict(v, &c)
+			f.Components = append(f.Components, c)
+		}
+		if err != nil {
+			return f, fmt.Errorf("%s: %w", key, err)
+		}
+	}
 	return f, nil
 }
 
-// removed are keys from before the config became explicit, with what to
-// write instead.
-var removed = map[string]string{
-	"api.main":         `build it with api.build, e.g. api.build = "go build -o $OUT ./cmd/server", and set api.run = "$OUT"`,
-	"api.build_flags":  `put the flags in api.build, e.g. "go build -tags=dev -o $OUT ./cmd/server"`,
-	"api.args":         `put the arguments in api.run, e.g. "$OUT -v"`,
-	"watch.include":    `list every pattern that should rebuild the API in api.watch`,
-	"http.proxy":       `the daemon's gateway captures every worktree's API; remove it, and turn capture on with flashpoint http on`,
-	"http.listen_port": `remove it; the app listens on $FLASHPOINT_API_PORT`,
-	"api.env_file":     `use env_files at the top level, which every process of the stack gets: env_files = [".env", ".env.local", ".env.worktree"]`,
+// inFileOrder sorts top-level keys by where the file first has them.
+func inFileOrder(b []byte) func(x, y string) int {
+	at := map[string]int{}
+	for i, line := range strings.Split(string(b), "\n") {
+		key, _, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(line), "[ \""), "]")
+		words := strings.FieldsFunc(key, func(r rune) bool { return strings.ContainsRune(".= \"", r) })
+		if len(words) == 0 {
+			continue
+		}
+		key = words[0]
+		if _, seen := at[key]; !seen {
+			at[key] = i
+		}
+	}
+	return func(x, y string) int {
+		if at[x] != at[y] {
+			return at[x] - at[y]
+		}
+		return strings.Compare(x, y)
+	}
+}
+
+// strict decodes one table into v and refuses keys v does not have.
+func strict(table, v any) error {
+	b, err := toml.Marshal(table)
+	if err != nil {
+		return err
+	}
+	dec := toml.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	err = dec.Decode(v)
+	var sm *toml.StrictMissingError
+	if errors.As(err, &sm) {
+		key := strings.Join(sm.Errors[0].Key(), ".")
+		if hint, ok := oldKeys[key]; ok {
+			return fmt.Errorf("%s is no longer supported: %s", key, hint)
+		}
+		return fmt.Errorf("unknown key %s", key)
+	}
+	var de *toml.DecodeError
+	if errors.As(err, &de) {
+		return fmt.Errorf("%s: %s", strings.Join(de.Key(), "."), strings.TrimPrefix(de.Error(), "toml: "))
+	}
+	return err
+}
+
+// stringList reads a string, or a list of them.
+func stringList(v any) ([]string, error) {
+	switch v := v.(type) {
+	case string:
+		return []string{v}, nil
+	case []any:
+		var out []string
+		for _, e := range v {
+			s, ok := e.(string)
+			if !ok {
+				return nil, errors.New("want a string, or a list of strings")
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	}
+	return nil, errors.New("want a string, or a list of strings")
 }
 
 // ErrNoConfig means no flashpoint.toml was found.

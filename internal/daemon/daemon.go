@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/capture"
@@ -70,8 +71,8 @@ type Options struct {
 	// Tests is how many `flashpoint test` runs may run at once across all
 	// worktrees; the rest queue.
 	Tests int
-	// RouterPort is where the gateway answers on loopback
-	// (<name>.localhost:<port>); 0 runs none. PostgresPort is the port
+	// RouterPort is where the gateway answers on loopback; 0 runs none, and
+	// worktrees have only their localhost ports. PostgresPort is the port
 	// every worktree's Postgres shares there.
 	RouterPort   int
 	PostgresPort int
@@ -100,11 +101,14 @@ type Daemon struct {
 	hub   *hub
 	slots chan struct{}
 	tests *testQueue
-	// gw is the gateway, nil without one. ready closes once that is known
-	// and the worktrees of the last run are back: a client's Up that came
+	// gw is the gateway, nil without one; gwErr says why. ready closes once
+	// that is known and the worktrees of the last run are back: a client's Up that came
 	// between would be replaced by its own older registration.
-	gw    *gateway
+	gw    atomic.Pointer[gateway]
+	gwErr error
 	ready chan struct{}
+
+	gwMu sync.Mutex // guards gwErr, and is held while the gateway opens
 
 	mu   sync.Mutex
 	wts  map[string]*worktree // by name
@@ -122,7 +126,7 @@ type worktree struct {
 	plan    *config.Plan
 	rec     *capture.Recorder // nil without a gateway
 	lockDir string            // git's directory for the worktree, while flashpoint locks it
-	ctl     chan runner.Control
+	reload  chan []string
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
@@ -143,20 +147,11 @@ type UpRequest struct {
 
 // Info describes one registered worktree.
 type Info struct {
-	Name    string `json:"name"`
-	Root    string `json:"root"`
-	APIPort int    `json:"apiPort"`
-	WebPort int    `json:"webPort,omitempty"`
-	// Ports are the named ports from [ports].
-	Ports map[string]int `json:"ports,omitempty"`
-	// URLs are the [ports] entries' and the HTTP compose services', by
-	// name; Addrs are the other compose services', as host:port. Local is
-	// each compose service's own port, for a program that cannot resolve a
-	// *.localhost name.
-	URLs   map[string]string `json:"urls,omitempty"`
-	Addrs  map[string]string `json:"addrs,omitempty"`
-	Local  map[string]string `json:"local,omitempty"`
-	Status runner.StatusDoc  `json:"status"`
+	Name string `json:"name"`
+	Root string `json:"root"`
+	// URL is its own page, with links to everything in it.
+	URL    string           `json:"url,omitempty"`
+	Status runner.StatusDoc `json:"status"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -193,16 +188,13 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	defer stop()
 	srv := &http.Server{Handler: d.handler(stop), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
-	// The gateway first: worktrees brought back take their URLs from it.
-	if d.opts.RouterPort > 0 {
-		if gw, err := d.openGateway(ctx); err != nil {
-			d.logf("no gateway: %v; worktrees get localhost ports", err)
-		} else {
-			d.gw = gw
-			defer gw.close()
-			d.logf("gateway on http://localhost:%d (<name>.localhost:%d for each worktree), Postgres on :%d", gw.ports.Web, gw.ports.Web, gw.ports.Postgres)
+	// The gateway first: worktrees brought back take their names from it.
+	d.gatewayUp(ctx)
+	defer func() {
+		if gw := d.gw.Load(); gw != nil {
+			gw.close()
 		}
-	}
+	}()
 	go func() {
 		defer close(d.ready)
 		d.restore()
@@ -286,8 +278,8 @@ func (d *Daemon) save() {
 	os.Rename(tmp, d.registryPath())
 }
 
-// UpError is a failure to bring a worktree up; Code is "config", "name" or
-// "port".
+// UpError is a failure to bring a worktree up; Code is "config", "name",
+// "port" or "gateway".
 type UpError struct {
 	Code string
 	Err  error
@@ -304,10 +296,42 @@ func nameFor(root string) string { return config.Name(root) }
 // restarts with it.
 func (d *Daemon) Up(r UpRequest) (Info, error) {
 	<-d.ready
+	// What was in the gateway's way, such as Docker not running, may have
+	// gone since.
+	d.gatewayUp(context.Background())
 	return d.up(r)
 }
 
+// gatewayUp starts the gateway, unless it runs or none is wanted.
+func (d *Daemon) gatewayUp(ctx context.Context) {
+	d.gwMu.Lock()
+	defer d.gwMu.Unlock()
+	if d.opts.RouterPort == 0 || d.gw.Load() != nil {
+		return
+	}
+	gw, err := d.openGateway(ctx)
+	d.gwErr = err
+	if err != nil {
+		d.logf("no gateway: %v", err)
+		return
+	}
+	d.gw.Store(gw)
+	d.logf("gateway on %s, Postgres on :%d", gw.ports.URL("localhost"), gw.ports.Postgres)
+}
+
 func (d *Daemon) up(r UpRequest) (Info, error) {
+	// Every address goes through the gateway: a stack without it would
+	// come up with nothing able to find anything.
+	d.gwMu.Lock()
+	err := d.gwErr
+	d.gwMu.Unlock()
+	if err != nil {
+		var pe *runner.PortError
+		if errors.As(err, &pe) {
+			return Info{}, &UpError{"port", err}
+		}
+		return Info{}, &UpError{"gateway", fmt.Errorf("the gateway that gives every worktree its addresses did not start: %w\n  (flashpoint daemon --port 0 runs without one, on localhost ports only)", err)}
+	}
 	// Only what passes to a stack is kept, so the registry holds no
 	// secret from an agent's shell (older clients sent everything).
 	r.Env = config.Passthrough(r.Env)
@@ -369,7 +393,7 @@ func (d *Daemon) up(r UpRequest) (Info, error) {
 	d.kept = slices.DeleteFunc(d.kept, func(k UpRequest) bool { return k.Root == root })
 	d.lock(w)
 	d.mu.Unlock()
-	d.logf("up %s (%s) api :%d", name, root, w.plan.APIPort)
+	d.logf("up %s (%s)", name, root)
 	d.save()
 	return d.Info(name)
 }
@@ -380,48 +404,33 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
-	plan, err := config.Resolve(root, f, config.Overrides{Allocate: func(key string) (int, error) { return d.allocate(name, key, prefer) }})
+	allocate := func(key string) (int, error) { return d.allocate(name, key, prefer) }
+	plan, err := config.Resolve(root, f, allocate)
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
 	opts := runner.Options{Name: name, Env: env, Gateway: d.gateway()}
-	err = runner.Prepare(context.Background(), plan, opts, func(key string) (int, error) { return d.allocate(name, key, prefer) })
-	if err != nil {
+	if err := runner.Prepare(context.Background(), plan, opts, allocate); err != nil {
 		return nil, &UpError{"config", err}
-	}
-	ports := []int{plan.APIPort}
-	if plan.Web != nil {
-		ports = append(ports, plan.Web.Port)
-	}
-	for _, p := range plan.Ports {
-		ports = append(ports, p)
-	}
-	for _, p := range ports {
-		if other, ok := d.held[p]; ok && other != name {
-			return nil, &UpError{"port", fmt.Errorf("port %d is already used by the worktree %s", p, other)}
-		}
-		d.held[p] = name
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &worktree{Name: name, Root: root, Env: env, plan: plan, ctl: make(chan runner.Control, 4), cancel: cancel, done: make(chan struct{})}
+	w := &worktree{Name: name, Root: root, Env: env, plan: plan, reload: make(chan []string, 4), cancel: cancel, done: make(chan struct{})}
 	started := make(chan struct{})
 	errc := make(chan error, 1)
-	opts.Color, opts.NoSignals, opts.BuildGate = true, true, d.gate
+	opts.Reload, opts.BuildGate = w.reload, d.gate
 	opts.OnStart = func() { close(started) }
-	if d.gw != nil {
+	if gw := d.gw.Load(); gw != nil {
+		names, usual := recordable(plan)
 		w.rec = capture.New(capture.Options{
-			Capture:       plan.HTTP.Capture,
-			MaxBody:       plan.HTTP.MaxBody,
-			RedactHeaders: plan.HTTP.RedactHeaders,
-			RedactFields:  plan.HTTP.RedactFields,
-			File:          filepath.Join(root, runner.StateDirName, "logs", "http.jsonl"),
-			FileMaxSize:   plan.Logs.MaxSize,
-			Warn:          func(err error) { d.logf("%s: %v; carrying on without it", name, err) },
+			Names: names, Default: usual,
+			File:        filepath.Join(root, runner.StateDirName, "logs", "http.jsonl"),
+			FileMaxSize: 10 << 20,
+			Warn:        func(err error) { d.logf("%s: %v; carrying on without it", name, err) },
 		})
 		opts.Recorder = w.rec
 		opts.Captured = func(bool) {
-			if err := d.gw.settle(ctx); err != nil {
+			if err := gw.settle(ctx); err != nil {
 				d.logf("%s: %v", name, err)
 			}
 		}
@@ -430,12 +439,12 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 			// are its routes served.
 			d.mu.Lock()
 			d.mu.Unlock() //nolint:staticcheck // waiting, not guarding
-			return d.gw.settle(ctx)
+			return gw.settle(ctx)
 		}
 	}
 	go func() {
 		defer close(w.done)
-		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), w.ctl, opts)
+		errc <- runner.Run(ctx, plan, d.hub.sinkFor(name), opts)
 	}()
 	select {
 	case <-started:
@@ -451,12 +460,36 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	}
 }
 
+// recordable is what HTTP capture can record, and what it does when told
+// nothing more: the components flashpoint rebuilds, which are the ones being
+// worked on, rather than every file a dev server sends.
+func recordable(plan *config.Plan) (names, usual []string) {
+	for _, c := range plan.Components {
+		if c.Port == 0 {
+			continue
+		}
+		names = append(names, c.Name)
+		if c.Rebuilt() {
+			usual = append(usual, c.Name)
+		}
+	}
+	if len(usual) == 0 {
+		usual = slices.Clone(names)
+	}
+	for _, s := range plan.Services() {
+		if s.Kind == config.HTTPPort {
+			names = append(names, s.Label())
+		}
+	}
+	return names, usual
+}
+
 // gateway is the gateway's ports, or none.
 func (d *Daemon) gateway() config.Gateway {
-	if d.gw == nil {
-		return config.Gateway{}
+	if gw := d.gw.Load(); gw != nil {
+		return gw.ports
 	}
-	return d.gw.ports
+	return config.Gateway{}
 }
 
 // allocate gives key the port it had last time (prefer[key]) if that is
@@ -571,22 +604,9 @@ func (d *Daemon) Info(name string) (Info, error) {
 	d.hub.mu.Lock()
 	st := d.hub.status[name]
 	d.hub.mu.Unlock()
-	in := Info{Name: name, Root: w.Root, APIPort: w.plan.APIPort, Ports: w.plan.Ports, Status: runner.StatusOf(st)}
-	if w.plan.Web != nil {
-		in.WebPort = w.plan.Web.Port
-	}
-	g := d.gateway()
-	in.URLs, in.Addrs = w.plan.URLs(name, g).Ports, map[string]string{}
-	in.Local = map[string]string{}
-	for _, s := range w.plan.Services {
-		in.Local[s.Label()] = s.Addr()
-		switch addr := s.Shown(name, g); {
-		case addr == "":
-		case s.Kind == config.HTTPPort:
-			in.URLs[s.Label()] = "http://" + addr
-		default:
-			in.Addrs[s.Label()] = addr
-		}
+	in := Info{Name: name, Root: w.Root, Status: runner.StatusOf(st)}
+	if g := d.gateway(); g.On() {
+		in.URL = g.URL(name + ".localhost")
 	}
 	return in, nil
 }
@@ -609,7 +629,9 @@ func (d *Daemon) List() []Info {
 	return out
 }
 
-func (d *Daemon) control(name string, c runner.Control) error {
+// Reload rebuilds the named components of a worktree, or every one that
+// flashpoint rebuilds.
+func (d *Daemon) Reload(name string, components []string) error {
 	d.mu.Lock()
 	w := d.wts[name]
 	d.mu.Unlock()
@@ -617,7 +639,7 @@ func (d *Daemon) control(name string, c runner.Control) error {
 		return fmt.Errorf("no worktree named %s", name)
 	}
 	select {
-	case w.ctl <- c:
+	case w.reload <- components:
 	default:
 	}
 	return nil
@@ -644,6 +666,8 @@ func (d *Daemon) handler(stop func()) http.Handler {
 			fail(w, http.StatusConflict, ue.Code, err)
 		case errors.As(err, &ue) && ue.Code == "name":
 			fail(w, http.StatusConflict, ue.Code, err)
+		case errors.As(err, &ue) && ue.Code == "gateway":
+			fail(w, http.StatusServiceUnavailable, ue.Code, err)
 		case err != nil:
 			fail(w, http.StatusUnprocessableEntity, "config", err)
 		default:
@@ -666,15 +690,13 @@ func (d *Daemon) handler(stop func()) http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	for path, c := range map[string]runner.Control{"reload": runner.Rebuild, "restart-web": runner.RestartWeb} {
-		mux.HandleFunc("POST /worktrees/{name}/"+path, func(w http.ResponseWriter, r *http.Request) {
-			if err := d.control(r.PathValue("name"), c); err != nil {
-				fail(w, http.StatusNotFound, "name", err)
-				return
-			}
-			w.WriteHeader(http.StatusAccepted)
-		})
-	}
+	mux.HandleFunc("POST /worktrees/{name}/reload", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.Reload(r.PathValue("name"), r.URL.Query()["component"]); err != nil {
+			fail(w, http.StatusNotFound, "name", err)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		n := 200

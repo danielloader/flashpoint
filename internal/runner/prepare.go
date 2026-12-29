@@ -66,71 +66,59 @@ func portKind(target int, udp bool) string {
 	return config.HTTPPort
 }
 
-// Prepare reads the plan's compose stacks and works out how each service's
-// ports are reached; call it once, before Run. allocate gives a free host
-// port that stays the worktree's own. With it (under the daemon), the ports
-// the files publish are replaced with those, so worktrees never clash.
-// Without it, the files' own ports stand.
+// Prepare reads the plan's compose files and gives each port of their
+// services one on this machine from allocate, which stays the worktree's
+// own; the ports the files publish are replaced with those, so worktrees
+// never clash. Call it once, before Run.
 func Prepare(ctx context.Context, plan *config.Plan, opts Options, allocate func(key string) (int, error)) error {
-	plan.Services = nil
-	if len(plan.Compose) == 0 {
+	if plan.Compose == nil {
 		return nil
 	}
-	env, err := projectEnv(plan, opts)
+	c := plan.Compose
+	e, err := readLayers(plan, opts)
 	if err != nil {
 		return err
 	}
-	svcs := newServices(plan, nil, env)
-	labels := map[string]string{"api": "the API"}
-	for n := range plan.Ports {
-		labels[config.RouteLabel(n)] = "ports." + n
+	svc := newServices(plan, opts.Name, e.stack(), nil)
+	m, err := svc.model(ctx)
+	if err != nil {
+		return fmt.Errorf("compose project %s: %w", svc.project, err)
 	}
-	for i := range plan.Compose {
-		st := svcs.stack[i]
-		m, err := st.model(ctx, plan.Root)
-		if err != nil {
-			return fmt.Errorf("compose project %s: %w", st.project, err)
+	if c.Services, err = m.services(); err != nil {
+		return err
+	}
+	labels := map[string]string{}
+	for _, comp := range plan.Components {
+		labels[comp.Name] = "the component [" + comp.Name + "]"
+	}
+	for i := range c.Services {
+		s := &c.Services[i]
+		if other, ok := labels[s.Label()]; ok {
+			return fmt.Errorf("the compose service %s and %s would both be %s; rename one", s.Name, other, config.Host(opts.Name, s.Label()))
 		}
-		services, err := m.services()
-		if err != nil {
-			return err
+		labels[s.Label()] = "the compose service " + s.Name
+		if s.Kind == config.PostgresPort && opts.Gateway.On() && opts.Gateway.Postgres == 0 {
+			return fmt.Errorf("the compose service %s needs the gateway's Postgres port, which something else holds; see daemon.log", s.Name)
 		}
-		for j := range services {
-			s := &services[j]
-			if other, ok := labels[s.Label()]; ok {
-				return fmt.Errorf("the compose service %s and %s would share the name %s; rename one", s.Name, other, s.Label())
-			}
-			labels[s.Label()] = "the compose service " + s.Name
-			if allocate != nil {
-				if s.Port, err = allocate(s.Key()); err != nil {
-					return fmt.Errorf("a port for the compose service %s: %w", s.Name, err)
-				}
-			}
-		}
-		plan.Services = append(plan.Services, services...)
-		plan.Compose[i].Names = slices.Sorted(maps.Keys(m.Services))
-		if allocate == nil {
-			continue
-		}
-		dir, err := stateDir(plan.Root)
-		if err != nil {
-			return err
-		}
-		c := &plan.Compose[i]
-		c.Override = filepath.Join(dir, "compose."+strconv.Itoa(i)+".yaml")
-		if err := os.WriteFile(c.Override, m.override(st.project, services), 0o600); err != nil {
-			return err
+		if s.Port, err = allocate(s.Key()); err != nil {
+			return fmt.Errorf("a port for the compose service %s: %w", s.Name, err)
 		}
 	}
-	return nil
+	c.Names = slices.Sorted(maps.Keys(m.Services))
+	dir, err := stateDir(plan.Root)
+	if err != nil {
+		return err
+	}
+	c.Override = filepath.Join(dir, "compose.yaml")
+	return os.WriteFile(c.Override, m.override(svc.project, c.Services), 0o600)
 }
 
 // model asks compose for the stack.
-func (st stack) model(ctx context.Context, root string) (*composeModel, error) {
+func (s *services) model(ctx context.Context) (*composeModel, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", append(append(slices.Clone(st.args), "config", "--format", "json"), st.names...)...)
-	cmd.Dir, cmd.Env = root, st.env
+	cmd := exec.CommandContext(ctx, "docker", append(s.args(), "config", "--format", "json")...)
+	cmd.Dir, cmd.Env = s.root, s.env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

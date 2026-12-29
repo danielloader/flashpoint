@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -56,37 +57,40 @@ func TestRelevant(t *testing.T) {
 		"/src/app/web/src/App.tsx":     false,
 	}
 	for name, want := range cases {
-		if got := relevant(opts, name); got != want {
-			t.Errorf("relevant(%s) = %v", name, got)
+		if got := Relevant(opts, name); got != want {
+			t.Errorf("Relevant(%s) = %v", name, got)
 		}
 	}
 }
 
+// On a fake clock, so a busy machine cannot stretch the burst.
 func TestDebounceCoalescesABurst(t *testing.T) {
-	in := make(chan string)
-	out := Debounce(in, 40*time.Millisecond)
-	for range 5 {
-		in <- "a.go"
-		in <- "b.go"
-		time.Sleep(10 * time.Millisecond)
-	}
-	select {
-	case b := <-out:
-		if !slices.Equal(b, []string{"a.go", "b.go"}) {
-			t.Fatalf("batch %q", b)
+	synctest.Test(t, func(t *testing.T) {
+		in := make(chan string)
+		out := Debounce(in, 40*time.Millisecond)
+		for range 5 {
+			in <- "a.go"
+			in <- "b.go"
+			time.Sleep(10 * time.Millisecond)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("no batch")
-	}
-	select {
-	case b := <-out:
-		t.Fatalf("second batch %q", b)
-	case <-time.After(80 * time.Millisecond):
-	}
-	close(in)
-	if _, ok := <-out; ok {
-		t.Fatal("out should close")
-	}
+		select {
+		case b := <-out:
+			if !slices.Equal(b, []string{"a.go", "b.go"}) {
+				t.Fatalf("batch %q", b)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no batch")
+		}
+		select {
+		case b := <-out:
+			t.Fatalf("second batch %q", b)
+		case <-time.After(80 * time.Millisecond):
+		}
+		close(in)
+		if _, ok := <-out; ok {
+			t.Fatal("out should close")
+		}
+	})
 }
 
 func TestDebounceWaitsForQuiet(t *testing.T) {

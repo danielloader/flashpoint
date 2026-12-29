@@ -88,12 +88,11 @@ type harTimings struct {
 	Receive float64 `json:"receive"`
 }
 
-// ToHAR exports exchanges as HAR. host is the API's public address, for
-// absolute URLs.
-func ToHAR(exs []Exchange, host, version string) HAR {
+// ToHAR exports exchanges as HAR.
+func ToHAR(exs []Exchange, version string) HAR {
 	h := HAR{Log: harLog{Version: "1.2", Creator: harCreator{"flashpoint", version}, Entries: []harEntry{}}}
 	for _, e := range exs {
-		u := "http://" + host + e.URL
+		u := "http://" + e.Host + e.URL
 		var query []harNV
 		if parsed, err := url.Parse(u); err == nil {
 			for _, k := range slices.Sorted(maps.Keys(parsed.Query())) {

@@ -3,27 +3,16 @@ package event
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
-// Source says which process a line is about.
-type Source int
+// Source is whose line it is: a component's name, or System.
+type Source string
 
-const (
-	API Source = iota
-	Web
-	System
-)
-
-func (s Source) String() string {
-	switch s {
-	case API:
-		return "api"
-	case Web:
-		return "web"
-	}
-	return "flashpoint"
-}
+// System is flashpoint itself.
+const System Source = "flashpoint"
 
 // Kind separates a child's own output from what flashpoint says about it.
 type Kind int
@@ -45,76 +34,91 @@ type Line struct {
 	Text   string
 }
 
-// APIState is the Go server's state.
-type APIState int
+// State is a component's state.
+type State int
 
 const (
-	APIStarting    APIState = iota
-	APIBuilding             // a build is running; the old server, if any, still serves
-	APIReady                // serving
-	APIOffline              // not running, e.g. stopped or not answering
-	APICrashed              // exited on its own
-	APIBuildFailed          // the last build failed
-	APIQueued               // a build is waiting for a free build slot
+	Starting    State = iota
+	Building          // a build is running; what ran before, if anything, still does
+	Ready             // running, or built when there is nothing to run
+	Offline           // not running, or not listening where it should
+	Crashed           // exited on its own
+	BuildFailed       // the last build failed
+	Queued            // a build is waiting for a free build slot
 )
 
-func (s APIState) String() string {
+func (s State) String() string {
 	return [...]string{"starting", "building", "ready", "offline", "crashed", "build failed", "queued"}[s]
 }
 
-// WebState is the dev server's state.
-type WebState int
+// Failed reports a state that needs someone's attention.
+func (s State) Failed() bool { return s == BuildFailed || s == Crashed || s == Offline }
 
-const (
-	WebNone WebState = iota // no web app
-	WebStarting
-	WebReady
-	WebDown
-)
-
-func (s WebState) String() string {
-	return [...]string{"none", "starting", "ready", "down"}[s]
-}
-
-// HTTPState is the HTTP capture proxy's state.
+// HTTPState is whether HTTP exchanges are recorded.
 type HTTPState int
 
 const (
-	HTTPNone HTTPState = iota // no [http] proxy
-	HTTPOff                   // the proxy forwards; nothing is recorded
-	HTTPOn                    // exchanges are recorded
+	HTTPNone HTTPState = iota // nothing can record them
+	HTTPOff
+	HTTPOn
 )
 
 func (s HTTPState) String() string { return [...]string{"none", "off", "on"}[s] }
 
-// Status is a snapshot of both processes.
-type Status struct {
-	API       APIState
-	APIDetail string // the error summary for a failed build or a crash
-	// Serving is true while some build is answering requests, which a
-	// failed build does not change.
+// Component is a snapshot of one component.
+type Component struct {
+	Name   string
+	State  State
+	Detail string // the error summary for a failed build or a crash
+	// Serving is true while some build of it runs, which a failed build
+	// does not change.
 	Serving bool
-	// Watching is false when rebuilds happen only on request.
-	Watching  bool
+	// Rebuilt is whether flashpoint builds or restarts it on a change.
+	Rebuilt   bool
 	LastBuild time.Duration
-	// Services are the stack's other addresses.
-	Services  []Service
 	LastReady time.Duration // save to serving, for the last restart
 	// ErrorSeq is the first line of the last failed build's output.
 	ErrorSeq uint64
+	// URL is where a person reaches it, and Local its own port; "" for one
+	// without an address.
+	URL   string
+	Local string
+}
 
-	Web       WebState
-	WebDetail string
-
-	// HTTP is whether the capture proxy records exchanges.
-	HTTP HTTPState
-
-	APIURL string
-	WebURL string
-
+// Status is a snapshot of a worktree's stack.
+type Status struct {
+	Components []Component
+	// Services are the compose stack's addresses.
+	Services []Service
+	HTTP     HTTPState
 	// ProbeDials counts the connections flashpoint has opened to check
 	// readiness, for GET /status; it should stay flat while idle.
 	ProbeDials int64
+}
+
+// Clone returns a copy that shares nothing with s.
+func (s Status) Clone() Status {
+	s.Components = slices.Clone(s.Components)
+	s.Services = slices.Clone(s.Services)
+	return s
+}
+
+// Overall is the state of the whole stack, and the component it is down to:
+// a failure first, then whatever is still on its way.
+func (s Status) Overall() (State, Component) {
+	if len(s.Components) == 0 {
+		return Starting, Component{}
+	}
+	rank := func(st State) int {
+		return slices.Index([]State{Ready, Queued, Building, Starting, Offline, Crashed, BuildFailed}, st)
+	}
+	worst := s.Components[0]
+	for _, c := range s.Components[1:] {
+		if rank(c.State) > rank(worst.State) {
+			worst = c
+		}
+	}
+	return worst.State, worst
 }
 
 // Sink receives events. Its methods may be called from any goroutine.
@@ -131,8 +135,7 @@ func Seconds(d time.Duration) string {
 	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
-// Service is one more server of the stack: a compose service or a [ports]
-// entry.
+// Service is one port of a compose service.
 type Service struct {
 	Name string `json:"name"`
 	// Address is where a person reaches it: a URL, or host:port.
@@ -142,3 +145,6 @@ type Service struct {
 	// Note is what it takes to use Address, if anything.
 	Note string `json:"note,omitempty"`
 }
+
+// HTTP reports whether Address is a link.
+func (s Service) HTTP() bool { return strings.HasPrefix(s.Address, "http://") }

@@ -24,7 +24,7 @@ func TestHolderNamesTheListener(t *testing.T) {
 	if got := holder(port); got != "" {
 		t.Fatalf("holder of a closed port = %q", got)
 	}
-	err = checkFree("API", port)
+	err = CheckFree("api", port)
 	if err != nil {
 		t.Fatalf("closed port: %v", err)
 	}

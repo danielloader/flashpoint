@@ -14,6 +14,13 @@ import (
 
 var tapped int
 
+// recording is a Recorder that records requests to api.
+func recording(opts Options) *Recorder {
+	r := New(opts)
+	r.SetCapture([]string{"api"})
+	return r
+}
+
 // side is one half of an exchange as Traefik's tap middleware reports it.
 type side struct {
 	headers   http.Header
@@ -30,7 +37,7 @@ func tap(t *testing.T, r *Recorder, method, url string, status int, req, resp si
 	id := fmt.Sprint("x", tapped)
 	send := func(v map[string]any) {
 		b, _ := json.Marshal(v)
-		if err := r.Tap(bytes.NewReader(b)); err != nil {
+		if err := r.Tap("api", bytes.NewReader(b)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -50,9 +57,9 @@ func only(t *testing.T, r *Recorder) Exchange {
 }
 
 func TestTapJoinsRequestAndResponse(t *testing.T) {
-	r := New(Options{Capture: true})
+	r := recording(Options{})
 	defer r.Close()
-	r.SetBuild(7)
+	r.SetBuild("api", 7)
 	req := typed("application/json", `{"name":"ada"}`)
 	req.headers["X-Forwarded-Host"], req.headers["X-Real-Ip"], req.headers["X-Req"] = []string{"h"}, []string{"i"}, []string{"yes"}
 	tap(t, r, "POST", "/api/users?x=1", 201, req, typed("application/json", `{"id":1}`))
@@ -68,25 +75,37 @@ func TestTapJoinsRequestAndResponse(t *testing.T) {
 	}
 }
 
+func TestOnlyWhatIsAskedForIsRecorded(t *testing.T) {
+	r := recording(Options{})
+	defer r.Close()
+	for _, to := range []string{"web", "api"} {
+		r.Tap(to, strings.NewReader(`{"id":"`+to+`","kind":"request","request":{"method":"GET","host":"`+to+`.a.localhost","url":"/"}}`))
+		r.Tap(to, strings.NewReader(`{"id":"`+to+`","kind":"response","response":{"status":200}}`))
+	}
+	if e := only(t, r); e.To != "api" || e.Host != "api.a.localhost" {
+		t.Errorf("%+v", e)
+	}
+}
+
 func TestTapIgnoresWhatCaptureDoesNotCover(t *testing.T) {
 	r := New(Options{})
 	defer r.Close()
 	tap(t, r, "GET", "/off", 200, side{}, side{})
-	r.SetCapture(true)
-	if err := r.Tap(strings.NewReader(`{"id":"late","kind":"response","response":{"status":200}}`)); err != nil {
+	r.SetCapture([]string{"api"})
+	if err := r.Tap("api", strings.NewReader(`{"id":"late","kind":"response","response":{"status":200}}`)); err != nil {
 		t.Fatal(err)
 	}
 	if n := r.Store().Len(); n != 0 {
 		t.Errorf("recorded %d", n)
 	}
 	for _, bad := range []string{"", "{}", `{"id":"a","kind":"other"}`, `{"id":"a","kind":"request"}`} {
-		if r.Tap(strings.NewReader(bad)) == nil {
+		if r.Tap("api", strings.NewReader(bad)) == nil {
 			t.Errorf("accepted %q", bad)
 		}
 	}
 	// Requests that never get a response are not kept forever.
 	for i := range maxPending + 50 {
-		r.Tap(strings.NewReader(fmt.Sprintf(`{"id":"p%d","kind":"request","request":{"method":"GET","url":"/"}}`, i)))
+		r.Tap("api", strings.NewReader(fmt.Sprintf(`{"id":"p%d","kind":"request","request":{"method":"GET","url":"/"}}`, i)))
 	}
 	if len(r.pending) != maxPending || len(r.order) != maxPending {
 		t.Errorf("%d pending, %d in order", len(r.pending), len(r.order))
@@ -115,7 +134,7 @@ func TestBodies(t *testing.T) {
 		"events":    {200, typed("text/event-stream", "data: 1\n\n"), Message{Body: "data: 1\n\n", Size: 9}},
 		"upgrade":   {101, side{}, Message{Omitted: "upgrade"}},
 	} {
-		r := New(Options{Capture: true})
+		r := recording(Options{})
 		tap(t, r, "GET", "/", c.status, side{}, c.in)
 		got := only(t, r).Response
 		got.Headers, got.ContentType = nil, ""
@@ -127,7 +146,7 @@ func TestBodies(t *testing.T) {
 }
 
 func TestAppDownIsRecorded(t *testing.T) {
-	r := New(Options{Capture: true})
+	r := recording(Options{})
 	defer r.Close()
 	tap(t, r, "GET", "/", 502, side{}, side{body: "Bad Gateway"})
 	if e := only(t, r); !e.Failed() || e.Error == "" {
@@ -136,17 +155,17 @@ func TestAppDownIsRecorded(t *testing.T) {
 }
 
 func TestRedaction(t *testing.T) {
-	r := New(Options{Capture: true, RedactHeaders: []string{"X-Api-Key"}, RedactFields: []string{"password", "token"}})
+	r := recording(Options{})
 	defer r.Close()
 	body := `{"user":"ada","password":"hunter2","nested":{"Token":{"a":[1,"}"]}}}`
 	req, resp := typed("application/json", body), typed("application/json", body)
-	req.headers["Authorization"], req.headers["X-Api-Key"], resp.headers["Set-Cookie"] = []string{"Bearer xyz"}, []string{"k"}, []string{"s=1"}
+	req.headers["Authorization"], req.headers["Cookie"], resp.headers["Set-Cookie"] = []string{"Bearer xyz"}, []string{"k"}, []string{"s=1"}
 	tap(t, r, "POST", "/login?token=abc&keep=1", 200, req, resp)
 	e := only(t, r)
 	if e.URL != "/login?token=%5Bredacted%5D&keep=1" {
 		t.Errorf("url %q", e.URL)
 	}
-	for _, v := range []string{e.Request.Headers.Get("Authorization"), e.Request.Headers.Get("X-Api-Key"), e.Response.Headers.Get("Set-Cookie")} {
+	for _, v := range []string{e.Request.Headers.Get("Authorization"), e.Request.Headers.Get("Cookie"), e.Response.Headers.Get("Set-Cookie")} {
 		if v != Redacted {
 			t.Errorf("header %q", v)
 		}
@@ -159,7 +178,7 @@ func TestRedaction(t *testing.T) {
 
 // With nothing configured, a sign-in leaves none of its secrets behind.
 func TestSignInIsRedactedByDefault(t *testing.T) {
-	r := New(Options{Capture: true})
+	r := recording(Options{})
 	defer r.Close()
 	loc := "http://idp/auth?client_id=app&response_type=code&state=SECRET1&nonce=SECRET2&scope=openid"
 	resp := typed("text/html", `<a href="`+loc+`">Found</a>`)
@@ -185,26 +204,25 @@ func TestSignInIsRedactedByDefault(t *testing.T) {
 }
 
 func TestRedactJSONAndForm(t *testing.T) {
-	fields := lowerSet([]string{"password", "pin"})
 	for in, want := range map[string]string{
 		`{"password": "a\"b", "x": 1}`:     `{"password": "[redacted]", "x": 1}`,
-		`[{"pin":1234},{"pin" : null}]`:    `[{"pin":"[redacted]"},{"pin" : "[redacted]"}]`,
-		`{"note":"password","b":"pin:"}`:   `{"note":"password","b":"pin:"}`,
+		`[{"otp":1234},{"otp" : null}]`:    `[{"otp":"[redacted]"},{"otp" : "[redacted]"}]`,
+		`{"note":"password","b":"otp:"}`:   `{"note":"password","b":"otp:"}`,
 		`{"a":1,"password":"cut off mid-v`: `{"a":1,"password":"[redacted]"`,
 		`{"password":{"deep":[1,2`:         `{"password":"[redacted]"`,
 	} {
-		if got := redactJSON(in, fields); got != want {
+		if got := redactJSON(in); got != want {
 			t.Errorf("redactJSON(%s)\n got %s\nwant %s", in, got, want)
 		}
 	}
-	if got := redactForm("user=ada&password=x%20y&Pin=1&flag", fields); got != "user=ada&password=%5Bredacted%5D&Pin=%5Bredacted%5D&flag" {
+	if got := redactForm("user=ada&password=x%20y&Otp=1&flag"); got != "user=ada&password=%5Bredacted%5D&Otp=%5Bredacted%5D&flag" {
 		t.Errorf("redactForm: %s", got)
 	}
 }
 
 func TestFileIsJSONLines(t *testing.T) {
 	path := t.TempDir() + "/logs/http.jsonl"
-	r := New(Options{Capture: true, File: path})
+	r := recording(Options{File: path})
 	tap(t, r, "POST", "/", 200, typed("application/json", `{"a":1}`), side{})
 	tap(t, r, "POST", "/", 200, typed("application/json", `{"a":2}`), side{})
 	r.Close()
@@ -253,5 +271,20 @@ func TestFormatEscapesTerminalControls(t *testing.T) {
 	out := Detail(down)
 	if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || !strings.Contains(out, "no response") {
 		t.Errorf("no-response detail: %q", out)
+	}
+}
+
+func TestSecretName(t *testing.T) {
+	for _, n := range []string{"Authorization", "Proxy-Authorization", "Set-Cookie", "X-Api-Key", "api_key", "apikey", "X-Auth-Token", "X-Csrf-Token",
+		"X-Amz-Security-Token", "X-Amz-Signature", "sessionToken", "new_password", "user[password]", "private_key", "client_secret", "AWS_SECRET_ACCESS_KEY",
+		"password_confirmation", "password1", "passwordHash", "sig", "client_assertion", "SAMLResponse"} {
+		if !secretName(n) {
+			t.Errorf("%s would be recorded", n)
+		}
+	}
+	for _, n := range []string{"token_type", "max_tokens", "key", "Content-Type", "design", "secretary", "id", "signature_version", "X-Request-Id"} {
+		if secretName(n) {
+			t.Errorf("%s would be masked", n)
+		}
 	}
 }

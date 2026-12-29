@@ -2,6 +2,7 @@ package capture
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 
@@ -15,8 +16,7 @@ const maxKeptBytes = 32 << 20
 // JSON Lines file. Adding never waits for the disk: the file is a
 // logfile.File, which queues lines for a writer goroutine.
 type Store struct {
-	opts                        Options
-	redactHeaders, redactFields map[string]bool
+	opts Options
 
 	mu    sync.Mutex
 	next  int64
@@ -32,10 +32,8 @@ func newStore(opts Options) *Store {
 		opts.Keep = 500
 	}
 	return &Store{
-		opts:          opts,
-		redactHeaders: lowerSet(DefaultRedactHeaders, opts.RedactHeaders),
-		redactFields:  lowerSet(DefaultRedactFields, opts.RedactFields),
-		subs:          map[chan Exchange]bool{},
+		opts: opts,
+		subs: map[chan Exchange]bool{},
 	}
 }
 
@@ -115,11 +113,12 @@ func (s *Store) close() {
 
 // Query selects exchanges.
 type Query struct {
-	N      int    // the last N; 0 for all kept
-	Failed bool   // only failures
-	Build  int    // only this build's; 0 for any
-	Path   string // only URLs under this path
-	After  int64  // only IDs after this one
+	N      int            // the last N; 0 for all kept
+	Failed bool           // only failures
+	Builds map[string]int // only these builds, by component; nil for any
+	To     []string       // only requests to these; none for any
+	Path   string         // only URLs under this path
+	After  int64          // only IDs after this one
 }
 
 // Match reports whether e is selected, ignoring N.
@@ -127,7 +126,10 @@ func (q Query) Match(e *Exchange) bool {
 	if q.Failed && !e.Failed() {
 		return false
 	}
-	if q.Build > 0 && e.Build != q.Build {
+	if q.Builds != nil && e.Build != q.Builds[e.To] {
+		return false
+	}
+	if len(q.To) > 0 && !slices.Contains(q.To, e.To) {
 		return false
 	}
 	if q.After > 0 && e.ID <= q.After {

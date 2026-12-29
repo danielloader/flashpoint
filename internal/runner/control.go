@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,17 +29,11 @@ const StateDirName = ".flashpoint"
 // ErrNotRunning means no flashpoint is running for the project.
 var ErrNotRunning = errors.New("no flashpoint is running for this project")
 
-type reqKind int
-
-const (
-	reqReload reqKind = iota
-	reqRestartWeb
-)
-
+// request asks for a rebuild of the named components, or without names of
+// every one flashpoint rebuilds.
 type request struct {
-	kind   reqKind
-	reason string      // "signal" or "cli"
-	done   chan Result // nil: fire and forget
+	names []string
+	done  chan Result // nil: fire and forget
 }
 
 func waiters(c chan Result) []chan<- Result {
@@ -48,20 +43,18 @@ func waiters(c chan Result) []chan<- Result {
 	return []chan<- Result{c}
 }
 
-// control is how something outside the TUI asks for a rebuild: SIGUSR1
-// (SIGUSR2 restarts the web server), or `flashpoint reload` over a unix
-// socket, which can wait for the result.
+// control is how the CLI reaches a running worktree: HTTP on a unix socket
+// in its .flashpoint directory.
 type control struct {
 	pidfile, sock, addrFile string
 	ln                      net.Listener
-	sigs                    chan os.Signal
 	requests                chan request
 	http                    http.Handler // the HTTP capture's routes, if any
 	svc                     *services    // for the compose services' logs
 	vars                    []string     // flashpoint's own variables
 }
 
-func openControl(root string, signals bool) (*control, error) {
+func openControl(root string) (*control, error) {
 	dir := filepath.Join(root, StateDirName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -74,7 +67,6 @@ func openControl(root string, signals bool) (*control, error) {
 		pidfile:  filepath.Join(dir, "pid"),
 		addrFile: filepath.Join(dir, "ctl.addr"),
 		requests: make(chan request),
-		sigs:     make(chan os.Signal, 4),
 	}
 	if pid := readPid(c.pidfile); pid > 0 && pid != os.Getpid() && alive(pid) {
 		return nil, fmt.Errorf("flashpoint is already running for this project (pid %d)", pid)
@@ -101,9 +93,6 @@ func openControl(root string, signals bool) (*control, error) {
 		os.Symlink(c.sock, link)
 	}
 	os.WriteFile(c.addrFile, []byte(c.sock+"\n"), 0o644)
-	if signals {
-		signal.Notify(c.sigs, syscall.SIGUSR1, syscall.SIGUSR2)
-	}
 	return c, nil
 }
 
@@ -116,44 +105,39 @@ func (c *control) serve(ctx context.Context, status func() event.Status, logs *l
 			return false
 		}
 	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case s := <-c.sigs:
-				if s == syscall.SIGUSR2 {
-					send(request{kind: reqRestartWeb, reason: "signal"})
-				} else {
-					send(request{kind: reqReload, reason: "signal"})
-				}
-			}
-		}
-	}()
 	srv := &http.Server{Handler: c.handler(ctx, send, status, logs), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(c.ln)
 }
 
 // handler is the control API, plain HTTP on the unix socket:
 //
-//	POST /reload[?wait=1]   rebuild; with wait, 200 when ready, 422 on failure
-//	POST /restart-web       restart the dev server
-//	GET  /status            both processes' states, URLs and the last build
-//	GET  /logs/{stream}     the tail of a log stream, or of a compose service
-//	GET  /env               flashpoint's own variables, one NAME=value a line
-//	/http...                the HTTP capture (see capture.Recorder.Handler)
+//	POST /reload[?name=api][&wait=1]  rebuild; with wait, 200 when ready, 422 on failure
+//	GET  /status                      each component's state, the addresses and the last builds
+//	GET  /logs/{name}                 the tail of a component's log, or a compose service's
+//	GET  /env                         flashpoint's own variables, one NAME=value a line
+//	/http...                          the HTTP capture (see capture.Recorder.Handler)
 func (c *control) handler(ctx context.Context, send func(request) bool, status func() event.Status, logs *logfile.Sink) http.Handler {
 	mux := http.NewServeMux()
-	queue := func(w http.ResponseWriter, r *http.Request, kind reqKind) {
-		req := request{kind: kind, reason: "cli"}
-		wait := r.URL.Query().Get("wait")
-		if wait != "" && wait != "0" && wait != "false" {
-			req.done = make(chan Result, 1)
-		}
+	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
+		req := request{names: r.URL.Query()["name"], done: make(chan Result, 1)}
+		wait := truthy(r.URL.Query().Get("wait"))
 		res := Result{OK: true, State: "queued"}
+		if !wait {
+			// An unknown name is worth saying; anything else is in the log.
+			known := map[string]bool{}
+			for _, comp := range status().Components {
+				known[comp.Name] = true
+			}
+			for _, n := range req.names {
+				wait = wait || !known[n]
+			}
+		}
+		if !wait {
+			req.done = nil
+		}
 		if !send(req) {
 			res = stopping
-		} else if req.done != nil {
+		} else if wait {
 			select {
 			case res = <-req.done:
 			case <-ctx.Done():
@@ -164,6 +148,8 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 		}
 		code := http.StatusOK
 		switch {
+		case res.State == "unknown":
+			code = http.StatusNotFound
 		case res.State == "build_failed":
 			code = http.StatusUnprocessableEntity
 		case res.State == "stopping":
@@ -172,13 +158,9 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 			code = http.StatusBadGateway
 		}
 		writeJSON(w, code, res)
-	}
-	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) { queue(w, r, reqReload) })
-	mux.HandleFunc("POST /restart-web", func(w http.ResponseWriter, r *http.Request) { queue(w, r, reqRestartWeb) })
+	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		d := statusJSON(status())
-		d.Logs = logs.Paths()
-		writeJSON(w, http.StatusOK, d)
+		writeJSON(w, http.StatusOK, StatusOf(status()))
 	})
 	mux.HandleFunc("GET /env", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -194,8 +176,7 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 	mux.Handle("/http/", capt)
 	mux.HandleFunc("GET /logs/{stream}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
-		since := r.URL.Query().Get("since_build")
-		sinceBuild := since != "" && since != "0" && since != "false"
+		sinceBuild := truthy(r.URL.Query().Get("since_build"))
 		name := r.PathValue("stream")
 		lines, ok := logs.Tail(name, n, sinceBuild)
 		if !ok {
@@ -204,7 +185,7 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 			defer cancel()
 			defer context.AfterFunc(ctx, cancel)()
 			if ok, err := c.svc.logs(lctx, name, n, sinceBuild, r.URL.Query().Get("follow") != "", flushing{w}); !ok {
-				http.Error(w, fmt.Sprintf("no log named %s; use %s", name, strings.Join(c.svc.streams(), ", ")), http.StatusNotFound)
+				http.Error(w, fmt.Sprintf("no log named %s; use %s", name, strings.Join(append(slices.Clone(logs.Names()), c.svc.names()...), ", ")), http.StatusNotFound)
 			} else if err != nil && lctx.Err() == nil {
 				fmt.Fprintf(w, "docker compose logs: %v\n", err)
 			}
@@ -217,6 +198,8 @@ func (c *control) handler(ctx context.Context, send func(request) bool, status f
 	})
 	return mux
 }
+
+func truthy(s string) bool { return s != "" && s != "0" && s != "false" }
 
 // flushing sends each write on at once, for a log being followed.
 type flushing struct{ w http.ResponseWriter }
@@ -239,76 +222,89 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 // StatusDoc is GET /status.
 type StatusDoc struct {
-	API struct {
-		State    string `json:"state"`
-		Detail   string `json:"detail,omitempty"`
-		Serving  bool   `json:"serving"`
-		URL      string `json:"url"`
-		BuildMs  int64  `json:"buildMs"`
-		ReadyMs  int64  `json:"readyMs"`
-		Watching bool   `json:"watching"`
-	} `json:"api"`
-	// HTTP is "on" or "off" behind the gateway, absent without one.
-	HTTP       string            `json:"http,omitempty"`
+	// State is the whole stack's: "ready" once every component is, else
+	// that of the one furthest from it.
+	State      string            `json:"state"`
+	Components []ComponentStatus `json:"components"`
 	Services   []event.Service   `json:"services,omitempty"`
-	ProbeDials int64             `json:"probeDials"` // connections flashpoint opened to see whether servers are up
-	Logs       map[string]string `json:"logs,omitempty"`
-	Web        *WebStatus        `json:"web,omitempty"`
+	// HTTP is "on" or "off", absent when nothing can record requests.
+	HTTP       string `json:"http,omitempty"`
+	ProbeDials int64  `json:"probeDials"` // connections flashpoint opened to see whether components are up
 }
 
-// WebStatus is the web part of StatusDoc.
-type WebStatus struct {
-	State  string `json:"state"`
-	Detail string `json:"detail,omitempty"`
-	URL    string `json:"url"`
+// ComponentStatus is one component in StatusDoc.
+type ComponentStatus struct {
+	Name    string `json:"name"`
+	State   string `json:"state"`
+	Detail  string `json:"detail,omitempty"`
+	Serving bool   `json:"serving"`
+	// URL is its address, and Local its own port, for a program that
+	// cannot find the name.
+	URL     string `json:"url,omitempty"`
+	Local   string `json:"local,omitempty"`
+	BuildMs int64  `json:"buildMs,omitempty"`
+	ReadyMs int64  `json:"readyMs,omitempty"`
+}
+
+// Component returns the named component's status.
+func (d StatusDoc) Component(name string) ComponentStatus {
+	for _, c := range d.Components {
+		if c.Name == name {
+			return c
+		}
+	}
+	return ComponentStatus{}
 }
 
 // StatusOf is the status document for s.
-func StatusOf(s event.Status) StatusDoc { return statusJSON(s) }
-
-func statusJSON(s event.Status) StatusDoc {
-	var d StatusDoc
-	d.API.State, d.API.Detail, d.API.Serving, d.API.URL = s.API.String(), s.APIDetail, s.Serving, s.APIURL
-	d.API.Watching = s.Watching
-	d.API.BuildMs, d.API.ReadyMs = s.LastBuild.Milliseconds(), s.LastReady.Milliseconds()
-	d.ProbeDials, d.Services = s.ProbeDials, s.Services
+func StatusOf(s event.Status) StatusDoc {
+	overall, _ := s.Overall()
+	d := StatusDoc{State: overall.String(), Services: s.Services, ProbeDials: s.ProbeDials}
+	for _, c := range s.Components {
+		d.Components = append(d.Components, ComponentStatus{
+			Name: c.Name, State: c.State.String(), Detail: c.Detail, Serving: c.Serving, URL: c.URL, Local: c.Local,
+			BuildMs: c.LastBuild.Milliseconds(), ReadyMs: c.LastReady.Milliseconds(),
+		})
+	}
 	if s.HTTP != event.HTTPNone {
 		d.HTTP = s.HTTP.String()
-	}
-	if s.Web != event.WebNone {
-		d.Web = &WebStatus{s.Web.String(), s.WebDetail, s.WebURL}
 	}
 	return d
 }
 
-// Text is the status for a person, one line per process.
+// Text is the status for a person, one line per component and service.
 func (d StatusDoc) Text() string {
-	var b strings.Builder
-	api := fmt.Sprintf("api  %-12s %s", d.API.State, d.API.URL)
-	if d.API.BuildMs > 0 {
-		api += fmt.Sprintf("  (last build %dms", d.API.BuildMs)
-		if d.API.ReadyMs > 0 {
-			api += fmt.Sprintf(", ready in %dms", d.API.ReadyMs)
-		}
-		api += ")"
-	}
-	if d.API.Detail != "" {
-		api += "  " + d.API.Detail
-	}
-	b.WriteString(api + "\n")
-	if d.Web != nil {
-		web := fmt.Sprintf("web  %-12s %s", d.Web.State, d.Web.URL)
-		if d.Web.Detail != "" {
-			web += "  " + d.Web.Detail
-		}
-		b.WriteString(web + "\n")
+	width := 0
+	for _, c := range d.Components {
+		width = max(width, len(c.Name))
 	}
 	for _, s := range d.Services {
-		line := fmt.Sprintf("%-12s %s", s.Name, s.Address)
+		width = max(width, len(s.Name))
+	}
+	var b strings.Builder
+	for _, c := range d.Components {
+		line := fmt.Sprintf("%-*s  %-12s", width, c.Name, c.State)
+		if c.URL != "" {
+			line += "  " + c.URL
+		}
+		if c.BuildMs > 0 {
+			line += fmt.Sprintf("  (last build %dms", c.BuildMs)
+			if c.ReadyMs > 0 {
+				line += fmt.Sprintf(", ready in %dms", c.ReadyMs)
+			}
+			line += ")"
+		}
+		if c.Detail != "" {
+			line += "  " + c.Detail
+		}
+		b.WriteString(strings.TrimRight(line, " ") + "\n")
+	}
+	for _, s := range d.Services {
+		line := fmt.Sprintf("%-*s  %-12s  %s", width, s.Name, "container", s.Address)
 		if s.Note != "" {
 			line += "  (" + s.Note + ")"
 		}
-		if s.Local != s.Address && "http://"+s.Local != s.Address {
+		if !strings.HasSuffix(s.Address, s.Local) {
 			line += "  or " + s.Local
 		}
 		b.WriteString(line + "\n")
@@ -316,19 +312,10 @@ func (d StatusDoc) Text() string {
 	if d.HTTP != "" {
 		fmt.Fprintf(&b, "http capture %s (flashpoint http on|off; flashpoint http reads it)\n", d.HTTP)
 	}
-	if !d.API.Watching {
-		b.WriteString("file watching is off; flashpoint reload rebuilds\n")
-	}
-	for _, name := range logfile.Streams {
-		if p := d.Logs[name]; p != "" {
-			fmt.Fprintf(&b, "%s log: %s\n", name, p)
-		}
-	}
 	return b.String()
 }
 
 func (c *control) close() {
-	signal.Stop(c.sigs)
 	c.ln.Close()
 	os.Remove(c.sock)
 	os.Remove(c.addrFile)
@@ -378,19 +365,19 @@ func Client(root string) (*http.Client, error) {
 	}}, nil
 }
 
-// Request POSTs to path ("/reload" or "/restart-web") on root's flashpoint.
-// With wait it returns once the rebuild has finished.
-func Request(root, path string, wait bool, timeout time.Duration) (Result, error) {
+// Reload asks root's flashpoint to rebuild the named components, or every
+// one it rebuilds. With wait it returns once they are ready.
+func Reload(root string, names []string, wait bool, timeout time.Duration) (Result, error) {
 	c, err := Client(root)
 	if err != nil {
 		return Result{}, err
 	}
 	c.Timeout = timeout
-	url := "http://flashpoint" + path
+	q := url.Values{"name": names}
 	if wait {
-		url += "?wait=1"
+		q.Set("wait", "1")
 	}
-	resp, err := c.Post(url, "", nil)
+	resp, err := c.Post("http://flashpoint/reload?"+q.Encode(), "", nil)
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {

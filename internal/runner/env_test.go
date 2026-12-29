@@ -9,44 +9,54 @@ import (
 	"github.com/danielloader/flashpoint/internal/config"
 )
 
-// The stack's environment is its env files and config. The shell gives
-// only what tools need: a secret in an agent's shell stays there.
+// The shell gives only what tools need: a secret in an agent's shell stays
+// there. Then the shared env, a component's own, and the env files, which
+// win, so a developer can override either.
 func TestEnvLayers(t *testing.T) {
 	root := t.TempDir()
-	os.WriteFile(filepath.Join(root, ".env"), []byte("SHARED=base\nOVERRIDDEN=env\nexport QUOTED=\"a b\" # note\nFLASHPOINT_NAME=forged\n"), 0o644)
-	os.WriteFile(filepath.Join(root, ".env.local"), []byte("OVERRIDDEN=local\n"), 0o644)
-	os.WriteFile(filepath.Join(root, ".env.worktree"), []byte("OVERRIDDEN=worktree\nDB=app_feat\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".env"), []byte("SHARED=file\nexport QUOTED=\"a b\" # note\nWORKTREE=forged\nPORT=1\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".env.local"), []byte("LEVEL=mine\nDB=app_feat\n"), 0o644)
 	plan := &config.Plan{
 		Root:     root,
-		APIPort:  8080,
-		EnvFiles: []string{filepath.Join(root, ".env"), filepath.Join(root, ".env.local"), filepath.Join(root, ".env.missing"), filepath.Join(root, ".env.worktree")},
-		Env:      []string{"DATABASE_URL=postgres://localhost/${DB:-none}"},
+		EnvFiles: []string{filepath.Join(root, ".env"), filepath.Join(root, ".env.missing"), filepath.Join(root, ".env.local")},
+		Env:      []string{"LEVEL=team", "PUBLIC_URL=http://web.$WORKTREE.localhost", "SHARED=team", "ONLY=shared"},
+		Components: []config.ComponentPlan{
+			{Name: "api", Run: "x", Build: "x", Port: 41000, Env: []string{"LEVEL=api", "ONLY=api", "DATABASE_URL=postgres://db.$WORKTREE.localhost/${DB:-none}", "CALLBACK=$PUBLIC_URL/cb"}},
+			{Name: "web", Run: "x", Port: 41001},
+			{Name: "worker", Run: "x"},
+		},
 	}
-	opts := Options{Name: "feat", Env: []string{"PATH=/bin", "GOFLAGS=-mod=mod", "AWS_SECRET_ACCESS_KEY=shh", "OVERRIDDEN=shell"}}
-	base, err := projectEnv(plan, opts)
+	opts := Options{Name: "feat", Env: []string{"PATH=/bin", "GOFLAGS=-mod=mod", "AWS_SECRET_ACCESS_KEY=shh", "LEVEL=shell"}}
+	e, err := readLayers(plan, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := envMap(apiEnv(plan, base))
-	for k, want := range map[string]string{
-		"PATH":            "/bin",
-		"GOFLAGS":         "-mod=mod",
-		"SHARED":          "base",
-		"OVERRIDDEN":      "worktree", // the last file wins
-		"QUOTED":          "a b",
-		"DATABASE_URL":    "postgres://localhost/app_feat",
-		"FLASHPOINT_NAME": "feat", // flashpoint's own variables beat the files
-	} {
-		if got[k] != want {
-			t.Errorf("%s = %q, want %q", k, got[k], want)
+	check := func(what string, env []string, want map[string]string) {
+		t.Helper()
+		got := envMap(env)
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("%s: %s = %q, want %q", what, k, got[k], v)
+			}
+		}
+		if v, ok := got["AWS_SECRET_ACCESS_KEY"]; ok {
+			t.Errorf("%s: a shell secret reached the stack: %q", what, v)
 		}
 	}
-	if v, ok := got["AWS_SECRET_ACCESS_KEY"]; ok {
-		t.Errorf("a shell secret reached the stack: %q", v)
-	}
+	check("api", e.component(plan.Components[0]), map[string]string{
+		"PATH": "/bin", "GOFLAGS": "-mod=mod", "QUOTED": "a b",
+		"LEVEL": "mine", "SHARED": "file", "ONLY": "api",
+		"DATABASE_URL": "postgres://db.feat.localhost/app_feat",
+		"PUBLIC_URL":   "http://web.feat.localhost",
+		"CALLBACK":     "http://web.feat.localhost/cb",
+		"WORKTREE":     "feat", "PORT": "41000", // no file overrides flashpoint's own
+		"FLASHPOINT_ADDR_WEB": "localhost:41001",
+	})
+	check("web", e.component(plan.Components[1]), map[string]string{"ONLY": "shared", "PORT": "41001", "DATABASE_URL": ""})
+	check("compose", e.stack(), map[string]string{"PUBLIC_URL": "http://web.feat.localhost", "ONLY": "shared", "WORKTREE": "feat"})
 
-	os.WriteFile(filepath.Join(root, ".env.local"), []byte("OVERRIDDEN='unterminated\n"), 0o644)
-	if _, err := projectEnv(plan, opts); err == nil {
+	os.WriteFile(filepath.Join(root, ".env.local"), []byte("LEVEL='unterminated\n"), 0o644)
+	if _, err := readLayers(plan, opts); err == nil {
 		t.Fatal("want a parse error")
 	}
 }

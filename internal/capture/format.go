@@ -8,10 +8,23 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
+
+// toWidth is the usual width of to.
+const toWidth = 8
+
+// to is whom the request was to, and which build of it: "api b3", or "dex"
+// for a container.
+func to(e Exchange) string {
+	if e.Build == 0 {
+		return e.To
+	}
+	return e.To + " b" + strconv.Itoa(e.Build)
+}
 
 // Line is an exchange in one line, for a list:
 //
@@ -21,7 +34,7 @@ func Line(e Exchange) string {
 	if e.Status > 0 {
 		status = fmt.Sprint(e.Status)
 	}
-	s := fmt.Sprintf("#%-4d b%-3d %s  %-6s %s  %s  %s  req %s  resp %s", e.ID, e.Build, e.Time.Local().Format("15:04:05.000"),
+	s := fmt.Sprintf("#%-4d %-*s %s  %-6s %s  %s  %s  req %s  resp %s", e.ID, toWidth, to(e), e.Time.Local().Format("15:04:05.000"),
 		e.Method, e.URL, status, ms(e.DurationMs), bytesize(e.Request.Size), bytesize(e.Response.Size))
 	if e.Response.Omitted == "upgrade" {
 		s += "  (" + e.Response.Omitted + ")"
@@ -39,11 +52,14 @@ func Detail(e Exchange) string { return printable(detail(e), true) }
 // detail lays the exchange out; Detail escapes it, on every path.
 func detail(e Exchange) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "#%d · build %d · %s · %s\n", e.ID, e.Build, e.Time.Local().Format(time.RFC3339Nano), ms(e.DurationMs))
+	fmt.Fprintf(&b, "#%d · %s · %s · %s\n", e.ID, to(e), e.Time.Local().Format(time.RFC3339Nano), ms(e.DurationMs))
 	if e.Error != "" {
 		fmt.Fprintf(&b, "error: %s\n", e.Error)
 	}
 	fmt.Fprintf(&b, "\n%s %s\n", e.Method, e.URL)
+	if e.Host != "" {
+		fmt.Fprintf(&b, "Host: %s\n", e.Host)
+	}
 	message(&b, e.Request)
 	if e.Status == 0 {
 		b.WriteString("\nno response\n")
