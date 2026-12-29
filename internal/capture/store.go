@@ -17,7 +17,6 @@ const maxKeptBytes = 32 << 20
 // logfile.File, which queues lines for a writer goroutine.
 type Store struct {
 	opts                        Options
-	redactHeaders, redactFields map[string]bool
 
 	mu    sync.Mutex
 	next  int64
@@ -34,8 +33,6 @@ func newStore(opts Options) *Store {
 	}
 	return &Store{
 		opts:          opts,
-		redactHeaders: lowerSet(DefaultRedactHeaders),
-		redactFields:  lowerSet(DefaultRedactFields),
 		subs:          map[chan Exchange]bool{},
 	}
 }

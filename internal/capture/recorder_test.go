@@ -204,19 +204,18 @@ func TestSignInIsRedactedByDefault(t *testing.T) {
 }
 
 func TestRedactJSONAndForm(t *testing.T) {
-	fields := lowerSet([]string{"password", "pin"})
 	for in, want := range map[string]string{
 		`{"password": "a\"b", "x": 1}`:     `{"password": "[redacted]", "x": 1}`,
-		`[{"pin":1234},{"pin" : null}]`:    `[{"pin":"[redacted]"},{"pin" : "[redacted]"}]`,
-		`{"note":"password","b":"pin:"}`:   `{"note":"password","b":"pin:"}`,
+		`[{"otp":1234},{"otp" : null}]`:    `[{"otp":"[redacted]"},{"otp" : "[redacted]"}]`,
+		`{"note":"password","b":"otp:"}`:   `{"note":"password","b":"otp:"}`,
 		`{"a":1,"password":"cut off mid-v`: `{"a":1,"password":"[redacted]"`,
 		`{"password":{"deep":[1,2`:         `{"password":"[redacted]"`,
 	} {
-		if got := redactJSON(in, fields); got != want {
+		if got := redactJSON(in); got != want {
 			t.Errorf("redactJSON(%s)\n got %s\nwant %s", in, got, want)
 		}
 	}
-	if got := redactForm("user=ada&password=x%20y&Pin=1&flag", fields); got != "user=ada&password=%5Bredacted%5D&Pin=%5Bredacted%5D&flag" {
+	if got := redactForm("user=ada&password=x%20y&Otp=1&flag"); got != "user=ada&password=%5Bredacted%5D&Otp=%5Bredacted%5D&flag" {
 		t.Errorf("redactForm: %s", got)
 	}
 }
@@ -272,5 +271,19 @@ func TestFormatEscapesTerminalControls(t *testing.T) {
 	out := Detail(down)
 	if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || !strings.Contains(out, "no response") {
 		t.Errorf("no-response detail: %q", out)
+	}
+}
+
+func TestSecretName(t *testing.T) {
+	for _, n := range []string{"Authorization", "Proxy-Authorization", "Set-Cookie", "X-Api-Key", "api_key", "apikey", "X-Auth-Token", "X-Csrf-Token",
+		"X-Amz-Security-Token", "X-Amz-Signature", "sessionToken", "new_password", "user[password]", "private_key", "client_secret", "AWS_SECRET_ACCESS_KEY"} {
+		if !secretName(n) {
+			t.Errorf("%s would be recorded", n)
+		}
+	}
+	for _, n := range []string{"token_type", "max_tokens", "key", "Content-Type", "passwordless", "secretary", "id", "signature_version", "X-Request-Id"} {
+		if secretName(n) {
+			t.Errorf("%s would be masked", n)
+		}
 	}
 }

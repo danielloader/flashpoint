@@ -25,13 +25,6 @@ type Options struct {
 	Warn func(error)
 }
 
-// DefaultRedactHeaders are always masked: credentials have no place in a
-// log an agent reads and may paste elsewhere.
-var DefaultRedactHeaders = []string{"Authorization", "Cookie", "Set-Cookie", "Proxy-Authorization"}
-
-// DefaultRedactFields are always masked too, in JSON, forms and queries.
-var DefaultRedactFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "code_verifier", "password", "token", "secret"}
-
 // signInFields are masked in a query or form that belongs to an OAuth
 // sign-in; elsewhere such common names are left alone.
 var signInFields = lowerSet([]string{"code", "state", "nonce"})

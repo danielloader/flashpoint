@@ -240,7 +240,7 @@ flashpoint http off
 
 - **Whose requests:** those to the components flashpoint rebuilds, or to the ones you name: `flashpoint http on web dex`. It sees what goes through a hostname, not what goes straight to a port, so point a dev server's proxy at `http://api.$WORKTREE.localhost` to see what the browser asks.
 - **What is kept:** the last 500 exchanges, and all of them in `.flashpoint/logs/http.jsonl`, readable by you alone and rotated at 10 MB. Text bodies are kept up to a limit; others only as a size and a type.
-- **Secrets are masked before anything is stored:** `Authorization`, cookies, tokens, passwords, and the codes and state of a sign-in, in headers, URLs, forms and JSON.
+- **Secrets are masked before anything is stored:** `Authorization`, cookies, and anything whose name ends like a secret's (`X-Api-Key`, `sessionToken`, `new_password`, a presigned URL's signature), with the codes and state of a sign-in, in headers, URLs, forms and JSON. A secret under another name is recorded as it is.
 - **Other forms:** `--json` for `jq`, `--har` for browser dev tools, `-f` to follow, `--path /api/x` to narrow.
 
 ## Tests share a queue

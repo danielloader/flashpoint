@@ -166,7 +166,7 @@ func (r *Recorder) Tap(name string, body io.Reader) error {
 		if ex.Status == http.StatusBadGateway && ex.Response.Body == "Bad Gateway" {
 			ex.Error = "it did not answer"
 		}
-		redact(&ex, r.store.redactHeaders, r.store.redactFields)
+		redact(&ex)
 		r.store.add(ex)
 		return nil
 	}
