@@ -159,13 +159,16 @@ func (g *gateway) entryPoints(name string) []string {
 }
 
 func (g *gateway) compose() []byte {
-	args := []string{
-		"--providers.http.endpoint=" + g.own() + "/" + g.token + "/rules",
-		"--providers.http.pollinterval=1s",
-		"--providers.providersthrottleduration=100ms",
-		"--global.sendanonymoususage=false",
-		"--global.checknewversion=false",
+	// In the environment, not in arguments: on Linux any user of this machine
+	// can read a container's arguments, and these hold the token.
+	env := map[string]string{
+		"TRAEFIK_PROVIDERS_HTTP_ENDPOINT":             g.own() + "/" + g.token + "/rules",
+		"TRAEFIK_PROVIDERS_HTTP_POLLINTERVAL":         "1s",
+		"TRAEFIK_PROVIDERS_PROVIDERSTHROTTLEDURATION": "100ms",
+		"TRAEFIK_GLOBAL_SENDANONYMOUSUSAGE":           "false",
+		"TRAEFIK_GLOBAL_CHECKNEWVERSION":              "false",
 	}
+	listen := func(name, addr string) { env["TRAEFIK_ENTRYPOINTS_"+strings.ToUpper(name)+"_ADDRESS"] = addr }
 	var ports []string
 	for _, e := range []struct {
 		name         string
@@ -173,19 +176,19 @@ func (g *gateway) compose() []byte {
 	}{{"web", 8000, g.ports.Web}, {"postgres", 5432, g.ports.Postgres}} {
 		if g.shares {
 			// This machine's own addresses, so nobody else can connect.
-			args = append(args, fmt.Sprintf("--entrypoints.%s.address=127.0.0.1:%d", e.name, e.port))
+			listen(e.name, fmt.Sprintf("127.0.0.1:%d", e.port))
 			if g.ipv6 {
-				args = append(args, fmt.Sprintf("--entrypoints.%s6.address=[::1]:%d", e.name, e.port))
+				listen(e.name+"6", fmt.Sprintf("[::1]:%d", e.port))
 			}
 			continue
 		}
-		args = append(args, fmt.Sprintf("--entrypoints.%s.address=:%d", e.name, e.inside))
+		listen(e.name, fmt.Sprintf(":%d", e.inside))
 		ports = append(ports, fmt.Sprintf("127.0.0.1:%d:%d", e.port, e.inside))
 		if g.ipv6 {
 			ports = append(ports, fmt.Sprintf("[::1]:%d:%d", e.port, e.inside))
 		}
 	}
-	service := obj{"image": gatewayImage(), "command": args}
+	service := obj{"image": gatewayImage(), "environment": env}
 	if g.shares {
 		service["network_mode"] = "host"
 	} else {

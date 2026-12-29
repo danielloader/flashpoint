@@ -155,17 +155,20 @@ func TestGatewayPerPlatform(t *testing.T) {
 	g.reach("linux")
 	g.ipv6 = true
 	file := string(g.compose())
-	for _, want := range []string{`"network_mode": "host"`, "web.address=127.0.0.1:8000", "web6.address=[::1]:8000", "postgres.address=127.0.0.1:5432", "endpoint=http://localhost:"} {
+	for _, want := range []string{`"network_mode": "host"`, `WEB_ADDRESS": "127.0.0.1:8000"`, `WEB6_ADDRESS": "[::1]:8000"`, `POSTGRES_ADDRESS": "127.0.0.1:5432"`, `ENDPOINT": "http://localhost:`} {
 		if !strings.Contains(file, want) {
 			t.Errorf("linux lacks %s:\n%s", want, file)
 		}
 	}
-	if strings.Contains(file, `"ports"`) || strings.Contains(file, "address=:") {
+	if strings.Contains(file, `"ports"`) || strings.Contains(file, `ADDRESS": ":`) {
 		t.Errorf("linux listens beyond loopback:\n%s", file)
+	}
+	if strings.Contains(file, `"command"`) {
+		t.Error("the token would show in the machine's process list")
 	}
 	g.reach("darwin")
 	file = string(g.compose())
-	for _, want := range []string{`"127.0.0.1:8000:8000"`, "web.address=:8000", "endpoint=http://host.docker.internal:", "host.docker.internal:host-gateway"} {
+	for _, want := range []string{`"127.0.0.1:8000:8000"`, `WEB_ADDRESS": ":8000"`, `ENDPOINT": "http://host.docker.internal:`, "host.docker.internal:host-gateway"} {
 		if !strings.Contains(file, want) {
 			t.Errorf("darwin lacks %s:\n%s", want, file)
 		}
