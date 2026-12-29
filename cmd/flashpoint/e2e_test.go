@@ -427,9 +427,17 @@ func TestOfflinePageExplainsAFailedBuild(t *testing.T) {
 	edit(t, root, `const message =`, `const message`)
 	r := start(t, root)
 	r.wait(t, "api ▸ build failed")
-	body, err := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello")
+	// The page is up a moment after the log says the build failed.
+	var body string
+	var err error
 	var se *statusError
-	if !errors.As(err, &se) || se.code != http.StatusServiceUnavailable {
+	for range 100 {
+		if body, err = get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"); errors.As(err, &se) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if se == nil || se.code != http.StatusServiceUnavailable {
 		t.Fatalf("err %v, want a 503", err)
 	}
 	if !strings.Contains(body, "build failed") || !strings.Contains(body, "main.go:") {
