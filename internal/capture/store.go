@@ -16,7 +16,7 @@ const maxKeptBytes = 32 << 20
 // JSON Lines file. Adding never waits for the disk: the file is a
 // logfile.File, which queues lines for a writer goroutine.
 type Store struct {
-	opts                        Options
+	opts Options
 
 	mu    sync.Mutex
 	next  int64
@@ -32,8 +32,8 @@ func newStore(opts Options) *Store {
 		opts.Keep = 500
 	}
 	return &Store{
-		opts:          opts,
-		subs:          map[chan Exchange]bool{},
+		opts: opts,
+		subs: map[chan Exchange]bool{},
 	}
 }
 
