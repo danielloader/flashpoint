@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/danielloader/flashpoint/internal/sock"
+
+	"golang.org/x/sys/unix"
 )
 
 // ErrNoDaemon means no daemon is listening.
@@ -220,6 +222,46 @@ func (c *Client) Events(ctx context.Context, wt string, n int, follow bool) (<-c
 }
 
 func pidPath(stateDir string) string { return filepath.Join(stateDir, "daemon.pid") }
+
+// LockState makes this process the only daemon for stateDir until it ends or
+// calls unlock. If a daemon already answers it fails; if one holds the lock
+// but does not answer, it is starting or stopping, and LockState waits.
+func LockState(stateDir string, wait time.Duration) (unlock func(), err error) {
+	f, err := os.OpenFile(filepath.Join(stateDir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for deadline := time.Now().Add(wait); ; time.Sleep(50 * time.Millisecond) {
+		// The kernel drops the lock with the process, however it ends.
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			// A daemon from before there was a lock.
+			if _, err := Connect(stateDir); err == nil {
+				f.Close()
+				return nil, ErrRunning
+			} else if !errors.Is(err, ErrNoDaemon) {
+				f.Close()
+				return nil, err
+			}
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			f.Close()
+			return nil, err
+		}
+		if _, err := Connect(stateDir); err == nil {
+			f.Close()
+			return nil, ErrRunning
+		}
+		if time.Now().After(deadline) {
+			f.Close()
+			return nil, errors.New("another daemon is starting or stopping, and has not finished")
+		}
+	}
+}
+
+// ErrRunning means a daemon already runs for the state directory.
+var ErrRunning = errors.New("the daemon is already running")
 
 // WritePid records this process as the daemon for stateDir.
 func WritePid(stateDir string) error {

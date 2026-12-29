@@ -107,11 +107,13 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
-	if _, err := daemon.Connect(state); err == nil {
-		return fail(stderr, exitError, errors.New("the daemon is already running"))
-	} else if !errors.Is(err, daemon.ErrNoDaemon) {
+	// Several agents may start the first daemon at once. The lock is held
+	// until this process ends, so only one gets past here.
+	unlock, err := daemon.LockState(state, 2*time.Minute)
+	if err != nil {
 		return fail(stderr, exitError, err)
 	}
+	defer unlock()
 	// A daemon that has closed its socket may still be stopping its stacks.
 	if pid := daemon.Pid(state); pid > 0 && pid != os.Getpid() {
 		fmt.Fprintf(stderr, "waiting for the previous daemon (pid %d) to stop\n", pid)
