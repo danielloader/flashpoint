@@ -65,27 +65,28 @@ func freePort(t *testing.T) int {
 // readySink signals each time the API becomes ready.
 type readySink struct {
 	mu    sync.Mutex
-	last  event.APIState
+	last  event.State
 	ready chan struct{}
 	lines []string
 }
 
 func (s *readySink) Line(l event.Line) {
 	s.mu.Lock()
-	s.lines = append(s.lines, l.Source.String()+" "+l.Text)
+	s.lines = append(s.lines, string(l.Source)+" "+l.Text)
 	s.mu.Unlock()
 }
 
 func (s *readySink) Status(st event.Status) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st.API == event.APIReady && s.last != event.APIReady {
+	now, _ := st.Overall()
+	if now == event.Ready && s.last != event.Ready {
 		select {
 		case s.ready <- struct{}{}:
 		default:
 		}
 	}
-	s.last = st.API
+	s.last = now
 }
 
 type answer struct {
@@ -132,7 +133,6 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
 	// The daemon's own environment must not reach either project.
 	t.Setenv("GREETING", "from-the-daemon")
-	t.Setenv("APP_PORT", "1")
 
 	type wt struct {
 		name, root string
@@ -149,11 +149,9 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 		files := map[string]string{
 			"go.mod":  "module example.com/" + name + "\n\ngo 1.26.0\n",
 			"main.go": greeter,
-			// The app maps the caller's APP_PORT onto its own PORT; flashpoint
-			// is told the port, as today.
 			// Each worktree's own values, in its own env file.
-			".env.worktree":   fmt.Sprintf("GREETING=%s\nAPP_PORT=%d\n", name, port),
-			"flashpoint.toml": fmt.Sprintf("env_files = [\".env\", \".env.worktree\"]\n\n[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = %d\nenv = { PORT = \"${APP_PORT}\" }\n\n[web]\nenabled = false\n\n[watch]\ndebounce = \"50ms\"\n", port),
+			".env.worktree":   "GREETING=" + name + "\n",
+			"flashpoint.toml": "env_files = [\".env\", \".env.worktree\"]\n\n[api]\nbuild = \"go build -o bin/api .\"\nrun = \"bin/api\"\nwatch = [\"**/*.go\"]\n",
 		}
 		for f, body := range files {
 			if err := os.WriteFile(filepath.Join(root, f), []byte(body), 0o644); err != nil {
@@ -164,14 +162,14 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := config.Resolve(root, f, config.Overrides{})
+		plan, err := config.Resolve(root, f, func(string) (int, error) { return port, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
 		w := &wt{name: name, root: root, port: port, sink: &readySink{ready: make(chan struct{}, 1)}, done: make(chan error, 1)}
 		// The shell's GREETING must not reach the stack.
-		env := append(without(os.Environ(), "GREETING", "APP_PORT"), "GREETING=from-the-shell")
-		go func() { w.done <- Run(ctx, plan, w.sink, nil, Options{Env: env, NoSignals: true}) }()
+		env := append(without(os.Environ(), "GREETING"), "GREETING=from-the-shell")
+		go func() { w.done <- Run(ctx, plan, w.sink, Options{Name: name, Env: env}) }()
 		trees = append(trees, w)
 	}
 
@@ -213,7 +211,7 @@ func TestTwoWorktreesInOneProcess(t *testing.T) {
 	}
 
 	// Each worktree's own control socket reaches its own project.
-	res, err := Request(beta.root, "/reload", true, 60*time.Second)
+	res, err := Reload(beta.root, nil, true, 60*time.Second)
 	if err != nil || !res.OK {
 		t.Fatalf("reload beta: %+v, %v", res, err)
 	}

@@ -20,7 +20,7 @@ import (
 // capturer is what the tab needs from a worktree's capture.
 type capturer interface {
 	Status() (capture.Status, error)
-	Set(on bool) (capture.Status, error)
+	Set(on bool, names ...string) (capture.Status, error)
 	Follow(ctx context.Context, n int) (<-chan capture.Exchange, error)
 }
 
@@ -189,7 +189,7 @@ func (d *dashModel) httpUpdate(msg tea.Msg) tea.Cmd {
 		}
 		h.status.Kept = len(h.ex)
 		if !msg.ok {
-			h.err = "the worktree's control socket closed; reopen the tab with 4"
+			h.err = "the worktree's control socket closed; reopen the tab with H"
 			return nil
 		}
 		return nextBatch(h.ch)
@@ -202,7 +202,7 @@ func (d *dashModel) httpUpdate(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		h.status = msg.status
-		d.flash = "http capture " + map[bool]string{true: "on", false: "off"}[msg.status.Capture] + " for " + msg.wt
+		d.flash = "http capture " + map[bool]string{true: "on", false: "off"}[len(msg.status.On) > 0] + " for " + msg.wt
 	}
 	return nil
 }
@@ -225,12 +225,9 @@ func (d *dashModel) httpKey(s string) tea.Cmd {
 		}
 		d.closeHTTP()
 		d.view = viewOverview
-	case "1", "2", "3":
+	case "H":
 		d.closeHTTP()
 		d.view = viewWorktree
-		if w := d.wts[d.cur]; w != nil {
-			w.log.tab = tab(s[0] - '1')
-		}
 	case "[", "]":
 		d.switchWorktree(s)
 		return d.openHTTP()
@@ -276,7 +273,7 @@ func (d *dashModel) httpKey(s string) tea.Cmd {
 		if h.cap == nil {
 			return nil
 		}
-		c, wt, on := h.cap, h.wt, !h.status.Capture
+		c, wt, on := h.cap, h.wt, len(h.status.On) == 0
 		return func() tea.Msg {
 			st, err := c.Set(on)
 			return httpStatusMsg{wt: wt, status: st, err: err}
@@ -295,15 +292,15 @@ func (d *dashModel) renderHTTP() string {
 	h := d.http
 	rows := []string{d.crumb()}
 	state := sDim.Render("capture off")
-	if h.status.Capture {
-		state = lipgloss.NewStyle().Foreground(amber).Bold(true).Render("● capture on")
+	if len(h.status.On) > 0 {
+		state = lipgloss.NewStyle().Foreground(amber).Bold(true).Render("● capture on for " + strings.Join(h.status.On, ", "))
 	}
 	vis := h.visible()
 	filter := ""
 	if h.failed {
 		filter = sDim.Render(" · failed only")
 	}
-	rows = append(rows, " "+sTabOn.Render("4 HTTP")+"  "+state+sDim.Render(fmt.Sprintf("  %d shown of %d kept · %s", len(vis), len(h.ex), h.status.URL))+filter)
+	rows = append(rows, " "+sTabOn.Render("HTTP")+"  "+state+sDim.Render(fmt.Sprintf("  %d shown of %d kept", len(vis), len(h.ex)))+filter)
 	body := d.height - 3
 	switch {
 	case h.err != "":
@@ -317,8 +314,8 @@ func (d *dashModel) renderHTTP() string {
 		}
 	case len(vis) == 0:
 		msg := "Nothing recorded yet. Requests are recorded while capture is on: press c, or run flashpoint http on."
-		if h.status.Capture {
-			msg = "Capture is on; requests to this worktree's API appear here as they happen."
+		if len(h.status.On) > 0 {
+			msg = "Capture is on; requests appear here as they happen."
 		}
 		if h.failed {
 			msg = "No failed requests (4xx, 5xx or gateway errors) among those kept. f shows them all."
@@ -348,7 +345,7 @@ func (d *dashModel) renderHTTP() string {
 		rows = append(rows, "")
 	}
 	rows = rows[:d.height-1]
-	keys := []string{"↑↓ select", "enter detail", "c capture on/off", "f failed only", "1-3 logs", "[ ] worktree", "esc back", "q detach"}
+	keys := []string{"↑↓ select", "enter detail", "c capture on/off", "f failed only", "H logs", "[ ] worktree", "esc back", "q detach"}
 	if h.detail {
 		keys = []string{"↑↓ scroll", "esc list", "c capture on/off", "q detach"}
 	}

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,15 +11,24 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/danielloader/flashpoint/internal/event"
-	"github.com/danielloader/flashpoint/internal/runner"
 )
 
-func testModel() (*model, chan runner.Control, *[]string) {
-	ctl := make(chan runner.Control, 4)
+// stack is a status with an api that flashpoint rebuilds and a web server
+// that it does not.
+func stack(api event.State, detail string) event.Status {
+	return event.Status{Components: []event.Component{
+		{Name: "api", State: api, Detail: detail, Rebuilt: true, URL: "http://api.alpha.localhost"},
+		{Name: "web", State: event.Ready, URL: "http://web.alpha.localhost"},
+	}}
+}
+
+func testModel() (*model, *[]string) {
 	var opened []string
-	m := newModel("v0.1.0", true, ctl, func() {}, func(u string) { opened = append(opened, u) })
+	m := newModel("v0.1.0", func(u string) { opened = append(opened, u) })
+	m.url = "http://alpha.localhost"
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
-	return m, ctl, &opened
+	m.Update(statusMsg(stack(event.Ready, "")))
+	return m, &opened
 }
 
 var seq uint64
@@ -47,24 +57,24 @@ func press(m *model, keys ...string) {
 func screen(m *model) string { return ansi.Strip(m.render()) }
 
 func TestTabsFilterTheirSource(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(linesMsg{line(event.API, event.Output, "api says hi"), line(event.Web, event.Output, "vite says hi")})
+	m, _ := testModel()
+	m.Update(linesMsg{line("api", event.Output, "api says hi"), line("web", event.Output, "vite says hi")})
 	if s := screen(m); !strings.Contains(s, "api │ api says hi") || !strings.Contains(s, "web │ vite says hi") {
 		t.Fatalf("All tab:\n%s", s)
 	}
-	press(m, "1")
+	press(m, "2")
 	if s := screen(m); !strings.Contains(s, "api says hi") || strings.Contains(s, "vite says hi") {
 		t.Fatalf("API tab:\n%s", s)
 	}
-	press(m, "2")
+	press(m, "3")
 	if s := screen(m); strings.Contains(s, "api says hi") || !strings.Contains(s, "vite says hi") {
 		t.Fatalf("Web tab:\n%s", s)
 	}
 }
 
 func TestFilter(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(linesMsg{line(event.API, event.Output, "GET /users 200"), line(event.API, event.Output, "GET /orders 500")})
+	m, _ := testModel()
+	m.Update(linesMsg{line("api", event.Output, "GET /users 200"), line("api", event.Output, "GET /orders 500")})
 	press(m, "/", "o", "r", "d", "enter")
 	s := screen(m)
 	if strings.Contains(s, "/users") || !strings.Contains(s, "/orders") || !strings.Contains(s, "filter: ord") {
@@ -77,13 +87,13 @@ func TestFilter(t *testing.T) {
 }
 
 func TestScrolledViewStaysPut(t *testing.T) {
-	m, _, _ := testModel()
+	m, _ := testModel()
 	for i := range 100 {
-		m.Update(linesMsg{line(event.API, event.Output, "line "+string(rune('a'+i%26)))})
+		m.Update(linesMsg{line("api", event.Output, "line "+string(rune('a'+i%26)))})
 	}
 	press(m, "k", "k", "k")
 	before := screen(m)
-	m.Update(linesMsg{line(event.API, event.Output, "new line")})
+	m.Update(linesMsg{line("api", event.Output, "new line")})
 	if after := screen(m); strings.Contains(after, "new line") || logArea(after) != logArea(before) {
 		t.Fatal("a reader scrolled up should not be moved by new lines")
 	}
@@ -99,87 +109,72 @@ func logArea(s string) string {
 }
 
 func TestClear(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(linesMsg{line(event.API, event.Output, "api line"), line(event.Web, event.Output, "web line")})
-	press(m, "1", "c", "3")
+	m, _ := testModel()
+	m.Update(linesMsg{line("api", event.Output, "api line"), line("web", event.Output, "web line")})
+	press(m, "2", "c", "1")
 	if s := screen(m); strings.Contains(s, "api line") || !strings.Contains(s, "web line") {
 		t.Fatalf("after clearing API:\n%s", s)
 	}
 }
 
 func TestBuildFailureAndJump(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(linesMsg{line(event.API, event.Output, "serving")})
-	errLine := line(event.API, event.Diagnostic, "./main.go:12:2: undefined: foo")
+	m, _ := testModel()
+	m.Update(linesMsg{line("api", event.Output, "serving")})
+	errLine := line("api", event.Diagnostic, "./main.go:12:2: undefined: foo")
 	m.Update(linesMsg{errLine})
 	for range 40 {
-		m.Update(linesMsg{line(event.Web, event.Output, "web noise")})
+		m.Update(linesMsg{line("web", event.Output, "web noise")})
 	}
-	m.Update(statusMsg(event.Status{API: event.APIBuildFailed, APIDetail: "./main.go:12:2: undefined: foo", ErrorSeq: errLine.Seq, APIURL: "http://localhost:8080"}))
+	st := stack(event.BuildFailed, "./main.go:12:2: undefined: foo")
+	st.Components[0].ErrorSeq = errLine.Seq
+	m.Update(statusMsg(st))
 	s := screen(m)
-	if !strings.Contains(s, "API build failed") || !strings.Contains(s, "✗ ./main.go:12:2: undefined: foo") || !strings.Contains(s, "e jump to error") {
+	if !strings.Contains(s, "api build failed") || !strings.Contains(s, "✗ api: ./main.go:12:2: undefined: foo") || !strings.Contains(s, "e jump to error") {
 		t.Fatalf("status:\n%s", s)
 	}
 	press(m, "e")
-	if m.tab != tabAPI || !strings.Contains(screen(m), "undefined: foo") {
+	if m.tab != "api" || !strings.Contains(screen(m), "undefined: foo") {
 		t.Fatalf("jump:\n%s", screen(m))
 	}
 }
 
-func TestKeysSendControls(t *testing.T) {
-	m, ctl, opened := testModel()
-	m.Update(statusMsg(event.Status{APIURL: "http://localhost:8080", WebURL: "http://localhost:5173"}))
-	press(m, "r", "w", "o")
-	if c := <-ctl; c != runner.Rebuild {
-		t.Fatalf("r sent %v", c)
-	}
-	if c := <-ctl; c != runner.RestartWeb {
-		t.Fatalf("w sent %v", c)
-	}
-	if len(*opened) != 1 || (*opened)[0] != "http://localhost:5173" {
-		t.Fatalf("opened %v", *opened)
+// o opens what the tab shows: the worktree's page, or the component.
+func TestOpenFollowsTheTab(t *testing.T) {
+	m, opened := testModel()
+	press(m, "o", "3", "o")
+	if want := []string{"http://alpha.localhost", "http://web.alpha.localhost"}; !slices.Equal(*opened, want) {
+		t.Fatalf("opened %q, want %q", *opened, want)
 	}
 }
 
 func TestClickTabAndLink(t *testing.T) {
-	m, _, opened := testModel()
-	m.Update(statusMsg(event.Status{API: event.APIReady, APIURL: "http://localhost:8080", Web: event.WebReady, WebURL: "http://localhost:5173"}))
+	m, opened := testModel()
 	m.render()
-	api := m.tabZones[0]
+	api := m.tabZones[1]
 	m.Update(tea.MouseClickMsg{X: api.x0 + 1, Y: 0, Button: tea.MouseLeft})
-	if m.tab != tabAPI {
+	if m.tab != "api" {
 		t.Fatalf("tab = %v", m.tab)
 	}
 	m.render()
-	web := m.linkZones[1]
-	m.Update(tea.MouseClickMsg{X: web.x0, Y: m.height - 2, Button: tea.MouseLeft})
-	if len(*opened) != 1 || (*opened)[0] != "http://localhost:5173" {
+	link := m.linkZones[0]
+	m.Update(tea.MouseClickMsg{X: link.x0, Y: m.height - 2, Button: tea.MouseLeft})
+	if len(*opened) != 1 || (*opened)[0] != "http://api.alpha.localhost" {
 		t.Fatalf("opened %v", *opened)
 	}
 }
 
 func TestStatusLinksAreHyperlinks(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(statusMsg(event.Status{API: event.APIReady, APIURL: "http://localhost:8080", Web: event.WebReady, WebURL: "http://localhost:5173", LastReady: 1400 * time.Millisecond}))
+	m, _ := testModel()
+	st := stack(event.Ready, "")
+	st.Components[0].LastReady = 1400 * time.Millisecond
+	m.Update(statusMsg(st))
+	press(m, "2")
 	out := m.render()
-	if !strings.Contains(out, "\x1b]8;;http://localhost:5173") {
-		t.Fatal("no OSC 8 link to the web app")
+	if !strings.Contains(out, "\x1b]8;;http://api.alpha.localhost") {
+		t.Fatal("no OSC 8 link to the component")
 	}
 	if !strings.Contains(ansi.Strip(out), "rebuilt in 1.4s") {
 		t.Fatal("no rebuild time")
-	}
-}
-
-func TestQuit(t *testing.T) {
-	cancelled := false
-	m := newModel("v", false, make(chan runner.Control, 1), func() { cancelled = true }, func(string) {})
-	m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
-	press(m, "q")
-	if !cancelled || !strings.Contains(screen(m), "stopping") {
-		t.Fatal("q should stop the runner and say so")
-	}
-	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); cmd == nil {
-		t.Fatal("a second q should quit at once")
 	}
 }
 
@@ -202,52 +197,37 @@ func TestSanitize(t *testing.T) {
 // TestDemoFrame renders a representative screen. With FLASHPOINT_FRAME set
 // it writes the frame there, which is how docs/demo.png is made.
 func TestDemoFrame(t *testing.T) {
-	m := newModel("v0.3.0", true, make(chan runner.Control, 1), func() {}, func(string) {})
+	m := newModel("v0.6.0", func(string) {})
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 28})
 	add := func(src event.Source, kind event.Kind, text string) { m.Update(linesMsg{line(src, kind, text)}) }
-	add(event.API, event.Info, "watching 14 packages of ./cmd/server in 16 directories")
-	add(event.Web, event.Output, "> vite --port 5173 --strictPort")
-	add(event.API, event.Output, "2026/10/02 15:02:32 listening on [::]:8080")
-	add(event.API, event.Info, "ready in 1.4s (build 1.3s, restart 42ms)")
-	add(event.Web, event.Output, "\x1b[32m  VITE v8.3.2\x1b[39m  ready in \x1b[1m145\x1b[22m ms")
-	add(event.Web, event.Output, "  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:5173/\x1b[39m")
-	add(event.Web, event.Info, "ready on http://localhost:5173")
-	add(event.API, event.Output, "2026/10/02 15:03:10 GET /api/hello 200 312µs")
-	add(event.Web, event.Output, "\x1b[2m15:03:41\x1b[22m \x1b[36m\x1b[1m[vite]\x1b[22m\x1b[39m \x1b[32m(client)\x1b[39m \x1b[32mhmr update \x1b[39m\x1b[2m/src/App.tsx\x1b[22m")
-	add(event.API, event.Info, "internal/api/hello.go changed; building")
-	add(event.API, event.Output, "2026/10/02 15:04:02 stopped")
-	add(event.API, event.Output, "2026/10/02 15:04:02 listening on [::]:8080")
-	add(event.API, event.Info, "ready in 1.2s (build 1.1s, restart 38ms)")
-	add(event.API, event.Output, "2026/10/02 15:04:05 GET /api/hello 200 287µs")
-	add(event.API, event.Info, "internal/api/hello.go changed; building")
-	add(event.API, event.Error, "build failed in 0.4s; still serving the last good build")
-	errLine := line(event.API, event.Diagnostic, "./internal/api/hello.go:21:9: undefined: greeting")
+	add("web", event.Output, "> vite")
+	add("api", event.Output, "2026/10/02 15:02:32 listening on 127.0.0.1:41001")
+	add("api", event.Info, "ready in 1.4s (build 1.3s, restart 42ms)")
+	add("web", event.Output, "\x1b[32m  VITE v8.3.2\x1b[39m  ready in \x1b[1m145\x1b[22m ms")
+	add("web", event.Output, "  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://127.0.0.1:41002/\x1b[39m")
+	add("web", event.Info, "ready in 312ms (restart only)")
+	add("api", event.Output, "2026/10/02 15:03:10 GET /api/hello 200 312µs")
+	add("web", event.Output, "\x1b[2m15:03:41\x1b[22m \x1b[36m\x1b[1m[vite]\x1b[22m\x1b[39m \x1b[32m(client)\x1b[39m \x1b[32mhmr update \x1b[39m\x1b[2m/src/App.tsx\x1b[22m")
+	add("api", event.Info, "internal/api/hello.go changed; building")
+	add("api", event.Output, "2026/10/02 15:04:02 stopped")
+	add("api", event.Output, "2026/10/02 15:04:02 listening on 127.0.0.1:41001")
+	add("api", event.Info, "ready in 1.2s (build 1.1s, restart 38ms)")
+	add("api", event.Output, "2026/10/02 15:04:05 GET /api/hello 200 287µs")
+	add("api", event.Info, "internal/api/hello.go changed; building")
+	add("api", event.Error, "build failed in 0.4s; still serving the last good build")
+	errLine := line("api", event.Diagnostic, "./internal/api/hello.go:21:9: undefined: greeting")
 	m.Update(linesMsg{errLine})
-	add(event.API, event.Output, "2026/10/02 15:04:20 GET /api/hello 200 301µs")
-	m.Update(statusMsg(event.Status{
-		API: event.APIBuildFailed, APIDetail: "./internal/api/hello.go:21:9: undefined: greeting", ErrorSeq: errLine.Seq,
-		Serving: true, Watching: true, LastReady: 1400 * time.Millisecond,
-		Web: event.WebReady, APIURL: "http://localhost:8080", WebURL: "http://localhost:5173",
-	}))
+	add("api", event.Output, "2026/10/02 15:04:20 GET /api/hello 200 301µs")
+	st := stack(event.BuildFailed, "./internal/api/hello.go:21:9: undefined: greeting")
+	st.Components[0].ErrorSeq, st.Components[0].Serving = errLine.Seq, true
+	m.Update(statusMsg(st))
 	out := m.render()
-	if !strings.Contains(ansi.Strip(out), "Web ready") {
+	if !strings.Contains(ansi.Strip(out), "web ready") {
 		t.Fatal(ansi.Strip(out))
 	}
 	if path := os.Getenv("FLASHPOINT_FRAME"); path != "" {
 		if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-
-func TestWatchOffIsShown(t *testing.T) {
-	m, _, _ := testModel()
-	m.Update(statusMsg(event.Status{API: event.APIReady, APIURL: "http://localhost:8080"}))
-	if !strings.Contains(screen(m), "watch: off · reload: signal") {
-		t.Fatal(screen(m))
-	}
-	m.Update(statusMsg(event.Status{API: event.APIReady, Watching: true, APIURL: "http://localhost:8080"}))
-	if strings.Contains(screen(m), "watch: off") {
-		t.Fatal("shown while watching")
 	}
 }

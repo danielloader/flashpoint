@@ -2,56 +2,67 @@ package capture
 
 import (
 	"encoding/json"
-	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 // Status is GET /http/capture.
 type Status struct {
-	Capture bool   `json:"capture"`
-	URL     string `json:"url"` // the API's; requests to it are recorded
-	Build   int    `json:"build"`
-	Kept    int    `json:"kept"`
-	File    string `json:"file,omitempty"`
+	// On are whose requests are recorded; none when capture is off.
+	On   []string `json:"on"`
+	Kept int      `json:"kept"`
+	File string   `json:"file,omitempty"`
 }
 
 // Handler serves the capture part of the control API:
 //
-//	GET  /http?n=20&failed=1&since_build=1&path=/api&after=ID[&follow=1]
+//	GET  /http?n=20&failed=1&since_build=1&path=/api&to=api&after=ID[&follow=1]
 //	                     exchanges as JSON Lines, oldest first; follow
 //	                     keeps the response open and adds new ones
 //	GET  /http/{id}      one exchange as JSON
 //	GET  /http/capture   Status
-//	POST /http/capture   body (or ?state=) "on" or "off"; returns Status
+//	POST /http/capture?state=on[&name=api]   or state=off; returns Status
 //
-// url is the API's. onToggle is told of each change, before the answer.
-func (p *Recorder) Handler(url string, onToggle func(on bool)) http.Handler {
+// onToggle is told of each change, before the answer.
+func (p *Recorder) Handler(onToggle func(on []string)) http.Handler {
 	mux := http.NewServeMux()
 	status := func() Status {
-		return Status{Capture: p.Capturing(), URL: url, Build: int(p.build.Load()), Kept: p.store.Len(), File: p.store.File()}
+		return Status{On: append([]string{}, p.On()...), Kept: p.store.Len(), File: p.store.File()}
 	}
 	mux.HandleFunc("GET /http/capture", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, status())
 	})
 	mux.HandleFunc("POST /http/capture", func(w http.ResponseWriter, r *http.Request) {
-		v := r.URL.Query().Get("state")
-		if v == "" {
-			b, _ := io.ReadAll(io.LimitReader(r.Body, 64))
-			v = strings.TrimSpace(string(b))
-		}
-		var on bool
-		switch strings.ToLower(v) {
+		names := r.URL.Query()["name"]
+		switch strings.ToLower(r.URL.Query().Get("state")) {
 		case "on", "1", "true":
-			on = true
+			if len(names) == 0 {
+				names = p.opts.Default
+			}
+			for _, n := range names {
+				if !slices.Contains(p.opts.Names, n) {
+					http.Error(w, "nothing called "+n+" can be recorded; choose from "+strings.Join(p.opts.Names, ", "), http.StatusNotFound)
+					return
+				}
+			}
+			if len(names) == 0 {
+				http.Error(w, "nothing here has an address to record requests to", http.StatusNotFound)
+				return
+			}
 		case "off", "0", "false":
+			names = nil
 		default:
 			http.Error(w, `say "on" or "off"`, http.StatusBadRequest)
 			return
 		}
-		if p.capture.Swap(on) != on && onToggle != nil {
-			onToggle(on)
+		if !slices.Equal(p.On(), names) {
+			p.SetCapture(names)
+			if onToggle != nil {
+				onToggle(names)
+			}
 		}
 		writeJSON(w, http.StatusOK, status())
 	})
@@ -75,7 +86,9 @@ func (p *Recorder) Handler(url string, onToggle func(on bool)) http.Handler {
 			return
 		}
 		if truthy(r.URL.Query().Get("since_build")) {
-			q.Build = int(p.build.Load())
+			p.mu.Lock()
+			q.Builds = maps.Clone(p.builds)
+			p.mu.Unlock()
 		}
 		follow := truthy(r.URL.Query().Get("follow"))
 		var sub <-chan Exchange
@@ -118,7 +131,7 @@ func (p *Recorder) Handler(url string, onToggle func(on bool)) http.Handler {
 
 func parseQuery(r *http.Request) (Query, error) {
 	v := r.URL.Query()
-	q := Query{Failed: truthy(v.Get("failed")), Path: v.Get("path")}
+	q := Query{Failed: truthy(v.Get("failed")), Path: v.Get("path"), To: v["to"]}
 	var err error
 	if s := v.Get("n"); s != "" {
 		if q.N, err = strconv.Atoi(s); err != nil {

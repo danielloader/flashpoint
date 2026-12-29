@@ -144,12 +144,8 @@ func (w *Watcher) excluded(name string) bool {
 	return false
 }
 
-// Relevant reports whether a change to name should trigger a build.
-func (w *Watcher) Relevant(name string) bool {
-	return relevant(w.opts, name)
-}
-
-func relevant(opts Options, name string) bool {
+// Relevant reports whether a change to name matches the options' globs.
+func Relevant(opts Options, name string) bool {
 	r := rel(opts.Root, name)
 	for _, p := range opts.Exclude {
 		if Match(p, r) {
@@ -178,7 +174,7 @@ func (w *Watcher) run() {
 					continue
 				}
 			}
-			if ev.Op == fsnotify.Chmod || !w.Relevant(ev.Name) {
+			if ev.Op == fsnotify.Chmod || !Relevant(w.opts, ev.Name) {
 				continue
 			}
 			w.events <- rel(w.opts.Root, ev.Name)

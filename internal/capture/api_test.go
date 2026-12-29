@@ -6,37 +6,38 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestControlAPI(t *testing.T) {
-	p := New(Options{})
+	p := New(Options{Names: []string{"api", "web"}, Default: []string{"api"}})
 	defer p.Close()
 	hit := func(path string, status int) { tap(t, p, "POST", path, status, side{}, side{}) }
-	var toggles []bool
-	ctl := httptest.NewServer(p.Handler("http://api.a.localhost:8000", func(on bool) { toggles = append(toggles, on) }))
+	var toggles [][]string
+	ctl := httptest.NewServer(p.Handler(func(on []string) { toggles = append(toggles, on) }))
 	defer ctl.Close()
 
-	resp, err := http.Post(ctl.URL+"/http/capture", "text/plain", strings.NewReader("on"))
+	resp, err := http.Post(ctl.URL+"/http/capture?state=on", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var st Status
 	json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
-	if !st.Capture || st.URL != "http://api.a.localhost:8000" || !p.Capturing() {
+	if !slices.Equal(st.On, []string{"api"}) || !p.Capturing("api") || p.Capturing("web") {
 		t.Fatalf("status after on: %+v", st)
 	}
 	http.Post(ctl.URL+"/http/capture?state=on", "", nil) // no change, no log line
-	if len(toggles) != 1 || !toggles[0] {
+	if len(toggles) != 1 || len(toggles[0]) != 1 {
 		t.Errorf("toggles %v", toggles)
 	}
 
-	p.SetBuild(1)
+	p.SetBuild("api", 1)
 	hit("/api/a", 200)
-	p.SetBuild(2)
+	p.SetBuild("api", 2)
 	hit("/api/b/1", 200)
 	hit("/elsewhere", 200)
 	hit("/api/b/2", 503)
@@ -111,19 +112,23 @@ func TestControlAPI(t *testing.T) {
 		t.Fatal("follow did not deliver")
 	}
 
-	resp, _ = http.Post(ctl.URL+"/http/capture", "text/plain", strings.NewReader("maybe"))
+	resp, _ = http.Post(ctl.URL+"/http/capture?state=maybe", "", nil)
 	io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != 400 {
 		t.Errorf("bad state: %d", resp.StatusCode)
 	}
+	resp, _ = http.Post(ctl.URL+"/http/capture?state=on&name=nope", "", nil)
+	if b, _ := io.ReadAll(resp.Body); resp.StatusCode != 404 || !strings.Contains(string(b), "api, web") {
+		t.Errorf("unknown name: %d %s", resp.StatusCode, b)
+	}
 }
 
 func TestFormat(t *testing.T) {
-	e := Exchange{ID: 3, Build: 2, Method: "POST", URL: "/api/x", Status: 422, DurationMs: 12.5,
+	e := Exchange{ID: 3, To: "api", Host: "api.a.localhost", Build: 2, Method: "POST", URL: "/api/x", Status: 422, DurationMs: 12.5,
 		Request:  Message{Body: `{"a":1}`, ContentType: "application/json", Size: 7},
 		Response: Message{Body: `{"error":"bad"}`, ContentType: "application/json", Size: 15, Headers: http.Header{"Content-Type": {"application/json"}}},
 	}
-	if l := Line(e); !strings.Contains(l, "#3") || !strings.Contains(l, "POST") || !strings.Contains(l, "422") || !strings.Contains(l, "12.5ms") {
+	if l := Line(e); !strings.Contains(l, "#3") || !strings.Contains(l, "api b2") || !strings.Contains(l, "POST") || !strings.Contains(l, "422") || !strings.Contains(l, "12.5ms") {
 		t.Errorf("line %q", l)
 	}
 	d := Detail(e)
@@ -132,8 +137,8 @@ func TestFormat(t *testing.T) {
 			t.Errorf("detail lacks %q:\n%s", want, d)
 		}
 	}
-	h := ToHAR([]Exchange{e}, "localhost:8080", "dev")
-	if len(h.Log.Entries) != 1 || h.Log.Entries[0].Request.URL != "http://localhost:8080/api/x" || h.Log.Entries[0].Response.Content.Text != `{"error":"bad"}` {
+	h := ToHAR([]Exchange{e}, "dev")
+	if len(h.Log.Entries) != 1 || h.Log.Entries[0].Request.URL != "http://api.a.localhost/api/x" || h.Log.Entries[0].Response.Content.Text != `{"error":"bad"}` {
 		t.Errorf("har %+v", h)
 	}
 }

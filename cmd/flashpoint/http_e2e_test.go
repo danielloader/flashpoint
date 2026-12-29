@@ -19,18 +19,16 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/daemon"
+	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/runner"
 )
 
 func TestHTTPWithoutAGateway(t *testing.T) {
-	const apiPort, webPort = 8523, 5523
-	root := project(t, apiPort, webPort)
-	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
+	root := start(t, project(t, t.TempDir(), "bare")).root
 	if code, out := httpCLI(t, root, "status"); code != exitError || !strings.Contains(out, "flashpoint up") {
 		t.Fatalf("status without the gateway: %d %s", code, out)
-	}
-	if code, out := httpCLI(t, root, "bogus"); code != exitUsage {
-		t.Fatalf("bogus: %d %s", code, out)
 	}
 }
 
@@ -104,7 +102,7 @@ func TestGateway(t *testing.T) {
 	src, _ := filepath.EvalSymlinks(t.TempDir())
 	port, pg := freeTCP(t), freeTCP(t)
 	gw := fmt.Sprintf("fp-e2e-gw-%d", os.Getpid())
-	t.Setenv("FLASHPOINT_ROUTER_PORT", strconv.Itoa(port))
+	t.Setenv("FLASHPOINT_PORT", strconv.Itoa(port))
 	t.Setenv("FLASHPOINT_POSTGRES_PORT", strconv.Itoa(pg))
 	t.Setenv("FLASHPOINT_GATEWAY_PROJECT", gw)
 	names := []string{"gw-alpha", "gw-beta"}
@@ -114,7 +112,7 @@ func TestGateway(t *testing.T) {
 			t.Logf("traefik:\n%s", logs)
 		}
 		fp(t, state, src, "daemon", "stop")
-		for _, p := range append(names, gw) {
+		for _, p := range []string{runner.Project(names[0]), runner.Project(names[1]), gw} {
 			exec.Command("docker", "compose", "-p", p, "down", "-v").Run()
 		}
 	})
@@ -127,7 +125,7 @@ func TestGateway(t *testing.T) {
 	t.Cleanup(func() { exec.Command("docker", "volume", "rm", plain).Run() })
 	roots := map[string]string{}
 	for _, n := range names {
-		root := autoProject(t, src, n)
+		root := project(t, src, n)
 		roots[n] = root
 		os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
   postgres:
@@ -139,8 +137,12 @@ func TestGateway(t *testing.T) {
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1"], interval: 1s, retries: 60 }
   files:
     image: busybox:1.37
-    command: ["sh", "-c", "mkdir -p /www && echo files of ${WHO} at ${FLASHPOINT_URL_FILES:-nowhere} > /www/index.html && exec httpd -f -p 80 -h /www"]
+    command: ["sh", "-c", "mkdir -p /www && echo files of ${WHO} at ${FILES_URL:-nowhere} > /www/index.html && exec httpd -f -p 80 -h /www"]
     ports: ["8080:80"]
+  echo:
+    image: busybox:1.37
+    command: ["sh", "-c", "mkdir -p /www/cgi-bin && printf '#!/bin/sh\\necho; env' > /www/cgi-bin/env && chmod +x /www/cgi-bin/env && exec httpd -f -p 80 -h /www"]
+    ports: ["8081:80"]
   cache:
     image: busybox:1.37
     command: ["nc", "-lk", "-p", "6379", "-e", "echo", "cache of ${WHO}"]
@@ -148,8 +150,7 @@ func TestGateway(t *testing.T) {
 volumes:
   data: { name: `+plain+` }
 `), 0o644)
-		cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
-		os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte("\n[[compose]]\nfiles = [\"compose.yaml\"]\nenv = { WHO = \"${FLASHPOINT_NAME}\" }\n\n[http]\nredact_fields = [\"token\"]\n")...), 0o644)
+		writeConfig(t, root, fmt.Sprintf("compose = \"compose.yaml\"\n\n[env]\nWHO = \"$WORKTREE\"\nFILES_URL = \"http://files.$WORKTREE.localhost:%d\"\n\n", port)+apiConfig+webConfig())
 	}
 	var wg sync.WaitGroup
 	for _, n := range names {
@@ -166,63 +167,87 @@ volumes:
 	}
 
 	_, js := fp(t, state, src, "ls", "--json")
-	var ls []struct {
-		Name        string
-		URLs, Addrs map[string]string
-		Local       map[string]string
-	}
+	var ls []daemon.Info
 	if err := json.Unmarshal([]byte(js), &ls); err != nil || len(ls) != 2 {
 		t.Fatalf("ls: %v %s", err, js)
 	}
 	for i, w := range ls {
 		other := ls[1-i].Name
 		url := func(sub string) string { return fmt.Sprintf("http://%s%s.localhost:%d", sub, w.Name, port) }
-		if body, err := get(url("api.") + "/api/hello"); err != nil || !strings.Contains(body, "Hello from Go") {
-			t.Errorf("%s API: %q %v", w.Name, body, err)
+		at := map[string]event.Service{}
+		for _, s := range w.Status.Services {
+			at[s.Name] = s
+		}
+		// Its name, and any name in front of it, which the server may read.
+		for _, u := range []string{url("api."), url("tenant.api."), "http://" + w.Status.Component("api").Local} {
+			if body, err := get(u + "/api/hello"); err != nil || !strings.Contains(body, "Hello from Go") {
+				t.Errorf("%s: %q %v", u, body, err)
+			}
+		}
+		if got := w.Status.Component("api").URL; got != url("api.") {
+			t.Errorf("%s says the API is at %s", w.Name, got)
 		}
 		// The stub web server answers 404 with Go's own page.
-		if body, _ := get(url("")); body != "404 page not found\n" {
+		if body, _ := get(url("web.")); body != "404 page not found\n" {
 			t.Errorf("%s web: %q", w.Name, body)
+		}
+		if body, err := get(url("")); err != nil || !strings.Contains(body, url("api.")) || !strings.Contains(body, url("files.")) || strings.Contains(body, other) {
+			t.Errorf("%s page: %q %v", w.Name, body, err)
 		}
 		if body, err := get(url("files.")); err != nil || !strings.Contains(body, "files of "+w.Name+" at "+url("files.")) {
 			t.Errorf("%s files: %q %v", w.Name, body, err)
 		}
-		if w.URLs["files"] != url("files.") || w.Addrs["postgres"] != fmt.Sprintf("postgres.%s.localhost:%d", w.Name, pg) {
-			t.Errorf("%s addresses: %v %v", w.Name, w.URLs, w.Addrs)
+		if at["files"].Address != url("files.") || at["postgres"].Address != fmt.Sprintf("postgres.%s.localhost:%d", w.Name, pg) {
+			t.Errorf("%s addresses: %+v", w.Name, w.Status.Services)
 		}
-		own, err := pgHasDatabase(w.Addrs["postgres"], w.Name)
-		theirs, err2 := pgHasDatabase(w.Addrs["postgres"], other)
+		own, err := pgHasDatabase(at["postgres"].Address, w.Name)
+		theirs, err2 := pgHasDatabase(at["postgres"].Address, other)
 		if !own || theirs || err != nil || err2 != nil {
 			t.Errorf("%s postgres: own database %v (%v), the other's %v (%v)", w.Name, own, err, theirs, err2)
 		}
-		// The stack's own processes need no hostname.
-		if body, err := get(fmt.Sprintf("http://127.0.0.1:%d/_flashpoint/%s/api/hello", port, w.Name)); err != nil || !strings.Contains(body, "Hello from Go") {
-			t.Errorf("%s API by path: %q %v", w.Name, body, err)
+		if body, err := get("http://" + at["files"].Local); err != nil || !strings.Contains(body, "files of "+w.Name) {
+			t.Errorf("%s files at %s: %q %v", w.Name, at["files"].Local, body, err)
 		}
-		if body, err := get("http://" + w.Local["files"]); err != nil || !strings.Contains(body, "files of "+w.Name) {
-			t.Errorf("%s files at %s: %q %v", w.Name, w.Local["files"], body, err)
+		// A server sees the request as sent: nothing says it came through
+		// Docker, and what a tunnel says of its client is kept.
+		if body, err := get(url("echo.") + "/cgi-bin/env"); err != nil || !strings.Contains(body, "HTTP_HOST=echo."+w.Name) || strings.Contains(body, "REAL_IP") || strings.Contains(body, "FORWARDED_FOR") {
+			t.Errorf("%s: %v, and the server sees\n%s", w.Name, err, body)
+		}
+		req, _ := http.NewRequest("GET", url("echo.")+"/cgi-bin/env", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.7")
+		if resp, err := client.Do(req); err != nil {
+			t.Error(err)
+		} else {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !strings.Contains(string(b), "FORWARDED_FOR=203.0.113.7\n") {
+				t.Errorf("%s: a tunnel's client became\n%s", w.Name, b)
+			}
 		}
 		// Redis cannot name a host, so it has a port of its own.
-		if c, err := net.DialTimeout("tcp", w.Addrs["cache"], 5*time.Second); err != nil {
+		if c, err := net.DialTimeout("tcp", at["cache"].Address, 5*time.Second); err != nil {
 			t.Errorf("%s cache: %v", w.Name, err)
 		} else {
 			b, _ := io.ReadAll(c)
 			c.Close()
 			if string(b) != "cache of "+w.Name+"\n" {
-				t.Errorf("%s cache at %s: %q", w.Name, w.Addrs["cache"], b)
+				t.Errorf("%s cache at %s: %q", w.Name, at["cache"].Address, b)
 			}
 		}
+	}
+	if body, err := get(fmt.Sprintf("http://api.nope.localhost:%d/", port)); err == nil || !strings.Contains(body, "Is <code>nope</code> up?") {
+		t.Errorf("a worktree that is not up: %q %v", body, err)
 	}
 
 	// A container's log, by its service's name.
 	if code, out := fp(t, state, roots["gw-alpha"], "logs", "postgres", "-n", "50"); code != 0 || !strings.Contains(out, "ready to accept connections") {
 		t.Errorf("logs postgres: %d %s", code, out)
 	}
-	if code, out := fp(t, state, roots["gw-alpha"], "logs", "nope"); code == 0 || !strings.Contains(out, "cache, files, postgres") {
+	if code, out := fp(t, state, roots["gw-alpha"], "logs", "nope"); code == 0 || !strings.Contains(out, "cache, echo, files, postgres") {
 		t.Errorf("logs nope: %d %s", code, out)
 	}
 
-	if code, out := fp(t, state, roots["gw-beta"], "env", "FLASHPOINT_URL_FILES"); code != 0 || out != fmt.Sprintf("http://files.gw-beta.localhost:%d\n", port) {
+	if code, out := fp(t, state, roots["gw-beta"], "env", "WORKTREE"); code != 0 || out != "gw-beta\n" {
 		t.Errorf("env: %d %q", code, out)
 	}
 	if code, out := fp(t, state, roots["gw-beta"], "env"); code != 0 || !strings.Contains(out, "FLASHPOINT_ADDR_CACHE=localhost:") || strings.Contains(out, "PATH=") {
@@ -234,7 +259,7 @@ volumes:
 
 	// Capture, in one worktree only, from the moment "on" returns.
 	root, base := roots["gw-alpha"], fmt.Sprintf("http://api.gw-alpha.localhost:%d", port)
-	if code, out := httpCLI(t, root, "on"); code != 0 || !strings.Contains(out, "http capture on · "+base) {
+	if code, out := httpCLI(t, root, "on"); code != 0 || !strings.Contains(out, "http capture on for api") {
 		t.Fatalf("on: %d %s", code, out)
 	}
 	req, _ := http.NewRequest("GET", base+"/api/hello?token=s3cret", nil)
@@ -244,7 +269,8 @@ volumes:
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	get(fmt.Sprintf("http://127.0.0.1:%d/_flashpoint/gw-alpha/nope", port)) // by path, recorded without it
+	get(base + "/nope")
+	get(fmt.Sprintf("http://web.gw-alpha.localhost:%d/", port)) // not asked for
 	get(fmt.Sprintf("http://api.gw-beta.localhost:%d/api/hello", port))
 	code, out := httpCLI(t, root, "--json")
 	if lines := strings.Split(strings.TrimSpace(out), "\n"); code != 0 || len(lines) != 2 || !strings.Contains(lines[0], "Hello from Go") {
@@ -261,6 +287,20 @@ volumes:
 	}
 	if code, out := httpCLI(t, roots["gw-beta"]); code != 0 || strings.TrimSpace(out) != "" {
 		t.Fatalf("beta recorded with capture off: %s", out)
+	}
+
+	if code, out := httpCLI(t, root, "on", "web", "files"); code != 0 || !strings.Contains(out, "on for web, files") {
+		t.Fatalf("on web files: %d %s", code, out)
+	}
+	get(fmt.Sprintf("http://files.gw-alpha.localhost:%d/", port))
+	if code, out := httpCLI(t, root, "files"); code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(out, "files of gw-alpha") && !strings.Contains(out, "200") {
+		t.Fatalf("a container's requests: %d %s", code, out)
+	}
+	if code, out := httpCLI(t, root, "on", "cache"); code == 0 || !strings.Contains(out, "api, web, echo, files") {
+		t.Fatalf("on cache: %d %s", code, out)
+	}
+	if code, out := httpCLI(t, root, "on"); code != 0 {
+		t.Fatalf("on: %d %s", code, out)
 	}
 
 	// An API restart: the gateway tries again until the new server answers.
@@ -307,7 +347,7 @@ volumes:
 	}
 
 	// Without containers too, up --wait returns only once the name works.
-	bare := autoProject(t, src, "gw-bare")
+	bare := project(t, src, "gw-bare")
 	if code, out := fp(t, state, bare, "up", "--wait"); code != 0 {
 		t.Fatalf("up gw-bare: exit %d: %s", code, out)
 	}
@@ -320,17 +360,17 @@ volumes:
 	if code, out := fp(t, state, roots["gw-beta"], "down", "--purge"); code != 0 {
 		t.Fatalf("down --purge: %d %s", code, out)
 	}
-	left, _ := exec.Command("docker", "network", "ls", "-q", "--filter", "label=com.docker.compose.project=gw-beta").Output()
+	left, _ := exec.Command("docker", "network", "ls", "-q", "--filter", "label=com.docker.compose.project="+runner.Project("gw-beta")).Output()
 	if err := exec.Command("docker", "volume", "inspect", plain).Run(); err != nil {
 		t.Fatalf("the purge removed %s, which is not this worktree's", plain)
 	}
-	if err := exec.Command("docker", "volume", "inspect", "gw-beta_data").Run(); err == nil {
+	if err := exec.Command("docker", "volume", "inspect", runner.Project("gw-beta")+"_data").Run(); err == nil {
 		t.Error("the purge left the worktree's own volume")
 	}
-	if got := containers(t, "gw-beta") + string(left); got != "" {
+	if got := containers(t, runner.Project("gw-beta")) + string(left); got != "" {
 		t.Errorf("left behind: %q", got)
 	}
-	if _, err := get(fmt.Sprintf("http://api.gw-beta.localhost:%d/", port)); err == nil {
+	if _, err := get(fmt.Sprintf("http://api.gw-beta.localhost:%d/api/hello", port)); err == nil {
 		t.Error("beta still answers")
 	}
 	if code, out := fp(t, state, src, "daemon", "stop"); code != 0 {

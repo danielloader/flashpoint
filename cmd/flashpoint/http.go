@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,26 +18,26 @@ import (
 	"github.com/danielloader/flashpoint/internal/runner"
 )
 
-const httpUsage = `Usage: flashpoint http [--failed] [--since-build] [-n 20] [--path /api/x] [--json|--har] [-f]
+const httpUsage = `Usage: flashpoint http on [name...]      record requests to these components or containers;
+                                       by default, the components flashpoint rebuilds
+       flashpoint http off|status [--json]
+       flashpoint http [name...] [--failed] [--since-build] [-n 20] [--path /x] [--json|--har] [-f]
        flashpoint http show <id> [--json]
-       flashpoint http on|off|status [--json]
 
-Lists the requests that reached the API through the daemon's gateway while
-capture was on. Requests to the API's own port are not recorded.
+Records requests that go through their hostnames. Those to a component's own port are not seen.
 
 `
 
 // httpCmd reads and switches the worktree's HTTP capture, over its control
 // socket.
 func httpCmd(args []string, stdout, stderr io.Writer) int {
-	var verb string
 	fs := flag.NewFlagSet("flashpoint http", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("C", ".", "the project, as for flashpoint")
 	asJSON := fs.Bool("json", false, "print JSON: one exchange per line, for jq")
 	asHAR := fs.Bool("har", false, "print the exchanges as a HAR 1.2 file")
 	failed := fs.Bool("failed", false, "only failures: 4xx, 5xx, or no response from the app")
-	since := fs.Bool("since-build", false, "only what the latest running build answered")
+	since := fs.Bool("since-build", false, "only what each component's running build answered")
 	n := fs.Int("n", 20, "the last n exchanges; 0 for all kept")
 	path := fs.String("path", "", "only URLs at or under this `path`")
 	follow := fs.Bool("f", false, "keep printing new exchanges")
@@ -44,25 +45,19 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, httpUsage)
 		fs.PrintDefaults()
 	}
-	// Flags may come before or after the words: http show 3 --json.
-	var rest []string
-	for {
-		if code, done := parse(fs, args); done {
-			return code
-		}
-		if args = fs.Args(); len(args) == 0 {
-			break
-		}
-		rest, args = append(rest, args[0]), args[1:]
+	rest, code, done := words(fs, args)
+	if done {
+		return code
 	}
-	if verb == "" && len(rest) > 0 {
+	verb := ""
+	if len(rest) > 0 && slices.Contains([]string{"on", "off", "status", "show"}, rest[0]) {
 		verb, rest = rest[0], rest[1:]
 	}
-	if verb == "show" && len(rest) == 0 {
-		return fail(stderr, exitUsage, errors.New("flashpoint http show needs an exchange id, from flashpoint http"))
-	}
-	if verb != "show" && len(rest) > 0 || len(rest) > 1 {
-		return fail(stderr, exitUsage, fmt.Errorf("unexpected %q", rest[len(rest)-1]))
+	switch {
+	case verb == "show" && len(rest) != 1:
+		return fail(stderr, exitUsage, errors.New("flashpoint http show needs one exchange id, from flashpoint http"))
+	case (verb == "off" || verb == "status") && len(rest) > 0:
+		return fail(stderr, exitUsage, fmt.Errorf("unexpected %q", rest[0]))
 	}
 	root, err := config.FindRoot(*dir)
 	if err != nil {
@@ -75,7 +70,7 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 	switch verb {
 	case "on", "off":
 		c.Timeout = 20 * time.Second // it answers once the gateway acts on it
-		return printCaptureStatus(c.Post("http://flashpoint/http/capture?state="+verb, "", nil))(*asJSON, stdout, stderr)
+		return printCaptureStatus(c.Post("http://flashpoint/http/capture?"+url.Values{"state": {verb}, "name": rest}.Encode(), "", nil))(*asJSON, stdout, stderr)
 	case "status":
 		c.Timeout = 5 * time.Second
 		return printCaptureStatus(c.Get("http://flashpoint/http/capture"))(*asJSON, stdout, stderr)
@@ -96,15 +91,13 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprint(stdout, capture.Detail(e))
 		return exitOK
-	case "":
-	default:
-		return fail(stderr, exitUsage, fmt.Errorf("unknown http command %q; use on, off, status or show", verb))
 	}
 
 	if *asHAR && (*follow || *asJSON) {
 		return fail(stderr, exitUsage, errors.New("--har does not combine with -f or --json"))
 	}
 	q := url.Values{"n": {strconv.Itoa(*n)}}
+	q["to"] = rest
 	if *failed {
 		q.Set("failed", "1")
 	}
@@ -146,25 +139,11 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if *asHAR {
-		st, err := captureStatus(c)
-		if err != nil {
-			return fail(stderr, exitError, err)
-		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		enc.Encode(capture.ToHAR(all, strings.TrimPrefix(st.URL, "http://"), versionString()))
+		enc.Encode(capture.ToHAR(all, versionString()))
 	}
 	return exitOK
-}
-
-func captureStatus(c *http.Client) (capture.Status, error) {
-	var st capture.Status
-	resp, err := c.Get("http://flashpoint/http/capture")
-	if err != nil {
-		return st, err
-	}
-	defer resp.Body.Close()
-	return st, json.NewDecoder(resp.Body).Decode(&st)
 }
 
 // readOK returns the body of a 200 response, or nil and an exit code after
@@ -199,10 +178,10 @@ func printCaptureStatus(resp *http.Response, err error) func(bool, io.Writer, io
 			return fail(stderr, exitError, err)
 		}
 		state := "off"
-		if st.Capture {
-			state = "on"
+		if len(st.On) > 0 {
+			state = "on for " + strings.Join(st.On, ", ")
 		}
-		fmt.Fprintf(stdout, "http capture %s · %s · %d exchanges kept\n", state, st.URL, st.Kept)
+		fmt.Fprintf(stdout, "http capture %s · %d exchanges kept\n", state, st.Kept)
 		if st.File != "" {
 			fmt.Fprintf(stdout, "file: %s\n", st.File)
 		}

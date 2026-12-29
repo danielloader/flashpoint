@@ -35,7 +35,7 @@ func (l *logger) errorf(src event.Source, format string, args ...any) uint64 {
 func (l *logger) update(f func(*event.Status)) {
 	l.mu.Lock()
 	f(&l.st)
-	st := l.st
+	st := l.st.Clone()
 	l.mu.Unlock()
 	l.sink.Status(st)
 }
@@ -43,5 +43,5 @@ func (l *logger) update(f func(*event.Status)) {
 func (l *logger) status() event.Status {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.st
+	return l.st.Clone()
 }

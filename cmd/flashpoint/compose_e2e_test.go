@@ -5,13 +5,15 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/daemon"
+	"github.com/danielloader/flashpoint/internal/runner"
 )
 
 // dockerReady skips the test without a Docker engine (CI's macOS runners).
@@ -39,9 +41,12 @@ func TestComposeLifecycle(t *testing.T) {
 	dockerReady(t)
 	state, _ := filepath.EvalSymlinks(t.TempDir())
 	src, _ := filepath.EvalSymlinks(t.TempDir())
-	root := autoProject(t, src, "boxed")
-	project := fmt.Sprintf("fp-e2e-%d", os.Getpid())
-	t.Cleanup(func() { exec.Command("docker", "compose", "-p", project, "down", "-v").Run() })
+	name := fmt.Sprintf("fp-e2e-%d", os.Getpid())
+	root, stack := project(t, src, name), runner.Project(name)
+	t.Cleanup(func() {
+		fp(t, state, src, "daemon", "stop")
+		exec.Command("docker", "compose", "-p", stack, "down", "-v").Run()
+	})
 
 	os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
   svc:
@@ -54,12 +59,7 @@ func TestComposeLifecycle(t *testing.T) {
       start_period: 30s
       start_interval: 1s
 `), 0o644)
-	cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
-	os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte(fmt.Sprintf(`
-[[compose]]
-files = ["compose.yaml"]
-project = "%s"
-`, project))...), 0o644)
+	writeConfig(t, root, "compose = \"compose.yaml\"\n\n"+apiConfig+webConfig())
 
 	url := ""
 	up := func() {
@@ -70,34 +70,35 @@ project = "%s"
 		// This daemon runs no gateway, so the port the file publishes is
 		// replaced with one of the worktree's own.
 		_, js := fp(t, state, root, "ls", "--json")
-		var ls []struct{ URLs map[string]string }
-		if err := json.Unmarshal([]byte(js), &ls); err != nil || len(ls) != 1 || strings.HasSuffix(ls[0].URLs["svc"], ":8080") {
+		var ls []daemon.Info
+		if err := json.Unmarshal([]byte(js), &ls); err != nil || len(ls) != 1 || len(ls[0].Status.Services) != 1 {
 			t.Fatalf("ls: %v %s", err, js)
 		}
-		if url != "" && ls[0].URLs["svc"] != url {
-			t.Fatalf("the service moved from %s to %s", url, ls[0].URLs["svc"])
+		now := ls[0].Status.Services[0].Address
+		if strings.HasSuffix(now, ":8080") || url != "" && now != url {
+			t.Fatalf("the service is at %s, was at %q", now, url)
 		}
-		url = ls[0].URLs["svc"]
+		url = now
 		if body, err := get(url); err != nil || !strings.Contains(body, "hello-from-svc") {
 			t.Fatalf("svc: %q %v", body, err)
 		}
-		if got := containers(t, project); got != "svc running" {
+		if got := containers(t, stack); got != "svc running" {
 			t.Fatalf("containers: %q", got)
 		}
 	}
 	up()
-	// The API started only once the containers were healthy.
+	// The components started only once the containers were healthy.
 	_, logs := fp(t, state, root, "logs", "all", "--all", "-n", "200")
-	ready, api := strings.Index(logs, "compose: "+project+" ready"), strings.Index(logs, "api ▸ ready in")
+	ready, api := strings.Index(logs, "compose: "+stack+" ready"), strings.Index(logs, "▸ ready in ")
 	if ready < 0 || api < 0 || ready > api {
-		t.Fatalf("compose ready at %d, API ready at %d:\n%s", ready, api, logs)
+		t.Fatalf("compose ready at %d, a component ready at %d:\n%s", ready, api, logs)
 	}
 
 	// A stop keeps the containers (and volumes) for next time.
 	if code, out := fp(t, state, src, "daemon", "stop"); code != 0 {
 		t.Fatalf("daemon stop: %d %s", code, out)
 	}
-	if got := containers(t, project); got != "svc exited" {
+	if got := containers(t, stack); got != "svc exited" {
 		t.Fatalf("after stop: %q", got)
 	}
 	up()
@@ -106,7 +107,7 @@ project = "%s"
 	if code, out := fp(t, state, root, "down", "--purge"); code != 0 || !strings.Contains(out, "containers and volumes removed") {
 		t.Fatalf("down --purge: %d %s", code, out)
 	}
-	if got := containers(t, project); got != "" {
+	if got := containers(t, stack); got != "" {
 		t.Fatalf("after purge: %q", got)
 	}
 	fp(t, state, src, "daemon", "stop")
@@ -119,14 +120,11 @@ func TestRemovedWorktreeLosesItsContainers(t *testing.T) {
 	t.Setenv("FLASHPOINT_WORKTREE_CHECK", "200ms")
 	state, _ := filepath.EvalSymlinks(t.TempDir())
 	src, _ := filepath.EvalSymlinks(t.TempDir())
-	root := autoProject(t, src, "doomed")
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
-	svcPort := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	project := fmt.Sprintf("fp-e2e-gone-%d", svcPort)
+	name := fmt.Sprintf("fp-e2e-gone-%d", os.Getpid())
+	root, stack := project(t, src, name), runner.Project(name)
 	t.Cleanup(func() {
-		exec.Command("docker", "compose", "-p", project, "down", "-v").Run()
 		fp(t, state, src, "daemon", "stop")
+		exec.Command("docker", "compose", "-p", stack, "down", "-v").Run()
 	})
 	os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
   svc:
@@ -136,30 +134,29 @@ func TestRemovedWorktreeLosesItsContainers(t *testing.T) {
 volumes:
   data:
 `), 0o644)
-	cfg, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
-	os.WriteFile(filepath.Join(root, "flashpoint.toml"), append(cfg, []byte(fmt.Sprintf("\n[[compose]]\nfiles = [\"compose.yaml\"]\nproject = %q\n", project))...), 0o644)
+	writeConfig(t, root, "compose = \"compose.yaml\"\n\n"+apiConfig)
 	if code, out := fp(t, state, root, "up", "--wait"); code != 0 {
 		t.Fatalf("up: exit %d: %s", code, out)
 	}
 	volumes := func() string {
-		out, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project="+project).Output()
+		out, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project="+stack).Output()
 		return strings.TrimSpace(string(out))
 	}
-	if containers(t, project) != "svc running" || volumes() == "" {
-		t.Fatalf("before: %q, volumes %q", containers(t, project), volumes())
+	if containers(t, stack) != "svc running" || volumes() == "" {
+		t.Fatalf("before: %q, volumes %q", containers(t, stack), volumes())
 	}
 
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(60 * time.Second)
-	for containers(t, project) != "" || volumes() != "" {
+	for containers(t, stack) != "" || volumes() != "" {
 		if time.Now().After(deadline) {
-			t.Fatalf("left behind: containers %q, volumes %q", containers(t, project), volumes())
+			t.Fatalf("left behind: containers %q, volumes %q", containers(t, stack), volumes())
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if _, out := fp(t, state, src, "ls"); strings.Contains(out, "doomed") {
+	if _, out := fp(t, state, src, "ls"); strings.Contains(out, name) {
 		t.Fatalf("still listed:\n%s", out)
 	}
 }

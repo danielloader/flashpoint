@@ -3,378 +3,168 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// Overrides are the command-line flags; the zero value overrides nothing.
-type Overrides struct {
-	APIPort *int
-	WebPort *int
-	NoWeb   bool
-	NoWatch bool
-	Args    []string
-	// Logs are the --log-* flags; their paths are already absolute.
-	Logs     Logs
-	LogTimes *bool
-	// Allocate picks a port for a port = "auto"; key names it ("api.port",
-	// "web.port", "ports.db"), so a caller can give back the same port as
-	// last time. nil: any free port.
-	Allocate func(key string) (int, error)
-}
-
-// Plan is everything flashpoint needs to run, from flashpoint.toml and the
-// flags, which win.
+// Plan is everything flashpoint needs to run a worktree, from its
+// flashpoint.toml.
 type Plan struct {
 	Root       string
 	ConfigFile string
+	Components []ComponentPlan
+	Env        []string // for every component and compose; not yet expanded
+	EnvFiles   []string // absolute
+	Compose    *ComposePlan
+}
 
-	// Build and Run are shell commands; Build may be empty.
+// ComponentPlan is one component, resolved.
+type ComponentPlan struct {
+	Name  string
+	Dir   string // absolute
 	Build string
 	Run   string
-	// Args follow "--" on the command line and are appended to Run.
-	Args     []string
-	Env      []string
-	EnvFiles []string // absolute, read in order for every process
-	// APIPort is where the API listens, $FLASHPOINT_API_PORT.
-	APIPort int
-	HTTP    HTTPPlan
-	// ReadyTimeout bounds the wait for a new server to accept on APIPort.
+	Watch []string
+	// Exclude includes DefaultExclude.
+	Exclude []string
+	Env     []string // not yet expanded
+	// Port is its $PORT; 0 when it has no address.
+	Port         int
 	ReadyTimeout time.Duration
 	StopSignal   syscall.Signal
 	StopTimeout  time.Duration
-
-	Web *WebPlan // nil when there is no [web] table or it is disabled
-
-	// Ports are the named ports from [ports], resolved.
-	Ports   map[string]int
-	Compose []ComposePlan
-	// Services are the ports of the compose stacks' services. The runner
-	// fills them in (runner.Prepare), as only compose can read its files.
-	Services []Service
-
-	Logs     LogPlan
-	Watch    bool     // rebuild on file changes, not only on request
-	Include  []string // api.watch
-	Exclude  []string
-	Debounce time.Duration
 }
 
-// HTTPPlan configures the HTTP capture.
-type HTTPPlan struct {
-	Capture       bool
-	MaxBody       int64
-	RedactHeaders []string
-	RedactFields  []string
-}
+// Rebuilt reports whether flashpoint, not the component itself, brings a
+// change to it.
+func (c ComponentPlan) Rebuilt() bool { return c.Build != "" || len(c.Watch) > 0 }
 
-// LogPlan says where each stream is teed; a stream without a path is kept
-// in memory only.
-type LogPlan struct {
-	Paths      map[string]string // api, web, flashpoint, all
-	Timestamps bool
-	Truncate   bool
-	MaxSize    int64
-}
+// Key names its port for allocation and the daemon's registry.
+func (c ComponentPlan) Key() string { return c.Name + ".port" }
 
-const defaultLogMaxSize = 10 << 20
-
-func resolveLogs(root string, f, o Logs, times *bool) LogPlan {
-	abs := func(p, base string) string {
-		if p == "" || filepath.IsAbs(p) {
-			return p
-		}
-		return filepath.Join(base, p)
-	}
-	lp := LogPlan{Paths: map[string]string{}, Timestamps: true, Truncate: f.Truncate || o.Truncate, MaxSize: defaultLogMaxSize}
-	for _, src := range []struct {
-		l    Logs
-		base string
-	}{{f, root}, {o, ""}} {
-		if d := abs(src.l.Dir, src.base); d != "" {
-			for _, name := range []string{"api", "web", "flashpoint", "all"} {
-				lp.Paths[name] = filepath.Join(d, name+".log")
-			}
-		}
-		for name, p := range map[string]string{"api": src.l.API, "web": src.l.Web, "flashpoint": src.l.Flashpoint, "all": src.l.All} {
-			if p != "" {
-				lp.Paths[name] = abs(p, src.base)
-			}
-		}
-	}
-	if f.Timestamps != nil {
-		lp.Timestamps = *f.Timestamps
-	}
-	if times != nil {
-		lp.Timestamps = *times
-	}
-	if f.MaxSize.Bytes > 0 {
-		lp.MaxSize = f.MaxSize.Bytes
-	}
-	if o.MaxSize.Bytes > 0 {
-		lp.MaxSize = o.MaxSize.Bytes
-	}
-	return lp
-}
-
-// ComposePlan is one compose stack to run; Project and Env are not yet
-// expanded, since they may use the ports' variables.
+// ComposePlan is the worktree's compose stack.
 type ComposePlan struct {
-	Files    []string // absolute
-	Services []string
-	Project  string
-	Env      []string
-	// Override is a compose file flashpoint wrote for this stack, which `up`
-	// adds after Files; "" for none.
+	Files []string // absolute
+	// Override is a compose file flashpoint wrote, which `up` adds after
+	// Files. Names are the stack's services and Services their ports. The
+	// runner fills these in (runner.Prepare), as only compose can read its
+	// files.
 	Override string
-	// Names are the stack's services, for reading their logs.
-	Names []string
+	Names    []string
+	Services []Service
 }
 
-var portName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-
-// PortKeys are the plan's ports by config key: "api.port", "web.port",
-// "ports.<name>" and "compose.<service>.<container port>".
-func (p *Plan) PortKeys() map[string]int {
-	m := map[string]int{"api.port": p.APIPort}
-	if p.Web != nil {
-		m["web.port"] = p.Web.Port
-	}
-	for name, n := range p.Ports {
-		m["ports."+name] = n
-	}
-	for _, s := range p.Services {
-		if s.Port > 0 {
-			m[s.Key()] = s.Port
+// Component returns the named component, or nil.
+func (p *Plan) Component(name string) *ComponentPlan {
+	for i := range p.Components {
+		if p.Components[i].Name == name {
+			return &p.Components[i]
 		}
-	}
-	return m
-}
-
-// PortVar is the environment variable a named port is exported as.
-func PortVar(name string) string { return "FLASHPOINT_PORT_" + strings.ToUpper(name) }
-
-// WebPlan is how to run the dev server.
-type WebPlan struct {
-	Dir  string
-	Argv []string
-	Port int
-	Env  []string
-}
-
-// APIDisplayURL is the address shown to a person.
-func (p *Plan) APIDisplayURL() string { return fmt.Sprintf("http://localhost:%d", p.APIPort) }
-
-// WebURL is the dev server's address, or "" without one.
-func (p *Plan) WebURL() string {
-	if p.Web == nil {
-		return ""
-	}
-	return fmt.Sprintf("http://localhost:%d", p.Web.Port)
-}
-
-// Resolve builds the Plan for the project at root. It reports every missing
-// required key at once.
-func Resolve(root string, f File, o Overrides) (*Plan, error) {
-	p := &Plan{
-		Root:         root,
-		ConfigFile:   filepath.Join(root, FileName),
-		Build:        strings.TrimSpace(f.API.Build),
-		Run:          strings.TrimSpace(f.API.Run),
-		Args:         o.Args,
-		ReadyTimeout: or(f.API.ReadyTimeout.Duration, 15*time.Second),
-		Logs:         resolveLogs(root, f.Logs, o.Logs, o.LogTimes),
-		Watch:        !o.NoWatch && (f.Watch.Enabled == nil || *f.Watch.Enabled),
-		Include:      f.API.Watch,
-		Exclude:      f.Watch.Exclude,
-		Debounce:     or(f.Watch.Debounce.Duration, 150*time.Millisecond),
-		StopTimeout:  or(f.API.StopTimeout.Duration, 10*time.Second),
-		Env:          envList(f.API.Env),
-	}
-	var missing []string
-	if p.Run == "" {
-		missing = append(missing, `api.run, the command that starts the server (e.g. "$OUT")`)
-	}
-	if p.Watch && len(p.Include) == 0 {
-		missing = append(missing, `api.watch, the files that rebuild the server (e.g. ["**/*.go", "go.mod"]), or set watch.enabled = false`)
-	}
-	apiPort, err := port("api.port", o.APIPort, f.API.Port, o.Allocate)
-	if errors.Is(err, errNoPort) {
-		missing = append(missing, `api.port, the port your server listens on, or "auto" (or --api-port)`)
-	} else if err != nil {
-		return nil, err
-	}
-
-	var web *Web
-	enabled := f.Web.Enabled == nil || *f.Web.Enabled
-	if !o.NoWeb && enabled && f.Web.configured() {
-		web = &f.Web
-		if strings.TrimSpace(web.Command) == "" {
-			missing = append(missing, `web.command, the command that starts the dev server (e.g. "pnpm run dev")`)
-		}
-		if o.WebPort == nil && web.Port == nil {
-			missing = append(missing, `web.port, the port your dev server listens on, or "auto" (or --web-port)`)
-		}
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("%s is missing:\n  %s", FileName, strings.Join(missing, "\n  "))
-	}
-
-	sig, err := ParseSignal(first(f.API.StopSignal, "SIGINT"))
-	if err != nil {
-		return nil, err
-	}
-	p.StopSignal = sig
-	if p.APIPort, err = checkPort("API", apiPort); err != nil {
-		return nil, err
-	}
-	p.HTTP = HTTPPlan{Capture: f.HTTP.Capture, MaxBody: f.HTTP.MaxBody.Bytes, RedactHeaders: f.HTTP.RedactHeaders, RedactFields: f.HTTP.RedactFields}
-	if p.HTTP.MaxBody == 0 {
-		p.HTTP.MaxBody = defaultMaxBody
-	}
-	for _, name := range f.EnvFiles {
-		if !filepath.IsAbs(name) {
-			name = filepath.Join(root, name)
-		}
-		p.EnvFiles = append(p.EnvFiles, filepath.Clean(name))
-	}
-	if err := resolveExtras(p, root, f, o.Allocate); err != nil {
-		return nil, err
-	}
-	if web == nil {
-		return p, nil
-	}
-
-	dir := first(web.Dir, ".")
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(root, dir)
-	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		return nil, fmt.Errorf("web.dir %q is not a directory", web.Dir)
-	}
-	w := &WebPlan{Dir: filepath.Clean(dir), Env: envList(web.Env), Argv: []string{"sh", "-c", web.Command}}
-	n, err := port("web.port", o.WebPort, web.Port, o.Allocate)
-	if err != nil {
-		return nil, err
-	}
-	if w.Port, err = checkPort("web", n); err != nil {
-		return nil, err
-	}
-	if w.Port == p.APIPort {
-		return nil, fmt.Errorf("the API and web ports are both %d", w.Port)
-	}
-	for name, n := range p.Ports {
-		if n == w.Port {
-			return nil, fmt.Errorf("ports.%s and the web port are both %d", name, n)
-		}
-	}
-	p.Web = w
-	return p, nil
-}
-
-const defaultMaxBody = 64 << 10
-
-// resolveExtras fills in the named ports and the compose stacks.
-func resolveExtras(p *Plan, root string, f File, allocate func(string) (int, error)) error {
-	names := make([]string, 0, len(f.Ports))
-	for name := range f.Ports {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	p.Ports = map[string]int{}
-	seen := map[int]string{p.APIPort: "the API port"}
-	for _, name := range names {
-		if !portName.MatchString(name) {
-			return fmt.Errorf("ports.%s: a port's name is lower-case letters, digits and _, starting with a letter", name)
-		}
-		n, err := port("ports."+name, nil, f.Ports[name], allocate)
-		if err != nil {
-			return err
-		}
-		if n, err = checkPort("ports."+name, n); err != nil {
-			return err
-		}
-		if other, ok := seen[n]; ok {
-			return fmt.Errorf("ports.%s and %s are both %d", name, other, n)
-		}
-		seen[n] = "ports." + name
-		p.Ports[name] = n
-	}
-	for i, c := range f.Compose {
-		if len(c.Files) == 0 {
-			return fmt.Errorf("compose #%d has no files", i+1)
-		}
-		cp := ComposePlan{Services: c.Services, Project: c.Project, Env: envList(c.Env)}
-		for _, name := range c.Files {
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(root, name)
-			}
-			if _, err := os.Stat(name); err != nil {
-				return fmt.Errorf("compose #%d: %w", i+1, err)
-			}
-			cp.Files = append(cp.Files, filepath.Clean(name))
-		}
-		p.Compose = append(p.Compose, cp)
 	}
 	return nil
 }
 
-// configured reports whether flashpoint.toml has a [web] table with anything
-// in it.
-func (w Web) configured() bool {
-	return w.Enabled != nil || w.Dir != "" || w.Command != "" || w.Port != nil || len(w.Env) > 0
+// Services are the compose stack's ports.
+func (p *Plan) Services() []Service {
+	if p.Compose == nil {
+		return nil
+	}
+	return p.Compose.Services
 }
 
-var errNoPort = errors.New("no port")
-
-// port is the flag's value, else the file's: a number, or "auto" for one
-// from allocate (any free port when nil).
-func port(key string, flag *int, file any, allocate func(string) (int, error)) (int, error) {
-	if flag != nil {
-		return *flag, nil
+// PortKeys are the plan's ports by key, for the daemon to give back.
+func (p *Plan) PortKeys() map[string]int {
+	m := map[string]int{}
+	for _, c := range p.Components {
+		if c.Port > 0 {
+			m[c.Key()] = c.Port
+		}
 	}
-	switch v := file.(type) {
-	case nil:
-		return 0, errNoPort
-	case int64:
-		return int(v), nil
-	case string:
-		if v != "auto" {
-			break
+	for _, s := range p.Services() {
+		m[s.Key()] = s.Port
+	}
+	return m
+}
+
+// Resolve builds the Plan for the project at root. allocate gives a free
+// port that stays the worktree's own; key names what for.
+func Resolve(root string, f File, allocate func(key string) (int, error)) (*Plan, error) {
+	p := &Plan{Root: root, ConfigFile: filepath.Join(root, FileName), Env: envList(f.Env)}
+	abs := func(name string) string {
+		if filepath.IsAbs(name) {
+			return filepath.Clean(name)
 		}
-		if allocate == nil {
-			allocate = func(string) (int, error) { return FreePort() }
+		return filepath.Join(root, name)
+	}
+	if len(f.Components) == 0 {
+		return nil, fmt.Errorf("%s has no components; add one, e.g.\n  [api]\n  build = \"go build -o bin/server ./cmd/server\"\n  run = \"bin/server\"\n  watch = [\"**/*.go\", \"go.mod\"]", FileName)
+	}
+	for _, name := range f.EnvFiles {
+		p.EnvFiles = append(p.EnvFiles, abs(name))
+	}
+	if len(f.Compose) > 0 {
+		p.Compose = &ComposePlan{}
+		for _, name := range f.Compose {
+			if _, err := os.Stat(abs(name)); err != nil {
+				return nil, fmt.Errorf("compose: %w", err)
+			}
+			p.Compose.Files = append(p.Compose.Files, abs(name))
 		}
-		n, err := allocate(key)
+	}
+	for _, c := range f.Components {
+		cp, err := resolveComponent(c, abs(c.Dir), allocate)
 		if err != nil {
-			return 0, fmt.Errorf("%s = \"auto\": %w", key, err)
+			return nil, fmt.Errorf("[%s] %w", c.Name, err)
 		}
-		return n, nil
+		p.Components = append(p.Components, cp)
 	}
-	return 0, fmt.Errorf("%s must be a port number or \"auto\", not %v", key, file)
+	return p, nil
 }
 
-// FreePort asks the kernel for a port nothing is listening on.
-func FreePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+func resolveComponent(c Component, dir string, allocate func(string) (int, error)) (ComponentPlan, error) {
+	p := ComponentPlan{
+		Name:         c.Name,
+		Dir:          dir,
+		Build:        strings.TrimSpace(c.Build),
+		Run:          strings.TrimSpace(c.Run),
+		Watch:        c.Watch,
+		Exclude:      append(slices.Clone(DefaultExclude), c.Exclude...),
+		Env:          envList(c.Env),
+		ReadyTimeout: or(c.ReadyTimeout.Duration, 60*time.Second),
+		StopTimeout:  or(c.StopTimeout.Duration, 10*time.Second),
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
-}
-
-func checkPort(name string, n int) (int, error) {
-	if n < 1 || n > 65535 {
-		return 0, fmt.Errorf("%s port %d is out of range", name, n)
+	if p.Build == "" && p.Run == "" {
+		return p, errors.New("needs build or run, or both")
 	}
-	return n, nil
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return p, fmt.Errorf("dir %q is not a directory", c.Dir)
+	}
+	// A server flashpoint restarts is stopped as Ctrl-C would stop it. One
+	// that only ever stops for good, such as a dev server, often runs under
+	// a shell, whose background jobs ignore SIGINT.
+	def := "SIGTERM"
+	if p.Rebuilt() {
+		def = "SIGINT"
+	}
+	sig := c.StopSignal
+	if sig == "" {
+		sig = def
+	}
+	var err error
+	if p.StopSignal, err = ParseSignal(sig); err != nil {
+		return p, err
+	}
+	if p.Run != "" && (c.Address == nil || *c.Address) {
+		if p.Port, err = allocate(p.Key()); err != nil {
+			return p, err
+		}
+	}
+	return p, nil
 }
 
 // ParseSignal accepts "SIGINT", "INT" or "int".
@@ -391,7 +181,7 @@ func ParseSignal(s string) (syscall.Signal, error) {
 	case "KILL":
 		return syscall.SIGKILL, nil
 	}
-	return 0, fmt.Errorf("unknown stop signal %q (use SIGINT, SIGTERM, SIGHUP, SIGQUIT or SIGKILL)", s)
+	return 0, fmt.Errorf("unknown stop_signal %q (use SIGINT, SIGTERM, SIGHUP, SIGQUIT or SIGKILL)", s)
 }
 
 func envList(m map[string]string) []string {
@@ -401,15 +191,6 @@ func envList(m map[string]string) []string {
 	}
 	sort.Strings(env)
 	return env
-}
-
-func first(s ...string) string {
-	for _, v := range s {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func or(d, def time.Duration) time.Duration {

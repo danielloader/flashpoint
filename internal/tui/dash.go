@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
-	"github.com/danielloader/flashpoint/internal/runner"
 )
 
 // DashClient is what the dashboard needs from the daemon.
@@ -24,8 +22,7 @@ type DashClient interface {
 	Events(ctx context.Context, wt string, n int, follow bool) (<-chan daemon.Event, error)
 	List() ([]daemon.Info, error)
 	Tests() (daemon.TestQueue, error)
-	Reload(name string) error
-	RestartWeb(name string) error
+	Reload(name string, components ...string) error
 	Down(name string, purge bool) error
 }
 
@@ -35,7 +32,7 @@ const (
 	viewOverview dashView = iota
 	viewWorktree
 	viewAll
-	viewHTTP // the HTTP tab of the worktree d.cur
+	viewHTTP // the captured requests of the worktree d.cur
 )
 
 type (
@@ -54,7 +51,6 @@ type wtView struct {
 	name   string
 	info   daemon.Info
 	status event.Status
-	since  time.Time // when the current build started
 	ready  time.Time // when it last became ready
 	log    *model
 }
@@ -88,15 +84,12 @@ type dashModel struct {
 
 func newDash(c DashClient, version string, open func(string), cancel func()) *dashModel {
 	d := &dashModel{client: c, version: version, open: open, cancel: cancel, wts: map[string]*wtView{}, now: time.Now(), capture: openCapture}
-	d.all = d.newLog(true)
+	d.all = d.newLog()
 	return d
 }
 
-// newLog is a log view whose keys the dashboard handles in part: its
-// rebuild and restart keys reach the daemon through the dashboard.
-func (d *dashModel) newLog(hasWeb bool) *model {
-	m := newModel(d.version, hasWeb, make(chan runner.Control, 64), func() {}, d.open)
-	m.attached = true
+func (d *dashModel) newLog() *model {
+	m := newModel(d.version, d.open)
 	if d.width > 0 {
 		m.Update(tea.WindowSizeMsg{Width: d.width, Height: d.height - 1})
 	}
@@ -198,7 +191,8 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return d, d.list()
 	case dashListMsg:
 		for _, in := range msg.list {
-			d.ensure(in.Name).info = in
+			w := d.ensure(in.Name)
+			w.info, w.log.url = in, in.URL
 		}
 		d.tests = msg.tests
 		return d, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashListTick{} })
@@ -224,7 +218,7 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (d *dashModel) ensure(name string) *wtView {
 	w := d.wts[name]
 	if w == nil {
-		w = &wtView{name: name, log: d.newLog(false)}
+		w = &wtView{name: name, log: d.newLog()}
 		d.wts[name] = w
 		d.names = append(d.names, name)
 		slices.Sort(d.names)
@@ -245,16 +239,11 @@ func (d *dashModel) apply(events []daemon.Event) {
 			delete(lines, e.Worktree)
 		case e.Status != nil:
 			w := d.ensure(e.Worktree)
-			prev := w.status.API
+			was, _ := w.status.Overall()
+			known := len(w.status.Components) > 0
 			w.status = *e.Status
-			if w.status.API == event.APIBuilding && prev != event.APIBuilding {
-				w.since = d.now
-			}
-			if w.status.API == event.APIReady && prev != event.APIReady && prev != 0 {
+			if now, _ := w.status.Overall(); now == event.Ready && was != event.Ready && known {
 				w.ready = d.now
-			}
-			if hasWeb := w.status.Web != event.WebNone; hasWeb && !w.log.webShown {
-				w.log.webShown, w.log.tab = true, tabAll
 			}
 			w.log.Update(statusMsg(w.status))
 		case e.Line != nil:
@@ -358,21 +347,9 @@ func (d *dashModel) key(k tea.KeyPressMsg) tea.Cmd {
 		if w != nil {
 			return d.act("rebuilding "+w.name, func() error { return d.client.Reload(w.name) })
 		}
-	case "w":
-		if w != nil {
-			return d.act("restarting "+w.name+"'s web server", func() error { return d.client.RestartWeb(w.name) })
-		}
 	case "o":
-		if w != nil {
-			if w.status.WebURL != "" {
-				d.open(w.status.WebURL)
-			} else if w.status.APIURL != "" {
-				d.open(w.status.APIURL)
-			}
-		}
-	case "O":
-		if w != nil && w.status.APIURL != "" {
-			d.open(w.status.APIURL)
+		if w != nil && w.info.URL != "" {
+			d.open(w.info.URL)
 		}
 	case "d":
 		if w == nil {
@@ -409,20 +386,21 @@ func (d *dashModel) logKey(l *model, k tea.KeyPressMsg, s string) tea.Cmd {
 			d.switchWorktree(s)
 		}
 		return nil
-	case "4":
+	case "H":
 		if d.view == viewWorktree {
 			d.view = viewHTTP
 			return d.openHTTP()
 		}
-	case "r", "w":
+	case "r":
 		if d.view != viewWorktree {
 			return nil
 		}
-		name := d.cur
-		if s == "r" {
-			return d.act("rebuilding "+name, func() error { return d.client.Reload(name) })
+		name, what := d.cur, d.cur
+		var only []string
+		if c, ok := l.component(); ok {
+			only, what = []string{c.Name}, c.Name
 		}
-		return d.act("restarting "+name+"'s web server", func() error { return d.client.RestartWeb(name) })
+		return d.act("rebuilding "+what, func() error { return d.client.Reload(name, only...) })
 	}
 	l.Update(k)
 	return nil
@@ -472,17 +450,8 @@ func (d *dashModel) crumb() string {
 		left += sKey.Render("every worktree")
 	} else if w := d.wts[d.cur]; w != nil {
 		left += sKey.Render(w.name) + sDim.Render("  "+w.info.Root)
-		if w.info.APIPort > 0 {
-			left += sDim.Render(fmt.Sprintf("  api :%d", w.info.APIPort))
-		}
-		if w.info.WebPort > 0 {
-			left += sDim.Render(fmt.Sprintf("  web :%d", w.info.WebPort))
-		}
-		for _, name := range slices.Sorted(maps.Keys(w.info.Ports)) {
-			left += sDim.Render(fmt.Sprintf("  %s :%d", name, w.info.Ports[name]))
-		}
-		for _, name := range slices.Sorted(maps.Keys(w.info.Addrs)) {
-			left += sDim.Render("  " + w.info.Addrs[name])
+		if w.info.URL != "" {
+			left += "  " + sLink.Hyperlink(w.info.URL).Render(strings.TrimPrefix(w.info.URL, "http://"))
 		}
 	} else {
 		left += sKey.Render(d.cur) + sDim.Render("  (not up)")
@@ -496,65 +465,49 @@ func (d *dashModel) crumb() string {
 
 func (d *dashModel) overview() string {
 	rows := make([]string, 0, d.height)
-	building, queued, ports := 0, 0, 0
+	building, queued := 0, 0
 	for _, w := range d.wts {
-		switch w.status.API {
-		case event.APIBuilding:
-			building++
-		case event.APIQueued:
-			queued++
+		for _, c := range w.status.Components {
+			switch c.State {
+			case event.Building:
+				building++
+			case event.Queued:
+				queued++
+			}
 		}
-		if w.info.APIPort > 0 {
-			ports++
-		}
-		if w.info.WebPort > 0 {
-			ports++
-		}
-		ports += len(w.info.Ports)
 	}
-	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · tests %d/%d running, %d queued · %d ports",
-		len(d.names), building, queued, len(d.tests.Running), d.tests.Slots, len(d.tests.Waiting), ports))
+	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · tests %d/%d running, %d queued",
+		len(d.names), building, queued, len(d.tests.Running), d.tests.Slots, len(d.tests.Waiting)))
 	rows = append(rows, head, sDim.Render(strings.Repeat("─", d.width)))
 
-	nameW := 4
+	nameW, compW := 4, 10
 	for _, n := range d.names {
 		nameW = max(nameW, len(n))
+		compW = max(compW, lipgloss.Width(d.componentCells(d.wts[n])))
 	}
-	cols := fmt.Sprintf("  %-*s  %-16s  %-10s  %-6s  %-14s  %-14s  %s", nameW, "NAME", "API", "WEB", "HTTP", "LAST BUILD", "TESTS", "URL")
-	rows = append(rows, sDim.Render(cols))
+	compW = min(compW, max(20, d.width-nameW-50))
+	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-6s  %-9s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "HTTP", "READY", "TESTS", "ADDRESS")))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
 	}
 	for i, n := range d.names {
 		w := d.wts[n]
 		mark := "  "
-		if i == d.sel {
-			mark = lipgloss.NewStyle().Foreground(amber).Render("▸ ")
-		}
-		apiStyle, apiText := d.apiCell(w)
-		webStyle, webText := webState(w.status.Web)
-		if w.status.Web == event.WebNone {
-			webStyle, webText = sDim, "-"
-		}
-		build := "-"
-		if w.status.LastBuild > 0 {
-			build = event.Seconds(w.status.LastBuild)
-			if !w.ready.IsZero() {
-				build += "  " + ago(d.now.Sub(w.ready))
-			}
-		}
-		url := w.status.WebURL
-		if url == "" {
-			url = w.status.APIURL
-		}
 		name := fmt.Sprintf("%-*s", nameW, n)
 		if i == d.sel {
+			mark = lipgloss.NewStyle().Foreground(amber).Render("▸ ")
 			name = sKey.Render(name)
 		}
-		row := mark + name + "  " + pad(apiStyle.Render("● "+apiText), 16) + "  " + pad(webStyle.Render("● "+webText), 10) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(build, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(url)
+		ready := "-"
+		if !w.ready.IsZero() {
+			ready = ago(d.now.Sub(w.ready))
+		}
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 9) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
-		if failed(w.status) && w.status.APIDetail != "" {
-			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render(w.status.APIDetail), d.width, "…"))
+		for _, c := range w.status.Components {
+			if c.State.Failed() && c.Detail != "" {
+				rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render(c.Name+": "+c.Detail), d.width, "…"))
+			}
 		}
 	}
 	for len(rows) < d.height-2 {
@@ -565,21 +518,31 @@ func (d *dashModel) overview() string {
 	return strings.Join(rows, "\n")
 }
 
+// componentCells is a dot and a name for each component, with its state
+// when that is not simply ready.
+func (d *dashModel) componentCells(w *wtView) string {
+	var out []string
+	for _, c := range w.status.Components {
+		st, text := w.log.stateOf(c)
+		cell := dot(st) + " " + c.Name
+		if c.State != event.Ready {
+			cell += " " + st.Render(text)
+		}
+		out = append(out, cell)
+	}
+	return strings.Join(out, "  ")
+}
+
 func (d *dashModel) hints() string {
 	if d.flash != "" {
 		return " " + lipgloss.NewStyle().Foreground(amber).Render(d.flash)
 	}
-	keys := []string{"enter open", "r rebuild", "w restart web", "o open in browser", "a all logs", "d down", "q detach"}
+	keys := []string{"enter open", "r rebuild", "o open in browser", "a all logs", "d down", "q detach"}
 	for i, k := range keys {
 		key, rest, _ := strings.Cut(k, " ")
 		keys[i] = sKey.Render(key) + sDim.Render(" "+rest)
 	}
 	return " " + ansi.Truncate(strings.Join(keys, sDim.Render(" · ")), d.width-1, "")
-}
-
-func (d *dashModel) apiCell(w *wtView) (lipgloss.Style, string) {
-	m := model{status: w.status, now: d.now, since: w.since}
-	return m.apiState()
 }
 
 // testCell is the worktree's place in the test queue: running, queued #n,
@@ -598,8 +561,8 @@ func (d *dashModel) testCell(name string) string {
 	return "-"
 }
 
-// httpCell is the worktree's capture state: "● on", "off", or "-" without
-// a proxy.
+// httpCell is the worktree's capture state: "● on", "off", or "-" when
+// nothing can record requests.
 func httpCell(s event.HTTPState) string {
 	switch s {
 	case event.HTTPOn:
@@ -608,10 +571,6 @@ func httpCell(s event.HTTPState) string {
 		return sDim.Render("off")
 	}
 	return "-"
-}
-
-func failed(s event.Status) bool {
-	return s.API == event.APIBuildFailed || s.API == event.APICrashed || (s.API == event.APIOffline && s.APIDetail != "")
 }
 
 // pad pads styled text to n cells.

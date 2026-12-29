@@ -51,16 +51,15 @@ func main() {
 }
 `
 
-// project writes a worktree whose server takes an "auto" port.
+// project writes a worktree with one component, api.
 func project(t *testing.T, parent, name string) string {
 	t.Helper()
 	root := filepath.Join(parent, name)
 	files := map[string]string{
-		".git":    "gitdir: /elsewhere\n",
-		"go.mod":  "module example.com/" + strings.ReplaceAll(name, "-", "") + "\n\ngo 1.26.0\n",
-		"main.go": greeter,
-		"flashpoint.toml": "env_files = [\".env.worktree\"]\n\n[api]\nbuild = \"go build -o $OUT .\"\nrun = \"$OUT\"\nwatch = [\"**/*.go\"]\nport = \"auto\"\n" +
-			"env = { PORT = \"${FLASHPOINT_API_PORT}\" }\n\n[watch]\ndebounce = \"50ms\"\n",
+		".git":            "gitdir: /elsewhere\n",
+		"go.mod":          "module example.com/" + strings.ReplaceAll(name, "-", "") + "\n\ngo 1.26.0\n",
+		"main.go":         greeter,
+		"flashpoint.toml": "env_files = [\".env.worktree\"]\n\n[api]\nbuild = \"go build -o bin/api .\"\nrun = \"bin/api\"\nwatch = [\"**/*.go\"]\n",
 	}
 	for f, body := range files {
 		p := filepath.Join(root, f)
@@ -119,11 +118,11 @@ func (h *harness) waitReady(name string) Info {
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		in, err := h.c.Get(name)
-		if err == nil && in.Status.API.State == "ready" {
+		if err == nil && in.Status.State == "ready" {
 			return in
 		}
-		if err == nil && (in.Status.API.State == "build failed" || in.Status.API.State == "crashed") {
-			h.t.Fatalf("%s: %+v", name, in.Status.API)
+		if err == nil && (in.Status.State == "build failed" || in.Status.State == "crashed") {
+			h.t.Fatalf("%s: %+v", name, in.Status)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -131,9 +130,12 @@ func (h *harness) waitReady(name string) Info {
 	return Info{}
 }
 
-func greeting(t *testing.T, port int) string {
+// port is api's own address, as this daemon runs no gateway.
+func port(in Info) string { return in.Status.Component("api").Local }
+
+func greeting(t *testing.T, addr string) string {
 	t.Helper()
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	resp, err := http.Get("http://" + addr + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,21 +185,21 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	if ina.Name != "feat-auth" || inb.Name != "feat-auth-2" {
 		t.Fatalf("names %q %q", ina.Name, inb.Name)
 	}
-	if ina.APIPort == inb.APIPort || ina.APIPort == 0 {
-		t.Fatalf("ports %d %d", ina.APIPort, inb.APIPort)
+	if port(ina) == port(inb) || port(ina) == "" {
+		t.Fatalf("ports %s %s", port(ina), port(inb))
 	}
 	h.waitReady(ina.Name)
 	h.waitReady(inb.Name)
-	if g := greeting(t, ina.APIPort); g != "alpha" {
+	if g := greeting(t, port(ina)); g != "alpha" {
 		t.Fatalf("a says %q", g)
 	}
-	if g := greeting(t, inb.APIPort); g != "beta" {
+	if g := greeting(t, port(inb)); g != "beta" {
 		t.Fatalf("b says %q", g)
 	}
 
 	// The same request again changes nothing.
 	again, err := h.c.Up(UpRequest{Root: a, Env: env(t, a, "alpha")})
-	if err != nil || again.Name != ina.Name || again.APIPort != ina.APIPort {
+	if err != nil || again.Name != ina.Name || port(again) != port(ina) {
 		t.Fatalf("re-up: %+v, %v", again, err)
 	}
 	// A name another worktree holds is refused.
@@ -226,7 +228,7 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	if err := h.c.Down(ina.Name, false); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ina.APIPort), 200*time.Millisecond); err == nil {
+	if c, err := net.DialTimeout("tcp", port(ina), 200*time.Millisecond); err == nil {
 		c.Close()
 		t.Fatal("a's port still answers")
 	}
@@ -240,10 +242,10 @@ func TestDaemonRunsWorktreesOnTheirOwnPorts(t *testing.T) {
 	h2 := startDaemon(t, state)
 	h2.waitReady("feat-auth-2")
 	in, _ := h2.c.Get("feat-auth-2")
-	if in.APIPort != inb.APIPort {
-		t.Fatalf("restored on port %d, was %d", in.APIPort, inb.APIPort)
+	if port(in) != port(inb) {
+		t.Fatalf("restored at %s, was %s", port(in), port(inb))
 	}
-	if g := greeting(t, in.APIPort); g != "beta" {
+	if g := greeting(t, port(in)); g != "beta" {
 		t.Fatalf("restored b says %q", g)
 	}
 	if list, _ := h2.c.List(); len(list) != 1 {
@@ -292,7 +294,7 @@ func TestGateQueuesPastTheLimit(t *testing.T) {
 func TestHubBacklogAndDrops(t *testing.T) {
 	h := newHub()
 	s := h.sinkFor("a")
-	s.Status(event.Status{API: event.APIReady})
+	s.Status(event.Status{Components: []event.Component{{Name: "api", State: event.Ready}}})
 	for i := range 10 {
 		s.Line(event.Line{Seq: uint64(i), Text: fmt.Sprint(i)})
 	}
@@ -335,7 +337,7 @@ func TestHubBacklogAndDrops(t *testing.T) {
 // had last time, which that key is about to ask for back.
 func TestAllocateKeepsNeighboursPorts(t *testing.T) {
 	d := New(Options{Ports: [2]int{43200, 43299}})
-	prefer := map[string]int{"api.port": 43200, "ports.dex": 43201}
+	prefer := map[string]int{"api.port": 43200, "web.port": 43201}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if p, _ := d.allocate("w", "api.port", prefer); p != 43200 {
@@ -344,8 +346,8 @@ func TestAllocateKeepsNeighboursPorts(t *testing.T) {
 	if p, _ := d.allocate("w", "compose.db.5432", prefer); p == 43201 || p == 43200 {
 		t.Fatalf("the new key took a neighbour's port: %d", p)
 	}
-	if p, _ := d.allocate("w", "ports.dex", prefer); p != 43201 {
-		t.Fatalf("ports.dex lost its port: %d", p)
+	if p, _ := d.allocate("w", "web.port", prefer); p != 43201 {
+		t.Fatalf("web.port lost its port: %d", p)
 	}
 }
 
@@ -388,7 +390,7 @@ func TestRemovedWorktreeLosesItsStack(t *testing.T) {
 	if list, _ := h.c.List(); len(list) != 0 {
 		t.Fatalf("still registered: %+v", list)
 	}
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", in.APIPort), 200*time.Millisecond); err == nil {
+	if c, err := net.DialTimeout("tcp", port(in), 200*time.Millisecond); err == nil {
 		c.Close()
 		t.Fatal("its API still answers")
 	}

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -17,12 +17,12 @@ import (
 // and one for its response; Tap joins them. A Recorder's methods are safe
 // for concurrent use and do nothing on a nil Recorder.
 type Recorder struct {
-	opts    Options
-	store   *Store
-	capture atomic.Bool
-	build   atomic.Int64
+	opts  Options
+	store *Store
 
 	mu      sync.Mutex
+	on      []string            // whose requests are recorded; none when off
+	builds  map[string]int      // each component's running build
 	pending map[string]Exchange // requests whose response has not come
 	order   []string            // their ids, oldest first
 }
@@ -35,9 +35,7 @@ func New(opts Options) *Recorder {
 	if opts.MaxBody <= 0 {
 		opts.MaxBody = 64 << 10
 	}
-	r := &Recorder{opts: opts, store: newStore(opts), pending: map[string]Exchange{}}
-	r.capture.Store(opts.Capture)
-	return r
+	return &Recorder{opts: opts, store: newStore(opts), pending: map[string]Exchange{}, builds: map[string]int{}}
 }
 
 // Store is where the exchanges are kept.
@@ -51,29 +49,49 @@ func (r *Recorder) Store() *Store {
 // Close flushes and closes the exchange file.
 func (r *Recorder) Close() {
 	if r != nil {
-		r.capture.Store(false)
+		r.SetCapture(nil)
 		r.store.close()
 	}
 }
 
-// Capturing reports whether capture is on.
-func (r *Recorder) Capturing() bool { return r != nil && r.capture.Load() }
+// On are the components and services whose requests are recorded.
+func (r *Recorder) On() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.on)
+}
+
+// Capturing reports whether requests to name are recorded.
+func (r *Recorder) Capturing(name string) bool { return slices.Contains(r.On(), name) }
 
 // MaxBody is how much of each body to record.
 func (r *Recorder) MaxBody() int64 { return r.opts.MaxBody }
 
-// SetCapture switches capture on or off.
-func (r *Recorder) SetCapture(on bool) {
+// SetCapture records requests to the names, and to nothing else.
+func (r *Recorder) SetCapture(names []string) {
 	if r != nil {
-		r.capture.Store(on)
+		r.mu.Lock()
+		r.on = slices.Clone(names)
+		r.mu.Unlock()
 	}
 }
 
-// SetBuild says which build answers from now on.
-func (r *Recorder) SetBuild(n int) {
+// SetBuild says which build of a component answers from now on.
+func (r *Recorder) SetBuild(name string, n int) {
 	if r != nil {
-		r.build.Store(int64(n))
+		r.mu.Lock()
+		r.builds[name] = n
+		r.mu.Unlock()
 	}
+}
+
+func (r *Recorder) build(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.builds[name]
 }
 
 // tapRecord is what the tap middleware posts. Bodies are base64 in JSON.
@@ -83,6 +101,7 @@ type tapRecord struct {
 	Time    time.Time `json:"time"`
 	Request *struct {
 		Method    string      `json:"method"`
+		Host      string      `json:"host"`
 		URL       string      `json:"url"`
 		Headers   http.Header `json:"headers"`
 		Body      []byte      `json:"body"`
@@ -97,9 +116,10 @@ type tapRecord struct {
 	} `json:"response"`
 }
 
-// Tap takes one record from the gateway. Records that arrive after capture
-// was switched off are dropped, except responses to requests already seen.
-func (r *Recorder) Tap(body io.Reader) error {
+// Tap takes one record from the gateway, of a request to name. Records that
+// arrive after capture was switched off are dropped, except responses to
+// requests already seen.
+func (r *Recorder) Tap(name string, body io.Reader) error {
 	var t tapRecord
 	if err := json.NewDecoder(body).Decode(&t); err != nil {
 		return err
@@ -108,10 +128,10 @@ func (r *Recorder) Tap(body io.Reader) error {
 	case t.ID == "":
 		return errors.New("a record needs an id")
 	case t.Kind == "request" && t.Request != nil:
-		if !r.Capturing() {
+		if !r.Capturing(name) {
 			return nil
 		}
-		ex := Exchange{Time: t.Time.Local(), Method: t.Request.Method, URL: t.Request.URL}
+		ex := Exchange{Time: t.Time.Local(), To: name, Host: t.Request.Host, Method: t.Request.Method, URL: t.Request.URL}
 		ex.Request = newMessage(t.Request.Headers, t.Request.Body, t.Request.Truncated, r.opts.MaxBody)
 		r.mu.Lock()
 		r.pending[t.ID] = ex
@@ -135,7 +155,7 @@ func (r *Recorder) Tap(body io.Reader) error {
 		}
 		// Not when it was asked: one that waited out a restart was answered
 		// by the new build.
-		ex.Build = int(r.build.Load())
+		ex.Build = r.build(name)
 		ex.Status = t.Response.Status
 		ex.DurationMs = float64(t.Response.Duration.Microseconds()) / 1000
 		ex.Response = newMessage(t.Response.Headers, t.Response.Body, t.Response.Truncated, r.opts.MaxBody)
@@ -144,7 +164,7 @@ func (r *Recorder) Tap(body io.Reader) error {
 		}
 		// Traefik's own answer when it cannot reach the app.
 		if ex.Status == http.StatusBadGateway && ex.Response.Body == "Bad Gateway" {
-			ex.Error = "the API did not answer"
+			ex.Error = "it did not answer"
 		}
 		redact(&ex, r.store.redactHeaders, r.store.redactFields)
 		r.store.add(ex)

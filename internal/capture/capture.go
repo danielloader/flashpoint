@@ -1,4 +1,4 @@
-// Package capture keeps the requests and responses that reach the API,
+// Package capture keeps the requests and responses that reach a component,
 // headers and bodies, for an agent debugging an HTTP contract. The daemon's
 // gateway reports them; capture switches on and off at runtime.
 package capture
@@ -10,15 +10,11 @@ import (
 
 // Options configure a Recorder.
 type Options struct {
-	// Capture is whether capture starts on.
-	Capture bool
+	// Names are what can be recorded, and Default what `flashpoint http on`
+	// records when told nothing more.
+	Names, Default []string
 	// MaxBody caps each recorded body; default 64KB.
 	MaxBody int64
-	// RedactHeaders are masked on top of DefaultRedactHeaders.
-	RedactHeaders []string
-	// RedactFields are JSON fields, form fields and query parameters whose
-	// values are masked.
-	RedactFields []string
 	// File is the JSON Lines file exchanges are appended to; "" for none.
 	File string
 	// FileMaxSize rotates File to File.1 past this size; 0 never.
@@ -34,7 +30,7 @@ type Options struct {
 var DefaultRedactHeaders = []string{"Authorization", "Cookie", "Set-Cookie", "Proxy-Authorization"}
 
 // DefaultRedactFields are always masked too, in JSON, forms and queries.
-var DefaultRedactFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "code_verifier", "password"}
+var DefaultRedactFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "code_verifier", "password", "token", "secret"}
 
 // signInFields are masked in a query or form that belongs to an OAuth
 // sign-in; elsewhere such common names are left alone.
@@ -47,7 +43,10 @@ const Redacted = "[redacted]"
 type Exchange struct {
 	ID    int64     `json:"id"`
 	Time  time.Time `json:"time"`
-	Build int       `json:"build"` // the build that answered
+	To    string    `json:"to"`              // the component or service asked
+	Build int       `json:"build,omitempty"` // the build of it that answered
+	// Host is the hostname asked for.
+	Host string `json:"host"`
 	// Method and URL are the request's; URL is its path and query.
 	Method     string  `json:"method"`
 	URL        string  `json:"url"`

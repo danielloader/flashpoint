@@ -6,12 +6,11 @@ import (
 	"strings"
 )
 
-// Gateway is the daemon's gateway as a worktree sees it: the ports it gives
-// every worktree's hostnames on. The zero value means there is none, and
-// each server is reached on localhost and its own port.
+// Gateway is the ports the daemon's gateway answers on for every worktree.
+// The zero value means there is none, and only localhost ports work.
 type Gateway struct {
-	Web      int // http://<name>.localhost:<Web>
-	Postgres int // <service>.<name>.localhost:<Postgres>, by TLS server name
+	Web      int
+	Postgres int
 	// IPv4Only is whether it reaches this machine on 127.0.0.1 but not ::1.
 	IPv4Only bool
 }
@@ -19,12 +18,24 @@ type Gateway struct {
 // On reports whether there is a gateway.
 func (g Gateway) On() bool { return g.Web > 0 }
 
+// Host is the hostname of a component or a compose service of a worktree.
+// Any name in front of it reaches the same server.
+func Host(worktree, label string) string { return label + "." + worktree + ".localhost" }
+
+// URL is the address of host on the gateway: a plain name on port 80.
+func (g Gateway) URL(host string) string {
+	if g.Web == 80 {
+		return "http://" + host
+	}
+	return fmt.Sprintf("http://%s:%d", host, g.Web)
+}
+
 // The protocols of a compose service's port. Only HTTP and Postgres say
 // which hostname they want, so only those can share the gateway's ports.
 const (
 	HTTPPort     = "http"
 	PostgresPort = "postgres"
-	TCPPort      = "tcp" // anything else: it gets a host port of its own
+	TCPPort      = "tcp" // anything else: it is reached on its own port
 )
 
 // Service is one port of a compose service.
@@ -35,11 +46,11 @@ type Service struct {
 	Kind   string // HTTPPort, PostgresPort or TCPPort
 	// Main is the service's first port, reached by the service's name alone.
 	Main bool
-	// Port is its port on localhost; 0 for none.
+	// Port is its port on localhost.
 	Port int
 }
 
-// Key names the port for Overrides.Allocate and the daemon's registry.
+// Key names the port for allocation and the daemon's registry.
 func (s Service) Key() string { return fmt.Sprintf("compose.%s.%d", s.Name, s.Target) }
 
 // Label is its hostname label: "dex", or "rustfs-9001" for a second port.
@@ -51,83 +62,27 @@ func (s Service) Label() string {
 	return l
 }
 
-// Var is the ending of its variables' names: FLASHPOINT_ADDR_<Var>.
-func (s Service) Var() string { return strings.ToUpper(strings.ReplaceAll(s.Label(), "-", "_")) }
-
-// Addr is where a process on this machine reaches it, as host:port, or ""
-// if it cannot. It is never a *.localhost name: browsers and curl resolve
-// those themselves, but most programs ask the network's DNS, which may not.
-func (s Service) Addr() string {
-	if s.Port == 0 {
-		return ""
-	}
-	return "localhost:" + strconv.Itoa(s.Port)
-}
-
-// Shown is where a person reaches it, as host:port: its hostname on the
-// gateway if it can have one, else Addr.
-func (s Service) Shown(name string, g Gateway) string {
+// Shown is where a person reaches it: a URL, or host:port for what is not
+// HTTP. Postgres's usual port is left out, as clients leave it out.
+func (s Service) Shown(worktree string, g Gateway) string {
 	switch {
 	case g.On() && s.Kind == HTTPPort:
-		return RouteHost(name, s.Label()) + ":" + strconv.Itoa(g.Web)
+		return g.URL(Host(worktree, s.Label()))
+	case g.On() && s.Kind == PostgresPort && g.Postgres == 5432:
+		return Host(worktree, s.Label())
 	case g.On() && s.Kind == PostgresPort:
-		return RouteHost(name, s.Label()) + ":" + strconv.Itoa(g.Postgres)
+		return Host(worktree, s.Label()) + ":" + strconv.Itoa(g.Postgres)
+	case s.Kind == HTTPPort:
+		return "http://" + Local(s.Port)
 	}
-	return s.Addr()
+	return Local(s.Port)
 }
 
-// APIPath is the path on the gateway that reaches the worktree's API from a
-// process that cannot resolve its hostname.
-func APIPath(name string) string { return "/_flashpoint/" + name }
+// Local is a port on this machine.
+func Local(port int) string { return "localhost:" + strconv.Itoa(port) }
 
-// APIEndpoint is where the worktree's own processes reach its API: through
-// the gateway, so HTTP capture sees the requests, but with no hostname.
-func (p *Plan) APIEndpoint(name string, g Gateway) string {
-	if g.On() {
-		return fmt.Sprintf("http://127.0.0.1:%d%s", g.Web, APIPath(name))
-	}
-	return fmt.Sprintf("http://localhost:%d", p.APIPort)
+// AddrVar is the variable that holds the localhost address of a component
+// or a service, for a program that cannot find a *.localhost name.
+func AddrVar(label string) string {
+	return "FLASHPOINT_ADDR_" + strings.ToUpper(strings.ReplaceAll(label, "-", "_"))
 }
-
-// URLs are where a person or a browser reaches a worktree's servers: the
-// gateway's hostnames under the daemon, else localhost and each server's own
-// port.
-type URLs struct {
-	Web   string            // "" without a web server
-	API   string            // the API's
-	Ports map[string]string // by [ports] name
-}
-
-// RouteLabel is the hostname label for a [ports] name: "portal_web" is
-// reached at portal-web.<name>.localhost, as hostnames have no "_".
-func RouteLabel(port string) string { return strings.ReplaceAll(port, "_", "-") }
-
-// RouteHost is the gateway's hostname for sub ("" for the web server, "api",
-// or a RouteLabel) of the worktree name.
-func RouteHost(name, sub string) string {
-	if sub == "" {
-		return name + ".localhost"
-	}
-	return sub + "." + name + ".localhost"
-}
-
-// URLs are the plan's URLs for the worktree name.
-func (p *Plan) URLs(name string, g Gateway) URLs {
-	at := func(sub string, port int) string {
-		if g.On() {
-			return fmt.Sprintf("http://%s:%d", RouteHost(name, sub), g.Web)
-		}
-		return fmt.Sprintf("http://localhost:%d", port)
-	}
-	u := URLs{API: at("api", p.APIPort), Ports: map[string]string{}}
-	if p.Web != nil {
-		u.Web = at("", p.Web.Port)
-	}
-	for n, port := range p.Ports {
-		u.Ports[n] = at(RouteLabel(n), port)
-	}
-	return u
-}
-
-// URLVar is the environment variable a named port's URL is exported as.
-func URLVar(name string) string { return "FLASHPOINT_URL_" + strings.ToUpper(name) }

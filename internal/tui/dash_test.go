@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,24 +21,27 @@ func (f *fakeClient) Events(context.Context, string, int, bool) (<-chan daemon.E
 }
 func (f *fakeClient) List() ([]daemon.Info, error)     { return nil, nil }
 func (f *fakeClient) Tests() (daemon.TestQueue, error) { return daemon.TestQueue{}, nil }
-func (f *fakeClient) Reload(n string) error            { f.calls = append(f.calls, "reload "+n); return nil }
-func (f *fakeClient) RestartWeb(n string) error        { f.calls = append(f.calls, "web "+n); return nil }
-func (f *fakeClient) Down(n string, _ bool) error      { f.calls = append(f.calls, "down "+n); return nil }
+func (f *fakeClient) Reload(n string, only ...string) error {
+	f.calls = append(f.calls, strings.Join(append([]string{"reload", n}, only...), " "))
+	return nil
+}
+func (f *fakeClient) Down(n string, _ bool) error { f.calls = append(f.calls, "down "+n); return nil }
 
 func testDash() (*dashModel, *fakeClient, *bool) {
 	c := &fakeClient{}
 	cancelled := false
 	d := newDash(c, "v0", func(string) {}, func() { cancelled = true })
 	d.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
-	st := func(api event.APIState, detail string) *event.Status {
-		return &event.Status{API: api, APIDetail: detail, Web: event.WebReady, APIURL: "http://localhost:41001", WebURL: "http://localhost:41002"}
+	st := func(api event.State, detail string) *event.Status {
+		s := stack(api, detail)
+		return &s
 	}
 	d.Update(dashEventsMsg{
-		{Worktree: "feat-auth", Status: st(event.APIReady, "")},
-		{Worktree: "spike-search", Status: st(event.APIBuildFailed, "./search/index.go:41:2: undefined: tokenizer")},
-		{Worktree: "fix-cart", Status: st(event.APIQueued, "")},
-		{Worktree: "feat-auth", Line: &event.Line{Seq: 1, Source: event.API, Text: "listening on :41001"}},
-		{Worktree: "fix-cart", Line: &event.Line{Seq: 1, Source: event.API, Text: "waiting for a build slot"}},
+		{Worktree: "feat-auth", Status: st(event.Ready, "")},
+		{Worktree: "spike-search", Status: st(event.BuildFailed, "./search/index.go:41:2: undefined: tokenizer")},
+		{Worktree: "fix-cart", Status: st(event.Queued, "")},
+		{Worktree: "feat-auth", Line: &event.Line{Seq: 1, Source: "api", Text: "listening on :41001"}},
+		{Worktree: "fix-cart", Line: &event.Line{Seq: 1, Source: "api", Text: "waiting for a build slot"}},
 	})
 	return d, c, &cancelled
 }
@@ -79,9 +83,9 @@ func TestDashOverview(t *testing.T) {
 	s := dashScreen(d)
 	for _, want := range []string{
 		"3 worktrees · builds 0 running, 1 queued",
-		"feat-auth", "● ready",
-		"spike-search", "● build failed", "undefined: tokenizer",
-		"fix-cart", "● queued",
+		"feat-auth", "● api  ● web",
+		"spike-search", "● api build failed", "api: ./search/index.go:41:2: undefined: tokenizer",
+		"fix-cart", "● api queued",
 		"q detach",
 	} {
 		if !strings.Contains(s, want) {
@@ -104,9 +108,10 @@ func TestDashOpensAWorktreeAndGoesBack(t *testing.T) {
 	if !strings.Contains(s, "q detach") {
 		t.Fatalf("hints should say detach:\n%s", s)
 	}
-	dashPress(d, "r", "]")
-	if len(c.calls) != 1 || c.calls[0] != "reload fix-cart" {
-		t.Fatalf("calls %q", c.calls)
+	// r rebuilds everything, or on a component's tab just that.
+	dashPress(d, "r", "2", "r", "]")
+	if want := []string{"reload fix-cart", "reload fix-cart api"}; !slices.Equal(c.calls, want) {
+		t.Fatalf("calls %q, want %q", c.calls, want)
 	}
 	if s := dashScreen(d); !strings.Contains(s, "◂ esc  spike-search") {
 		t.Fatalf("] should move to the next worktree:\n%s", s)
