@@ -68,6 +68,15 @@ func TestTestQueueGrantsInOrderAndFreesOnHangUp(t *testing.T) {
 
 	// d gives up while queued: c is still first.
 	cancelD()
+	// The daemon sees each connection close on its own, in either order.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if q, _ := c.Tests(); len(q.Waiting) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("d is still queued")
+		}
+	}
 	// a hangs up: its slot goes to c, the first waiting.
 	cancelA()
 	untilState(t, cq, "running", 0)
