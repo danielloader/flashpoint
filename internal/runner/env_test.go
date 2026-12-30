@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/danielloader/flashpoint/internal/config"
@@ -68,5 +69,21 @@ func TestEnvDiff(t *testing.T) {
 	)
 	if want := []string{"B", "C", "E"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// What an env file holds is secret, also when it does not parse: the error
+// names the line, and quotes nothing.
+func TestEnvFileErrorHoldsNoValues(t *testing.T) {
+	root := t.TempDir()
+	for body, line := range map[string]string{
+		"A=1\nTOKEN hunter2 is secret\nB=hunter3\n": "line 2",
+		"A=1\n\nB=\"hunter2\nC=hunter3\n":           "line 3",
+	} {
+		os.WriteFile(filepath.Join(root, ".env"), []byte(body), 0o600)
+		_, err := envFiles(&config.Plan{Root: root, EnvFiles: []string{filepath.Join(root, ".env")}})
+		if err == nil || strings.Contains(err.Error(), "hunter") || !strings.Contains(err.Error(), ".env, "+line) {
+			t.Errorf("%q: %v", body, err)
+		}
 	}
 }

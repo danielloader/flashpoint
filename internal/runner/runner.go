@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -398,7 +399,8 @@ func envFiles(plan *config.Plan) ([]string, error) {
 		}
 		m, err := godotenv.UnmarshalBytes(b)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", rel(plan.Root, name), err)
+			// The parser's error quotes the file, secrets and all.
+			return nil, fmt.Errorf("%s, line %d: not a NAME=value that can be read", rel(plan.Root, name), badLine(b))
 		}
 		for _, k := range slices.Sorted(maps.Keys(m)) {
 			env = append(env, k+"="+m[k])
@@ -456,6 +458,18 @@ func (m multi) Status(st event.Status) {
 	for _, s := range m {
 		s.Status(st)
 	}
+}
+
+// badLine is the line at which an env file stops making sense: the one
+// after the longest beginning of it that parses.
+func badLine(b []byte) int {
+	lines := bytes.SplitAfter(b, []byte("\n"))
+	for n := len(lines) - 1; n > 0; n-- {
+		if _, err := godotenv.UnmarshalBytes(bytes.Join(lines[:n], nil)); err == nil {
+			return n + 1
+		}
+	}
+	return 1
 }
 
 // envMap resolves an environment list; a later entry wins, as for exec.
