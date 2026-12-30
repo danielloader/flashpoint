@@ -2,11 +2,11 @@
 
 Runs your whole project in every git worktree at once: builds and runs its components, rebuilds each one when you save, starts its containers, and gives everything a hostname. It is made for several people, or several coding agents, working on one repository side by side.
 
-![flashpoint's dashboard on one worktree: a tab of logs for each component, and a failed build](docs/demo.png)
+![The page at http://localhost: three worktrees of one project, each with its components, containers, addresses, Git work and pull request](docs/worktrees.png)
 
 ## Quick start
 
-1. **Install it:** `brew install danielloader/tap/flashpoint`, or `go install github.com/danielloader/flashpoint/cmd/flashpoint@latest`. Binaries for macOS and Linux are on the [releases page](https://github.com/danielloader/flashpoint/releases). It needs Docker.
+1. **Install it:** `brew install danielloader/tap/flashpoint`, or `go install github.com/danielloader/flashpoint/cmd/flashpoint@latest`. Binaries for macOS and Linux are on the [releases page](https://github.com/danielloader/flashpoint/releases). It needs Docker. It also uses git, for the work not yet committed or pushed, and [`gh`](https://cli.github.com), if you have it, for pull requests.
 
 2. **Write a `flashpoint.toml`** at the project root, with a table for each component:
 
@@ -52,7 +52,8 @@ The names work on macOS and Linux with nothing to set up. Behind them is one [Tr
 - **Postgres needs TLS** to say which host it wants: use `sslmode=require` (the certificate is Traefik's own). The page and `flashpoint status` give the whole connection string, with the login from the compose file. That is a local database's password, but anyone who can use this machine can read it there. MySQL, Redis and others can't say, so they have a `localhost` port each, which `flashpoint status` shows.
 - **Cookies** are kept per hostname, so signing in to one worktree doesn't sign you out of another.
 - **Requests wait out a restart.** While nothing listens, the gateway tries again until the new build answers. One that reaches the old build at the instant it stops can still get a 502, which is rare outside a load test.
-- **Pull requests** come from [`gh`](https://cli.github.com), if it is installed and signed in; without it there are none. GitHub is asked at most once a minute for each worktree, or after a commit or push, and only while something shows them.
+- **Git:** work counts as pushed once any remote has it. A project with no remote shows "committed" instead.
+- **Pull requests** come from `gh`, if it is installed and signed in; without it there are none. GitHub is asked at most once a minute for each worktree, or after a commit or push, and only while something shows them.
 - **`--port 0` runs without the gateway,** where Docker isn't available: everything is on its own `localhost` port, with no hostnames and no HTTP capture.
 
 ## Configuration
@@ -113,6 +114,10 @@ Every table is a component, except `[env]` and `[test]`. Its name is its hostnam
 
 **A build that changes nothing restarts nothing,** when `run` starts with the path of the file it wrote, as `bin/api` does. A build can also write to `$OUT`, a path outside the project that `run` gets too: `build = "go build -o $OUT ."`, `run = "$OUT"`.
 
+### Tests
+
+`[test]` is what [`flashpoint test`](#tests-share-a-queue) runs: `run`, after `build` if there is one. Tests get your shell's whole environment, unlike components, with `WORKTREE` and the variables in `[test.env]` added.
+
 ### Containers
 
 `compose` names the project's compose files, and **an ordinary compose file needs no changes**. Each worktree gets its own containers and volumes, under the project name `fp-<worktree>`. flashpoint asks compose what the files say and adds a small override of its own, which:
@@ -164,12 +169,12 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint` | `up`, then the dashboard on this worktree |
 | `flashpoint up [--name n] [--wait]` | run this worktree. `--wait` exits 0 once every component is ready, and 1 with the reason if one fails |
 | `flashpoint down [name...] [--all] [--purge]` | stop it. `--purge` also removes its containers and volumes |
-| `flashpoint reload [component...] [--wait]` | rebuild and restart now: those named, or every one flashpoint rebuilds whose build changed something. With `--wait`, a failure prints the compiler errors and exits 1 |
+| `flashpoint reload [component...] [--wait]` | rebuild now. Those you name always restart; without a name, every one flashpoint rebuilds does if its build changed something. With `--wait`, a failure prints the compiler errors and exits 1 |
 | `flashpoint status [--json]` | its components, containers and addresses |
 | `flashpoint logs <name> [-n 100] [--since-build] [-f]` | the log of a component or a container; `flashpoint` for what flashpoint did, `all` for everything |
 | `flashpoint http …` | its requests and responses ([below](#http-capture)) |
 | `flashpoint env [NAME]` | flashpoint's own variables, or one's value |
-| `flashpoint test [-- command]` | run the tests once a slot is free ([below](#tests-share-a-queue)) |
+| `flashpoint test [--no-build] [-- command]` | run the tests once a slot is free ([below](#tests-share-a-queue)) |
 | `flashpoint ls [--json]` | every worktree, with its state, its uncommitted and unpushed work, and its pull request |
 | `flashpoint logs [name] --all [-f]` | every worktree's logs, labelled |
 | `flashpoint dash [name]` | the dashboard; `q` detaches |
@@ -178,7 +183,9 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 
 Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out.
 
-**The dashboard** lists every worktree with the state of each component, its Git work (`●3` files not committed, `↑2` commits no remote has), and a failed build's first error under its row. `enter` opens one: a tab with everything and a tab for each component, `/` to filter, `e` to jump to the error, `H` for its captured requests. `r` rebuilds what is shown and `o` opens it. `q` only detaches.
+**The dashboard** lists every worktree with the state of each component, its Git work (`●3` files not committed, `↑2` commits no remote has), and a failed build's first error under its row. `enter` opens one: a tab with everything and a tab for each component, `/` to filter, `e` to jump to the error, `H` for its captured requests. `r` rebuilds and restarts what is shown, even if nothing changed, and `o` opens it. `q` only detaches, and `?` in a worktree lists every key.
+
+![The dashboard on one worktree: a tab of logs for each component, and a failed build](docs/demo.png)
 
 ## For agents and scripts
 
@@ -256,7 +263,7 @@ Integration tests that start containers are heavy, and a machine runs only a cou
   flashpoint ▸ test slot granted after 2m4s; running sh -c task test
   flashpoint ▸ tests passed in 3m1s
   ```
-- **Before queueing,** the `build` command of `[test]` runs first, without a slot, so compiling doesn't spend one. It's skipped for a command after `--`.
+- **Before queueing,** the `build` command of `[test]` runs first, without a slot, so compiling doesn't spend one. It's skipped with `--no-build`, and for a command after `--`.
 - **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
 - **Exit code:** `flashpoint test` exits with the tests' own exit code. `flashpoint test -- go test ./pkg/...` runs another command under the same queue.
 - **Seeing the queue:** `flashpoint test --queue` prints it, and `ls` and the dashboard show it too.
@@ -282,7 +289,9 @@ So an agent brings its stack down before it removes its worktree. Notes:
 
 `logs --all -f` and the dashboard say why. A worktree moved with `git worktree move -f -f` looks removed too: run `flashpoint up` in its new place, and it starts with fresh volumes.
 
-**The daemon** runs every worktree, two builds at a time (`--builds`). It keeps its socket, its log (`daemon.log`) and its list of worktrees in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`), private to you. A restarted daemon brings back what was up, on the same ports. Only one runs, however many are started at once.
+**A worktree keeps its name while it is registered,** because its containers and data are stored under it: `flashpoint up --name other` is refused until you run `flashpoint down`. The new name then starts with fresh volumes. The old ones stay unless you add `--purge`.
+
+**The daemon** runs every worktree, two builds at a time (`--builds` or `$FLASHPOINT_BUILD_SLOTS`). It keeps its socket, its log (`daemon.log`) and its list of worktrees in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`, or `$FLASHPOINT_STATE_DIR`), private to you. What builds write to `$OUT` goes in your user cache directory, or `$FLASHPOINT_CACHE_DIR`. A restarted daemon brings back what was up, on the same ports. Only one runs, however many are started at once.
 
 **In CI** the same commands bring a stack up for browser or API tests. On a GitHub Actions `ubuntu` runner, which has Docker:
 
@@ -299,14 +308,14 @@ So an agent brings its stack down before it removes its worktree. Notes:
 ## How it works
 
 - **Build first, then restart.** The old build keeps serving while the new one compiles. The restart itself is stop, a bounded wait for the port, and start. While nothing runs at all, after a failed first build or a crash, flashpoint answers on the port with a `503` that carries the reason.
-- **Probing is cheap and bounded.** Ready means the port accepts a connection. Nothing polls while idle, which the tests assert.
+- **Probing is cheap and bounded.** Ready means the port accepts a connection. Once a component is ready it isn't probed again, which the tests assert. While idle, Traefik asks the daemon for its routes once a second, and every 15 seconds the daemon checks that the worktrees and the gateway are still there.
 - **Nothing is left behind.** Each component runs under a small shim in its own process group. When flashpoint exits, even by `kill -9`, the shim stops the whole group: npm, its shell and node.
 
 **macOS tip:** macOS scans the first launch of each new binary, which adds 0.3–1s to each restart. To avoid it, enable your terminal app (and your editor) under System Settings → Privacy & Security → Developer Tools. If it isn't in that list, `sudo spctl developer-mode enable-terminal` adds Terminal.
 
 ## Compared with other tools
 
-Each of these is a good tool. flashpoint is about running a whole project, once per worktree. Its restart is the same idea as theirs: stop the old process and start the new one, with a short gap. It is short because the build happens before the stop, which current air also does on macOS and Linux. The table reflects each project's README and source on 2026-10-02.
+Each of these is a good tool. flashpoint is about running a whole project, once per worktree. Its restart is the same idea as theirs: stop the old process and start the new one, with a short gap. It is short because the build happens before the stop, which current air also does on macOS and Linux. The table reflects each project's README and source on 2026-12-30.
 
 | | flashpoint | [air](https://github.com/air-verse/air) | [wgo](https://github.com/bokwoon95/wgo) | [gow](https://github.com/mitranim/gow) | [watchexec](https://github.com/watchexec/watchexec) |
 |---|---|---|---|---|---|
@@ -317,7 +326,7 @@ Each of these is a good tool. flashpoint is about running a whole project, once 
 | skips a byte-identical binary | yes | no | no | no | n/a |
 | runs Vite beside the API | yes, as another component | no (`[[build.rules]]` run commands on change) | yes, `:: wgo …` runs parallel watchers | run several instances | one command per instance |
 | browser reload | no (Vite reloads the front end) | `[proxy]` injects a script into HTML responses | no | no | no |
-| children's process group | own group via a shim; cleaned up even if flashpoint is SIGKILLed | own group, signalled on stop ([util_linux.go]) | own group, SIGTERM on stop ([util_unix.go]) | finds descendants with `ps` instead of groups | group (or session on macOS) by default; `--stdin-quit` exits when stdin closes |
+| children's process group | own group via a shim; cleaned up even if flashpoint is SIGKILLed | own group, and on Linux its descendants, signalled on stop ([util_linux.go]) | own group, SIGTERM on stop ([util_unix.go]) | looks up descendants instead of using a group ([gow_cmd.go]) | group (or session on macOS) by default; `--stdin-quit` exits when stdin closes |
 | hostnames, containers, several worktrees | yes | no | no | no | no |
 | UI | dashboard (tabs, filter, status, links), or log output | log output | log output | hotkeys in raw mode | `--interactive` keys |
 | licence | MIT | GPL-3.0 | MIT | Unlicense | Apache-2.0 |

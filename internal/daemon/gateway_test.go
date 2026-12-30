@@ -1,16 +1,23 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/danielloader/flashpoint/internal/capture"
 	"github.com/danielloader/flashpoint/internal/config"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/gitstate"
+	"github.com/danielloader/flashpoint/internal/pull"
+	"github.com/danielloader/flashpoint/internal/runner"
 )
 
 func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
@@ -210,6 +217,48 @@ func TestGatewayPerPlatform(t *testing.T) {
 	for _, want := range []string{`"127.0.0.1:80:8000"`, `WEB_ADDRESS": ":8000"`, `ENDPOINT": "http://host.docker.internal:`, "host.docker.internal:host-gateway"} {
 		if !strings.Contains(file, want) {
 			t.Errorf("darwin lacks %s:\n%s", want, file)
+		}
+	}
+}
+
+// TestDemoPage renders the page for a made-up project. With FLASHPOINT_PAGE
+// set it writes the page there, which is how docs/worktrees.png is made.
+func TestDemoPage(t *testing.T) {
+	const pg = "postgres://shop:shop@postgres.%s.localhost/shop?sslmode=require"
+	row := func(name, api, detail string, ago time.Duration, git gitstate.State, pr *pull.Request) Info {
+		since := time.Now().Add(-ago)
+		at := func(c string) string { return "http://" + c + "." + name + ".localhost" }
+		return Info{Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost", Git: &git, Pull: pr,
+			Status: runner.StatusDoc{
+				Components: []runner.ComponentStatus{
+					{Name: "api", State: api, Detail: detail, URL: at("api"), BuildMs: 1130, ReloadMs: 42, Since: since},
+					{Name: "web", State: "ready", URL: at("web"), Since: time.Now().Add(-2 * time.Hour)},
+				},
+				Services: []event.Service{
+					{Name: "dex", State: "ready", Address: at("dex")},
+					{Name: "postgres", State: "ready", Address: fmt.Sprintf(pg, name)},
+				},
+			}}
+	}
+	pr := func(n int, title, state, checks string) *pull.Request {
+		return &pull.Request{Number: n, Title: title, URL: fmt.Sprintf("https://github.com/example/shop/pull/%d", n), State: state, Checks: checks}
+	}
+	var page bytes.Buffer
+	if err := indexPage.Execute(&page, obj{"Build": BuildInfo{Version: "0.6.0"}, "Rows": []Info{
+		row("feat-auth", "ready", "", 12*time.Second, gitstate.State{Branch: "feat/auth", Changed: 3, Unpushed: 2, Counted: true}, pr(42, "Sign in with a passkey", "draft", "passing")),
+		row("fix-cart", "ready", "", 25*time.Minute, gitstate.State{Branch: "fix/cart", Counted: true}, pr(47, "Keep the cart after sign-in", "open", "pending")),
+		row("spike-search", "build failed", "./search/index.go:41:2: undefined: tokenizer", 40*time.Second, gitstate.State{Branch: "spike/search", Changed: 8, Counted: true}, nil),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"3 uncommitted", "2 not pushed", "committed and pushed", "undefined: tokenizer", "#42", "releases/tag/v0.6.0"} {
+		if !strings.Contains(page.String(), want) {
+			t.Errorf("no %q in the page", want)
+		}
+	}
+	if path := os.Getenv("FLASHPOINT_PAGE"); path != "" {
+		if err := os.WriteFile(path, page.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
