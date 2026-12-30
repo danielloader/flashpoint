@@ -32,6 +32,13 @@ const (
 	// For `flashpoint reload`.
 	exitNotRunning = 4
 	exitTimeout    = 124
+
+	// What flashpoint test and queue say for themselves. The command they run
+	// has all the other codes, so these are ones that nothing else is known to
+	// use: not a shell (126 up), nor timeout, nor sysexits (64-78).
+	exitWrapper      = 84 // flashpoint failed, not the command
+	exitWrapperUsage = 85 // a mistake in the flags or the config
+	exitCancelled    = 86 // the run was cancelled
 )
 
 func main() {

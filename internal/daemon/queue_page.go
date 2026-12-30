@@ -23,12 +23,13 @@ type QueueRun struct {
 	// Times are how long it waited, and ran.
 	Times string `json:"times,omitempty"`
 
-	tone string
+	tone  string
+	ended bool
 }
 
 // Age is how long it has run or waited, or how long ago it ended.
 func (q QueueRun) Age() string {
-	if q.tone == "success" || q.tone == "danger" {
+	if q.ended {
 		return event.Ago(time.Since(q.Since))
 	}
 	return event.Seconds(time.Since(q.Since))
@@ -50,10 +51,11 @@ type QueueRow struct {
 
 // row is what the run's use is measured as. No component or service has such
 // a name.
-func (h Holder) row() string { return fmt.Sprintf("[%d]", h.id) }
+func (h Holder) row() string { return fmt.Sprintf("[%d]", h.ID) }
 
 // QueueLine is one slot of a queue, or one place behind them.
 type QueueLine struct {
+	ID       uint64 // of the run, 0 for a free slot
 	Place    string // "1", a slot; "#1", first in line
 	Worktree string
 	State    string // "running", "available" or "waiting"
@@ -67,15 +69,15 @@ type QueueLine struct {
 // long row of either is cut short: More says by how many.
 func (q QueueRow) Lines() (out []QueueLine) {
 	for i, h := range q.Running {
-		u := q.usage[h.id]
-		out = append(out, QueueLine{Place: strconv.Itoa(i + 1), Worktree: h.Worktree, State: "running", Tone: "primary",
+		u := q.usage[h.ID]
+		out = append(out, QueueLine{ID: h.ID, Place: strconv.Itoa(i + 1), Worktree: h.Worktree, State: "running", Tone: "primary",
 			Time: event.Seconds(time.Since(h.Since)), Waited: event.Seconds(h.Waited()), Usage: &u})
 	}
 	for i := range min(q.Free, mostLines) {
 		out = append(out, QueueLine{Place: strconv.Itoa(q.Used + i + 1), State: "available", Tone: "success"})
 	}
 	for i, h := range q.Waiting[:min(len(q.Waiting), mostLines)] {
-		out = append(out, QueueLine{Place: fmt.Sprintf("#%d", i+1), Worktree: h.Worktree, State: "waiting", Tone: "warning", Time: event.Seconds(time.Since(h.Since))})
+		out = append(out, QueueLine{ID: h.ID, Place: fmt.Sprintf("#%d", i+1), Worktree: h.Worktree, State: "waiting", Tone: "warning", Time: event.Seconds(time.Since(h.Since))})
 	}
 	return out
 }
@@ -117,7 +119,7 @@ func (d *Daemon) queueTable() []QueueRow {
 		row := QueueRow{Queue: q, usage: map[uint64]Usage{}}
 		for _, h := range q.Running {
 			if u, ok := d.usageOf(h.Worktree, h.row()); ok {
-				row.usage[h.id] = u
+				row.usage[h.ID] = u
 			}
 		}
 		rows[q.Key] = row
@@ -174,8 +176,11 @@ func queueRuns(all QueueList, wt string) (out []QueueRun) {
 			continue
 		}
 		shown[r.Key] = true
-		run := QueueRun{Key: r.Key, State: r.Result(), Since: r.Ended(), tone: "danger"}
-		if r.Exit != nil && *r.Exit == 0 {
+		run := QueueRun{Key: r.Key, State: r.Result(), Since: r.Ended(), tone: "danger", ended: true}
+		switch {
+		case r.Cancelled:
+			run.tone = "secondary"
+		case r.Exit != nil && *r.Exit == 0:
 			run.tone = "success"
 		}
 		run.Times = "waited " + event.Seconds(r.Waited()) + " · ran " + event.Seconds(r.Ran())

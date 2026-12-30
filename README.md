@@ -191,14 +191,14 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint http …` | its requests and responses ([below](#http-capture)) |
 | `flashpoint env [NAME]` | flashpoint's own variables, or one's value |
 | `flashpoint test [--no-build] [-- command]` | run the tests once a slot is free ([below](#queues)) |
-| `flashpoint queue [keyword] [--max n] -- command` | run any command once few enough of its kind run ([below](#queues)). Without a command, list the queues |
+| `flashpoint queue [keyword] [--max n] -- command` | run any command once few enough of its kind run ([below](#queues)). Without a command, list the queues; `--cancel id` ends one of the commands in them |
 | `flashpoint ls [--json]` | every worktree, with its state, its uncommitted and unpushed work, and its pull request |
 | `flashpoint logs [name] --all [-f]` | every worktree's logs, labelled |
 | `flashpoint dash [name]` | the dashboard; `q` detaches |
 | `flashpoint daemon [--builds 2] [--queue test=2] [--port 80] [--postgres-port 5432]` | run the daemon in the foreground. `up` starts one by itself |
 | `flashpoint daemon stop` | stop it and every stack |
 
-Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out.
+Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out. `flashpoint test` and `flashpoint queue` pass on [the exit code of what they run](#exit-codes) instead.
 
 ![The dashboard's list: four worktrees with the state of each component, Git work, queues, CPU, memory and address](docs/dashboard.png)
 
@@ -384,9 +384,24 @@ flashpoint queue                            # what runs, waits, and how long the
   flashpoint ▸ tests passed in 3m1s
   ```
 - **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
-- **The exit code** is the command's own.
+- **Cancelling:** `flashpoint queue --cancel 12`, with an id from `flashpoint queue`, or `Cancel` on the page. A command that waits leaves the queue. One that runs is told to stop, with everything it started, and killed if that takes over 20 seconds; then its slot is free.
 - **Seeing them:** `http://localhost` has a table for each queue: its slots, with what each run uses, and who waits for one. A worktree's own page lists the queues it is in, and for an hour after, how each command ended. `ls` and the dashboard show what is in them too.
 - **How long it took:** each command's wait and its run are measured apart. `flashpoint queue` lists the last ones, with their exit codes, and `--json` the last 500. They are in `queue.jsonl` in the daemon's [state directory](#the-daemon), without the commands themselves.
+
+### Exit codes
+
+`flashpoint queue` and `flashpoint test` exit with the command's own code, whatever it is. What flashpoint has to say for itself has codes that nothing common uses, so an agent can tell the two apart:
+
+| | |
+|---|---|
+| `84` | flashpoint failed: it could not reach its daemon, say |
+| `85` | a mistake in the flags or in `flashpoint.toml` |
+| `86` | **the run was cancelled,** so it says nothing about the command |
+| `126`, `127` | the command can't be run, or there is none by that name, as in a shell |
+| `128` + n | signal n ended the command, as in a shell: 137 for `kill -9` |
+| anything else | the command's |
+
+A program in between may replace them. `task` exits with 201 whenever a command fails; `task --exit-code` keeps the command's. The reason is also on stderr either way.
 
 ## Worktrees and the daemon
 
@@ -402,7 +417,7 @@ flashpoint queue                            # what runs, waits, and how long the
 | In `ls`, the page and the dashboard | as suspended | no | no |
 | `git worktree remove` | refused | allowed | allowed |
 
-- **Other ways:** `Suspend` on the page at `http://localhost`, and `s` in the dashboard. Both resume it too. Other websites can't press that button, but a program that can reach the page can, containers and this machine's other users included. It can do nothing else, and no data is lost.
+- **Other ways:** `Suspend` on the page at `http://localhost`, and `s` in the dashboard. Both resume it too. Other websites can't press that button, but a program that can reach the page can, containers and this machine's other users included. It can also cancel what is in a queue, and nothing else, and no data is lost.
 - **Nothing else wakes it.** Its web addresses answer with a page that says it is suspended. Commands that need the stack, such as `reload` and `logs`, say so too and exit 4.
 - **Restarting the daemon** leaves it suspended.
 - **Its log** is still in `flashpoint logs --all`, until the daemon restarts.

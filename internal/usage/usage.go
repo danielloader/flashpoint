@@ -197,6 +197,9 @@ func (p process) session() string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "testcontainers-go:%d:%d", p.pid, p.started)))
 }
 
+// Under is the processes that pid has started, and theirs in turn.
+func Under(pid int) []int { return under(pid, processes()) }
+
 // under is the processes that descend from pid, which is not itself one of
 // them, and any other in the same group as one of its children: npm's
 // grandchild whose parent has gone, say.

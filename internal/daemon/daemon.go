@@ -1228,6 +1228,14 @@ func (d *Daemon) handler(stop func()) http.Handler {
 	mux.HandleFunc("GET /queues", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.queues.list())
 	})
+	mux.HandleFunc("POST /queues/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+		if err := d.CancelRun(id); err != nil {
+			fail(w, http.StatusNotFound, "not_found", err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /queues/ended", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseUint(r.URL.Query().Get("id"), 10, 64)
 		exit, err := strconv.Atoi(r.URL.Query().Get("exit"))
