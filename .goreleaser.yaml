@@ -56,7 +56,7 @@ brews:
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Formula
     homepage: https://github.com/danielloader/flashpoint
-    description: Hot reload for Go HTTP servers with a Vite/React front end, without dropped requests
+    description: Runs your whole project in every git worktree at once, each with its own hostnames
     license: MIT
     # Skipped, not failed, while the HOMEBREW_TAP_TOKEN secret is unset.
     skip_upload: '{{ if not (index .Env "HOMEBREW_TAP_TOKEN") }}true{{ else }}auto{{ end }}'
