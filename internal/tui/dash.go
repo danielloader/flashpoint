@@ -551,7 +551,7 @@ func (d *dashModel) overview() string {
 		if c, ok := lastReload(w.status); ok {
 			ready = event.Seconds(c.LastReady) + ", " + event.Ago(d.now.Sub(c.Since))
 		}
-		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + pad(useCell(w.info.Usage, useW), useW) + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + pad(useCell(w.info, useW), useW) + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		if w.info.Problem != "" {
 			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render("not running: "+w.info.Problem), d.width, "…"))
@@ -617,18 +617,14 @@ func (d *dashModel) testCell(name string) string {
 }
 
 // useCell is what everything in a worktree uses together.
-func useCell(all map[string]daemon.Usage, width int) string {
+func useCell(in daemon.Info, width int) string {
 	if width == 0 {
 		return ""
 	}
-	if len(all) == 0 {
+	if len(in.Usage) == 0 {
 		return "-"
 	}
-	var sum daemon.Usage
-	for _, u := range all {
-		sum.CPU += u.CPU
-		sum.Mem += u.Mem
-	}
+	sum := in.Total()
 	return sum.CPUText() + "  " + sum.MemText()
 }
 

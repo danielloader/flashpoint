@@ -33,6 +33,7 @@ dark.addEventListener("change", theme)
 {{if not (or .Changed .Unpushed)}}<span class="text-nowrap">{{if .Counted}}{{template "dot" "success"}}committed and pushed{{else}}{{template "dot" "secondary"}}committed, not known to be pushed{{end}}</span>{{end}}
 {{if .Branch}}<small class="text-body-secondary text-break">{{.Branch}}</small>{{end}}{{end}}
 {{with .Pull}}<span class="text-nowrap">{{template "dot" (pull .)}}{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}
+{{if .Status.Components}}{{with .Total}}<span class="d-flex gap-3 fs-7 text-nowrap text-body-secondary ms-md-auto" title="Everything in this worktree together"><span>CPU <span class="text-body">{{.CPUText}}</span></span><span>Memory <span class="text-body">{{.MemText}}</span></span></span>{{end}}{{end}}
 </div>
 <small class="text-body-secondary text-break">{{.Root}}</small>
 </div>

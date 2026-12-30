@@ -191,7 +191,7 @@ Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 
 
 ### CPU and memory
 
-The page draws what each component and container has used over the last five minutes, with everything a component started counted together, such as npm and node. The dashboard gives a worktree's total, in a terminal at least 130 columns wide.
+The page draws what each component and container has used over the last five minutes, with everything a component started counted together, such as npm and node. A worktree's total is beside its name, and in the dashboard, in a terminal at least 130 columns wide.
 
 - **Only while someone looks:** flashpoint measures every 3 seconds while the page is in view or the dashboard is open, and stops 10 seconds later. So the charts start empty, and a gap is a time when nobody was looking.
 - **CPU** is a percentage of one core, so four busy cores are 400%. **Memory** is what Activity Monitor shows on macOS, and on Linux what a process doesn't share with others. A container's leaves out cached files, as `docker stats` does.

@@ -325,6 +325,25 @@ func TestChart(t *testing.T) {
 	}
 }
 
+func TestPageShowsAStacksTotal(t *testing.T) {
+	in := Info{Name: "a", Usage: map[string]Usage{"api": {CPU: 0.2, Mem: 49 << 20}, "db": {CPU: 2.3, Mem: 1000 << 20}},
+		Status: runner.StatusDoc{Components: []runner.ComponentStatus{{Name: "api", State: "ready"}}}}
+	var page bytes.Buffer
+	if err := indexPage.Execute(&page, obj{"Rows": []Info{in}}); err != nil {
+		t.Fatal(err)
+	}
+	head, _, _ := strings.Cut(page.String(), "<ul")
+	if !strings.Contains(head, ">2.5%<") || !strings.Contains(head, ">1.0 GB<") {
+		t.Errorf("no total in:\n%s", head)
+	}
+	// Nothing to add up in one that is suspended.
+	page.Reset()
+	in.Status, in.Usage = runner.StatusDoc{State: "suspended"}, nil
+	if err := indexPage.Execute(&page, obj{"Rows": []Info{in}}); err != nil || strings.Contains(page.String(), "Memory") {
+		t.Errorf("a suspended one: %v\n%s", err, page.String())
+	}
+}
+
 func TestTargets(t *testing.T) {
 	d := New(Options{})
 	d.hub.sinkFor("a").Status(event.Status{

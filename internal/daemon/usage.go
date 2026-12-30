@@ -39,6 +39,16 @@ func (u Usage) MemText() string {
 	return fmt.Sprintf("%.1f GB", float64(u.Mem)/(1<<30))
 }
 
+// Total is what the whole stack uses now.
+func (in Info) Total() Usage {
+	var sum Usage
+	for _, u := range in.Usage {
+		sum.CPU += u.CPU
+		sum.Mem += u.Mem
+	}
+	return sum
+}
+
 // targets is what there is to measure.
 func (d *Daemon) targets() []usage.Target {
 	d.hub.mu.Lock()
