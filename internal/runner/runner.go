@@ -414,7 +414,7 @@ func envFiles(plan *config.Plan) ([]string, error) {
 // address of each component and service, for a program that cannot find such
 // a name.
 func flashpointVars(plan *config.Plan, opts Options) []string {
-	vars := []string{"WORKTREE=" + opts.Name}
+	vars := []string{"WORKTREE=" + opts.Name, "WORKTREE_HOST=" + opts.Gateway.WithPort(opts.Name+".localhost")}
 	for _, c := range plan.Components {
 		if c.Port > 0 {
 			vars = append(vars, config.AddrVar(c.Name)+"="+config.Local(c.Port))

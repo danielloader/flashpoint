@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/danielloader/flashpoint/internal/daemon"
 	"github.com/danielloader/flashpoint/internal/event"
+	"github.com/danielloader/flashpoint/internal/gitstate"
 )
 
 type fakeClient struct{ calls []string }
@@ -256,5 +258,53 @@ func TestDashKeepsAskingAfterAFailure(t *testing.T) {
 	_, cmd := d.Update(dashListMsg{err: errors.New("too many open files")})
 	if cmd == nil || len(d.names) != 3 || !strings.Contains(dashScreen(d), "too many open files") {
 		t.Fatalf("asks again: %v, %d worktrees\n%s", cmd != nil, len(d.names), dashScreen(d))
+	}
+}
+
+// TestDashDemoFrame renders the list of a made-up project's worktrees. With
+// FLASHPOINT_DASH_FRAME set it writes the frame there, which is how
+// docs/dashboard.png is made.
+func TestDashDemoFrame(t *testing.T) {
+	d := newDash(&fakeClient{}, "v0.6.0", func(string) {}, func() {})
+	d.Update(tea.WindowSizeMsg{Width: 158, Height: 15})
+	now := time.Now()
+	comps := func(api event.State, detail string, ago time.Duration) *event.Status {
+		return &event.Status{HTTP: event.HTTPOff, Components: []event.Component{
+			{Name: "api", State: api, Detail: detail, Rebuilt: true, Serving: true, LastReady: 1200 * time.Millisecond, Since: now.Add(-ago)},
+			{Name: "web", State: event.Ready, Serving: true, Since: now.Add(-2 * time.Hour)},
+		}}
+	}
+	capturing := comps(event.Ready, "", 25*time.Minute)
+	capturing.HTTP = event.HTTPOn
+	d.Update(dashEventsMsg{
+		{Worktree: "feat-auth", Status: comps(event.Ready, "", 12*time.Second)},
+		{Worktree: "fix-cart", Status: capturing},
+		{Worktree: "spike-search", Status: comps(event.BuildFailed, "./search/index.go:41:2: undefined: tokenizer", 40*time.Second)},
+	})
+	info := func(name, state string, changed, unpushed int, cpu float64, mem uint64) daemon.Info {
+		in := daemon.Info{Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost",
+			Git: &gitstate.State{Changed: changed, Unpushed: unpushed, Counted: true}}
+		in.Status.State = state
+		if mem > 0 {
+			in.Usage = map[string]daemon.Usage{"api": {CPU: cpu, Mem: mem << 20}}
+		}
+		return in
+	}
+	d.Update(dashListMsg{asked: now.Add(time.Second), list: []daemon.Info{
+		info("docs-typo", "suspended", 0, 1, 0, 0), info("feat-auth", "ready", 3, 2, 3, 278),
+		info("fix-cart", "ready", 0, 0, 225, 4300), info("spike-search", "build failed", 8, 0, 4, 258),
+	}, queues: []daemon.Queue{
+		{Key: "test", Max: 1, Running: []daemon.Holder{{Worktree: "fix-cart", Since: now.Add(-48 * time.Second)}}, Waiting: []daemon.Holder{{Worktree: "feat-auth", Since: now.Add(-14 * time.Second)}}},
+	}})
+	out := d.render()
+	for _, want := range []string{"docs-typo", "suspended", "undefined: tokenizer", "test #1", "225%", "queues 1 running, 1 waiting"} {
+		if !strings.Contains(ansi.Strip(out), want) {
+			t.Errorf("no %q in:\n%s", want, ansi.Strip(out))
+		}
+	}
+	if path := os.Getenv("FLASHPOINT_DASH_FRAME"); path != "" {
+		if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

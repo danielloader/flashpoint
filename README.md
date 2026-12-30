@@ -46,7 +46,7 @@ Do the same in another worktree and it gets its own names, ports, containers and
 
 The names work on macOS and Linux with nothing to set up. Behind them is one [Traefik](https://traefik.io) container that flashpoint starts, tells what to route, and removes when its daemon stops. It listens on this machine only and needs no access to the Docker socket.
 
-- **Ports 80 and 5432 must be free.** Addresses are written down in configs, so flashpoint never moves to another port: it says which program has the one it needs. `flashpoint daemon --port N --postgres-port N` (or `$FLASHPOINT_PORT` and `$FLASHPOINT_POSTGRES_PORT`) changes them for every worktree.
+- **It uses ports 80 and 5432, or others if something has those.** `flashpoint up` then says which program has one, and what the addresses are instead, such as `http://web.alpha.localhost:40080`. They stay the same from then on, for as long as the usual port is taken. Write addresses with `$WORKTREE_HOST`, which has the port when there is one, and nothing else changes. To choose the ports yourself, use `flashpoint daemon --port N --postgres-port N`, or `$FLASHPOINT_PORT` and `$FLASHPOINT_POSTGRES_PORT`: flashpoint takes those or none.
 - **Your programs may not find the names.** Browsers and curl know that `*.localhost` is this machine. Go, Node and others ask your network's DNS, which often doesn't. Either teach the program, in development, to use `127.0.0.1` for them ([`examples/basic/web/vite.config.ts`](examples/basic/web/vite.config.ts) does it for Vite's proxy; in Go, it is a `DialContext`), or give it `$FLASHPOINT_ADDR_API` and the like, which are `localhost:<port>`.
 - **Listen on `127.0.0.1`.** On macOS a container can't reach `::1`, where Vite listens by default. flashpoint says so when it finds one.
 - **Postgres needs TLS** to say which host it wants: use `sslmode=require` (the certificate is Traefik's own). The page and `flashpoint status` give the whole connection string, with the login from the compose file. That is a local database's password, but anyone who can use this machine can read it there. MySQL, Redis and others can't say, so they have a `localhost` port each, which `flashpoint status` shows.
@@ -65,7 +65,7 @@ compose   = "docker-compose.yaml"           # or a list
 env_files = [".env", ".env.local", ".env.worktree"]
 
 [env]                                       # for every component and the containers
-PUBLIC_URL = "http://web.$WORKTREE.localhost"
+PUBLIC_URL = "http://web.$WORKTREE_HOST"
 
 [api]
 build = "go build -o bin/api ./cmd/api"
@@ -73,7 +73,7 @@ run   = "bin/api"
 watch = ["**/*.go", "go.mod", "go.sum"]
 
 [api.env]                                   # for this component alone
-DATABASE_URL = "postgres://app:app@postgres.$WORKTREE.localhost/app?sslmode=require"
+DATABASE_URL = "postgres://app:app@$FLASHPOINT_ADDR_POSTGRES/app?sslmode=disable"
 
 [worker]
 build   = "go build -o bin/worker ./cmd/worker"
@@ -159,6 +159,7 @@ The same worktree gets the same environment from any terminal. Later ones win:
 | | |
 |---|---|
 | `WORKTREE` | the worktree's name: its directory's, or `flashpoint up --name` |
+| `WORKTREE_HOST` | the end of its hostnames, such as `alpha.localhost`, and the port if that isn't 80: `http://web.$WORKTREE_HOST` |
 | `PORT` | where this component should listen |
 | `FLASHPOINT_ADDR_<NAME>` | the `localhost:<port>` of each component and service, for a program that can't find the names |
 
@@ -189,6 +190,8 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 
 Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out.
 
+![The dashboard's list: four worktrees with the state of each component, Git work, queues, CPU, memory and address](docs/dashboard.png)
+
 **The dashboard** lists every worktree with the state of each component, its Git work (`●3` files not committed, `↑2` commits no remote has), and a failed build's first error under its row. `enter` opens one: a tab with everything and a tab for each component, `/` to filter, `e` to jump to the error, `H` for its captured requests. `r` rebuilds and restarts what is shown, even if nothing changed, and `o` opens it. `s` suspends a worktree in the list, or resumes it. `q` only detaches, and `?` in a worktree lists every key.
 
 ![The dashboard on one worktree: a tab of logs for each component, and a failed build](docs/demo.png)
@@ -205,9 +208,83 @@ The page draws the CPU, memory and disk that each component and container has us
 
 ## For agents and scripts
 
+One agent's work in its own worktree, from the task to the merge:
+
+```mermaid
+flowchart TD
+    start([Agent gets a task]) --> tree["git worktree add"]
+    tree --> up["flashpoint up --wait"]
+    up --> edit["Edit the code"]
+    edit --> reload["flashpoint reload --wait"]
+    reload --> built{"Exit code 0?"}
+    built -- no --> logs["flashpoint logs api --since-build"]
+    logs --> edit
+    built -- yes --> try["Try it at http://web.alpha.localhost"]
+    try --> works{"Does it work?"}
+    works -- no --> http["flashpoint http on, and try again<br/>flashpoint http --failed<br/>flashpoint logs api"]
+    http --> edit
+    works -- yes --> test["flashpoint test"]
+    test --> pass{"Exit code 0?"}
+    pass -- no --> edit
+    pass -- yes --> push["Commit, push, open a pull request"]
+    push --> review{"What next?"}
+    review -- "wait for review" --> suspend["flashpoint suspend"]
+    suspend -- "changes asked for:<br/>flashpoint up --wait" --> edit
+    review -- merged --> down["flashpoint down --purge"]
+    down --> remove(["git worktree remove"])
+```
+
 `flashpoint reload --wait` after an edit says whether it built, and `flashpoint logs api --since-build` what the new build said. Saves are built as they come, so the reload usually waits for a build already under way rather than start another.
 
 When it won't need its stack for a while, an agent can run `flashpoint suspend`, and `flashpoint up --wait` before it next does.
+
+![Commands in a terminal: up, status, a reload whose build fails with exit code 1, one that is fine, and a queued command](docs/cli.png)
+
+### Several agents at once
+
+Agents don't need to know of each other. Each talks to the one daemon, which gives every worktree a stack of its own, and makes what they share take turns:
+
+```mermaid
+flowchart LR
+    subgraph agents["Agents, each in its own worktree"]
+        a["Agent A<br/>feat-auth"]
+        b["Agent B<br/>fix-cart"]
+        c["Agent C<br/>spike-search"]
+    end
+    subgraph stacks["Stacks: own ports, containers and data"]
+        sa["feat-auth<br/>api, web, postgres"]
+        sb["fix-cart<br/>api, web, postgres"]
+        sc["spike-search<br/>api, web, postgres"]
+    end
+    subgraph turns["Shared, so they take turns"]
+        slots["Builds<br/>2 at once"]
+        queue["Queue test<br/>1 at once"]
+    end
+    a & b & c -- "up, reload, test" --> d{{"flashpoint daemon<br/>one for the machine"}}
+    d --> turns
+    d -- runs --> stacks
+    you(["You, in a browser"]) --> gw["Gateway<br/>*.localhost"] --> stacks
+```
+
+When two want the same [queue](#queues), the second waits for the first:
+
+```mermaid
+sequenceDiagram
+    participant A as Agent A (feat-auth)
+    participant D as flashpoint daemon
+    participant B as Agent B (fix-cart)
+    A->>D: flashpoint test
+    D-->>A: slot granted
+    Note over A: the suite runs
+    B->>D: flashpoint test
+    D-->>B: queued, position 1 of 1
+    Note over B: waits, and keeps its stack
+    A->>D: the suite ends, or is killed
+    D-->>B: slot granted
+    Note over B: the suite runs
+    B->>D: the suite ends
+    Note over D: keeps how long each waited and ran
+```
 
 ### With Claude Code
 
@@ -266,7 +343,7 @@ flashpoint http off
 #12   api b3   15:04:02.113  POST   /orders  422  3.1ms  req 13B  resp 41B
 ```
 
-- **Whose requests:** those to the components flashpoint rebuilds, or to the ones you name: `flashpoint http on web dex`. It sees what goes through a hostname, not what goes straight to a port, so point a dev server's proxy at `http://api.$WORKTREE.localhost` to see what the browser asks.
+- **Whose requests:** those to the components flashpoint rebuilds, or to the ones you name: `flashpoint http on web dex`. It sees what goes through a hostname, not what goes straight to a port, so point a dev server's proxy at `http://api.$WORKTREE_HOST` to see what the browser asks.
 - **What is kept:** the last 500 exchanges, and all of them in `.flashpoint/logs/http.jsonl`, readable by you alone and rotated at 10 MB. Text bodies are kept up to a limit; others only as a size and a type.
 - **Secrets are masked before anything is stored:** `Authorization`, cookies, and anything whose name ends like a secret's (`X-Api-Key`, `sessionToken`, `new_password`, a presigned URL's signature), with the codes and state of a sign-in, in headers, URLs, forms and JSON. A secret under another name is recorded as it is.
 - **Other forms:** `--json` for `jq`, `--har` for browser dev tools, `-f` to follow, `--path /api/x` to narrow.

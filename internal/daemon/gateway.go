@@ -60,6 +60,7 @@ type gateway struct {
 	shares  bool         // Traefik shares this machine's network
 	ipv6    bool         // this machine has ::1
 	gen     atomic.Int64 // the routes' version, which settle waits for
+	moved   []string     // why a port is not the usual one
 }
 
 const (
@@ -87,16 +88,8 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 	if err := g.docker(ctx, "compose", "-p", g.project, "down", "--remove-orphans"); err != nil {
 		return nil, err
 	}
-	// Addresses are written down in people's configs, so the ports are what
-	// they are: say who has one rather than move to another.
-	if err := runner.CheckFree("every worktree's address", d.opts.RouterPort); err != nil {
+	if err := g.takePorts(); err != nil {
 		return nil, err
-	}
-	g.ports = config.Gateway{Web: d.opts.RouterPort, Postgres: d.opts.PostgresPort, IPv4Only: !g.shares}
-	if err := runner.CheckFree("Postgres's address", d.opts.PostgresPort); err != nil {
-		// Only worktrees with a Postgres need it; Prepare refuses those.
-		d.logf("%v", err)
-		g.ports.Postgres = 0
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -111,9 +104,96 @@ func (d *Daemon) openGateway(ctx context.Context) (*gateway, error) {
 	d.logf("starting the gateway (%s); the first time, Docker downloads it", gatewayImage())
 	if err := g.start(ctx); err != nil {
 		g.close()
+		if d.opts.FallBack.Web && !d.noUsual && mayNotBind(err) {
+			d.noUsual = true
+			return d.openGateway(ctx)
+		}
 		return nil, err
 	}
 	return g, nil
+}
+
+// mayNotBind reports whether Docker says that it cannot have a port, though
+// nothing holds it: without root, it may not have those below 1024.
+func mayNotBind(err error) bool {
+	for _, s := range []string{"privileged port", "port is already allocated", "ports are not available", "address already in use", "permission denied"} {
+		if strings.Contains(err.Error(), s) {
+			return true
+		}
+	}
+	return false
+}
+
+// Where the ports are looked for when the usual ones are taken: below those
+// of the worktrees, and of the kernel.
+const (
+	otherWeb      = 40080
+	otherPostgres = 40432
+)
+
+// takePorts decides which ports Traefik answers on. One that was asked for by
+// number is that or an error. Else, if something has the usual one, it is
+// another, the same each time, as people keep addresses.
+func (g *gateway) takePorts() error {
+	d := g.d
+	file := filepath.Join(d.opts.StateDir, "gateway-ports.json")
+	var last struct{ Web, Postgres int }
+	if b, err := os.ReadFile(file); err == nil {
+		json.Unmarshal(b, &last)
+	}
+	before := last
+	web, err := g.takePort("every worktree's address", d.opts.RouterPort, d.opts.FallBack.Web, &last.Web, otherWeb)
+	if err != nil {
+		return err
+	}
+	g.ports = config.Gateway{Web: web, IPv4Only: !g.shares}
+	if g.ports.Postgres, err = g.takePort("Postgres's address", d.opts.PostgresPort, d.opts.FallBack.Postgres, &last.Postgres, otherPostgres); err != nil {
+		// Only worktrees with a Postgres need it; Prepare refuses those.
+		d.logf("%v", err)
+	}
+	if last != before {
+		b, _ := json.Marshal(last)
+		if err := os.WriteFile(file, b, 0o600); err != nil {
+			d.logf("gateway: %v; its ports may change with the next daemon", err)
+		}
+	}
+	return nil
+}
+
+// takePort is usual, or with fallBack, when something has that, last or the
+// first free one from other on, which last becomes.
+func (g *gateway) takePort(what string, usual int, fallBack bool, last *int, other int) (int, error) {
+	err := runner.CheckFree(what, usual)
+	if err == nil && g.d.noUsual && usual < 1024 {
+		err = fmt.Errorf("docker may not have port %d", usual)
+	}
+	if err == nil {
+		return usual, nil
+	}
+	if !fallBack {
+		return 0, err
+	}
+	port := 0
+	if *last > 0 && runner.PortFree(*last) {
+		port = *last
+	}
+	for p := other; port == 0 && p < other+100; p++ {
+		if runner.PortFree(p) {
+			port = p
+		}
+	}
+	if port == 0 {
+		return 0, err
+	}
+	*last = port
+	why := fmt.Sprintf("%s is on port %d", what, port)
+	var pe *runner.PortError
+	if errors.As(err, &pe) {
+		why = fmt.Sprintf("%s has port %d, so %s is on %d instead", pe.By(), pe.Port, what, port)
+	}
+	g.moved = append(g.moved, why)
+	g.d.logf("%s", why)
+	return port, nil
 }
 
 // start brings Traefik up and waits until it has the routes.

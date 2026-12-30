@@ -24,11 +24,14 @@ func (g Gateway) On() bool { return g.Web > 0 }
 func Host(worktree, label string) string { return label + "." + worktree + ".localhost" }
 
 // URL is the address of host on the gateway: a plain name on port 80.
-func (g Gateway) URL(host string) string {
-	if g.Web == 80 {
-		return "http://" + host
+func (g Gateway) URL(host string) string { return "http://" + g.WithPort(host) }
+
+// WithPort is host and the gateway's port, which 80 goes without.
+func (g Gateway) WithPort(host string) string {
+	if g.Web == 80 || !g.On() {
+		return host
 	}
-	return fmt.Sprintf("http://%s:%d", host, g.Web)
+	return host + ":" + strconv.Itoa(g.Web)
 }
 
 // The protocols of a compose service's port. Only HTTP and Postgres say

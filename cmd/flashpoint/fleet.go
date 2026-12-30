@@ -115,8 +115,8 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 		maps.Copy(queues, more)
 		return err
 	})
-	routerPort := fs.Int("port", envIntOrZero("FLASHPOINT_PORT", 80), "the port every worktree's addresses are on; 0 gives none, only localhost ports ($FLASHPOINT_PORT)")
-	pgPort := fs.Int("postgres-port", envInt("FLASHPOINT_POSTGRES_PORT", 5432), "the port every worktree's Postgres shares ($FLASHPOINT_POSTGRES_PORT)")
+	routerPort := fs.Int("port", envIntOrZero("FLASHPOINT_PORT", 80), "the port every worktree's addresses are on; 0 gives none, only localhost ports ($FLASHPOINT_PORT). Unless you set it, another if something has 80")
+	pgPort := fs.Int("postgres-port", envInt("FLASHPOINT_POSTGRES_PORT", 5432), "the port every worktree's Postgres shares ($FLASHPOINT_POSTGRES_PORT). Unless you set it, another if something has 5432")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--queue test=2] [--port 80] [--postgres-port 5432]\n       flashpoint daemon stop\n\nRuns the daemon in the foreground, or stops it and every stack it runs. flashpoint up starts one by itself.\n\n")
 		fs.PrintDefaults()
@@ -152,8 +152,13 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
 	checkEvery, _ := time.ParseDuration(os.Getenv("FLASHPOINT_WORKTREE_CHECK")) // tests shorten it
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Queues: queues, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery, Ports: envPorts(),
-		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
+	opts := daemon.Options{StateDir: state, Builds: *builds, Queues: queues, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery, Ports: envPorts(),
+		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}}
+	// A port that somebody asked for is that port or an error.
+	asked := map[string]bool{"port": os.Getenv("FLASHPOINT_PORT") != "", "postgres-port": os.Getenv("FLASHPOINT_POSTGRES_PORT") != ""}
+	fs.Visit(func(f *flag.Flag) { asked[f.Name] = true })
+	opts.FallBack.Web, opts.FallBack.Postgres = !asked["port"], !asked["postgres-port"]
+	d := daemon.New(opts)
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
 	}
@@ -231,6 +236,9 @@ func bring(args []string, attach bool, stdout, stderr io.Writer) int {
 	}
 	if len(in.Changed) > 0 {
 		fmt.Fprintf(stderr, "%s ▸ restarting it all: this shell's %s differ from what it ran with\n", in.Name, strings.Join(in.Changed, ", "))
+	}
+	for _, n := range in.Notes {
+		fmt.Fprintf(stderr, "flashpoint ▸ %s\n", n)
 	}
 	fmt.Fprintf(stdout, "%s ▸ %s\n", in.Name, orElse(in.URL, "up"))
 	for _, c := range in.Status.Components {

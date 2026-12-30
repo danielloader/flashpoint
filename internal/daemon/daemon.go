@@ -82,6 +82,9 @@ type Options struct {
 	// every worktree's Postgres shares there.
 	RouterPort   int
 	PostgresPort int
+	// FallBack is which of those may be another port when something else
+	// has it: one that nobody asked for by number.
+	FallBack struct{ Web, Postgres bool }
 	// GatewayProject is the gateway's compose project; default
 	// flashpoint-gateway. Tests set their own.
 	GatewayProject string
@@ -112,7 +115,9 @@ type Daemon struct {
 	// between would be replaced by its own older registration.
 	gw    atomic.Pointer[gateway]
 	gwErr error
-	ready chan struct{}
+	// noUsual is whether Docker has refused the usual ports.
+	noUsual bool
+	ready   chan struct{}
 
 	// pageToken is in the pages that may suspend and resume worktrees.
 	pageToken string
@@ -206,6 +211,9 @@ type Info struct {
 	Pull *pull.Request `json:"pull,omitempty"`
 	// Problem is why a registered worktree's stack does not run.
 	Problem string `json:"problem,omitempty"`
+	// Notes are what whoever brought it up should know, such as why its
+	// addresses are not on port 80.
+	Notes []string `json:"notes,omitempty"`
 	// Changed names the variables that differed from those its stack ran
 	// with, for which an up has restarted it.
 	Changed []string `json:"changed,omitempty"`
@@ -455,7 +463,11 @@ func (d *Daemon) Up(r UpRequest) (Info, error) {
 	// gone since.
 	d.gatewayUp(context.Background())
 	d.postgresFreed()
-	return d.up(r)
+	in, err := d.up(r)
+	if gw := d.gw.Load(); gw != nil {
+		in.Notes = gw.moved
+	}
+	return in, err
 }
 
 // postgresFreed opens the gateway again if Postgres's port was taken when

@@ -22,11 +22,15 @@ type PortError struct {
 }
 
 func (e *PortError) Error() string {
-	by := "something"
-	if e.Holder != "" {
-		by = e.Holder
+	return fmt.Sprintf("%s needs port %d, which %s holds; stop that first", e.For, e.Port, e.By())
+}
+
+// By is Holder, or "something".
+func (e *PortError) By() string {
+	if e.Holder == "" {
+		return "something"
 	}
-	return fmt.Sprintf("%s needs port %d, which %s holds; stop that first", e.For, e.Port, by)
+	return e.Holder
 }
 
 // CheckFree fails with a PortError if anything answers on port or holds it.

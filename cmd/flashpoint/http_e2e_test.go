@@ -150,7 +150,7 @@ func TestGateway(t *testing.T) {
 volumes:
   data: { name: `+plain+` }
 `), 0o644)
-		writeConfig(t, root, fmt.Sprintf("compose = \"compose.yaml\"\n\n[env]\nWHO = \"$WORKTREE\"\nFILES_URL = \"http://files.$WORKTREE.localhost:%d\"\n\n", port)+apiConfig+webConfig())
+		writeConfig(t, root, "compose = \"compose.yaml\"\n\n[env]\nWHO = \"$WORKTREE\"\nFILES_URL = \"http://files.$WORKTREE_HOST\"\n\n"+apiConfig+webConfig())
 	}
 	var wg sync.WaitGroup
 	for _, n := range names {

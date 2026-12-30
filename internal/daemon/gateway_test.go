@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -493,5 +494,56 @@ func TestDemoPage(t *testing.T) {
 		if err := os.WriteFile(path, []byte(whole), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// With the usual port taken the gateway is on another, and on the same one
+// the next time; not if the port was asked for.
+func TestGatewayTakesAnotherPort(t *testing.T) {
+	hold := func() (net.Listener, int) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		return ln, ln.Addr().(*net.TCPAddr).Port
+	}
+	_, web := hold()
+	pg, postgres := hold()
+	state := t.TempDir()
+	open := func(fallBack bool) (*gateway, error) {
+		o := Options{StateDir: state, RouterPort: web, PostgresPort: postgres}
+		o.FallBack.Web, o.FallBack.Postgres = fallBack, fallBack
+		g := &gateway{d: New(o)}
+		return g, g.takePorts()
+	}
+	var pe *runner.PortError
+	if _, err := open(false); !errors.As(err, &pe) || pe.Port != web {
+		t.Errorf("a port that was asked for: %v", err)
+	}
+	g, err := open(true)
+	if err != nil || g.ports.Web < otherWeb || g.ports.Postgres < otherPostgres || len(g.moved) != 2 {
+		t.Fatalf("ports %+v %v, %q", g.ports, err, g.moved)
+	}
+	if want := fmt.Sprintf("has port %d, so every worktree's address is on %d instead", web, g.ports.Web); !strings.Contains(g.moved[0], want) {
+		t.Errorf("says %q, want %q", g.moved[0], want)
+	}
+	if got := g.ports.URL("web.alpha.localhost"); got != fmt.Sprintf("http://web.alpha.localhost:%d", g.ports.Web) {
+		t.Errorf("address %s", got)
+	}
+	again, err := open(true)
+	if err != nil || again.ports != g.ports {
+		t.Errorf("then %+v %v, not %+v", again.ports, err, g.ports)
+	}
+	// Remembered, but in use now: yet another.
+	busy, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", g.ports.Web))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	pg.Close()
+	third, err := open(true)
+	if err != nil || third.ports.Web == g.ports.Web || third.ports.Postgres != postgres || len(third.moved) != 1 {
+		t.Errorf("third: %+v %v, %q", third.ports, err, third.moved)
 	}
 }

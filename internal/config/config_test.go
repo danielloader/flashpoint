@@ -329,3 +329,11 @@ func TestQueues(t *testing.T) {
 		}
 	}
 }
+
+func TestWithPort(t *testing.T) {
+	for g, want := range map[Gateway]string{{Web: 80}: "alpha.localhost", {Web: 40080}: "alpha.localhost:40080", {}: "alpha.localhost"} {
+		if got := g.WithPort("alpha.localhost"); got != want {
+			t.Errorf("%+v: %s, want %s", g, got, want)
+		}
+	}
+}
