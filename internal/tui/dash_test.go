@@ -19,13 +19,22 @@ type fakeClient struct{ calls []string }
 func (f *fakeClient) Events(context.Context, string, int, bool) (<-chan daemon.Event, error) {
 	return nil, nil
 }
-func (f *fakeClient) List() ([]daemon.Info, error)     { return nil, nil }
-func (f *fakeClient) Tests() (daemon.TestQueue, error) { return daemon.TestQueue{}, nil }
+func (f *fakeClient) ListUsage() ([]daemon.Info, error) { return nil, nil }
+func (f *fakeClient) Tests() (daemon.TestQueue, error)  { return daemon.TestQueue{}, nil }
 func (f *fakeClient) Reload(n string, only ...string) error {
 	f.calls = append(f.calls, strings.Join(append([]string{"reload", n}, only...), " "))
 	return nil
 }
 func (f *fakeClient) Down(n string, _ bool) error { f.calls = append(f.calls, "down "+n); return nil }
+
+func (f *fakeClient) Suspend(n string) error {
+	f.calls = append(f.calls, "suspend "+n)
+	return nil
+}
+func (f *fakeClient) Resume(n string) error {
+	f.calls = append(f.calls, "resume "+n)
+	return nil
+}
 
 func testDash() (*dashModel, *fakeClient, *bool) {
 	c := &fakeClient{}
@@ -145,6 +154,35 @@ func TestDashDownNeedsASecondPress(t *testing.T) {
 	dashPress(d, "down", "d", "j", "d")
 	if len(c.calls) != 1 {
 		t.Fatalf("calls %q", c.calls)
+	}
+}
+
+func TestDashSuspendsAndResumes(t *testing.T) {
+	d, c, _ := testDash()
+	dashPress(d, "s")
+	d.Update(dashEventsMsg{{Worktree: "feat-auth", Gone: true, Reason: daemon.Suspended}})
+	in := daemon.Info{Name: "feat-auth"}
+	in.Status.State = "suspended"
+	d.Update(dashListMsg{asked: time.Now(), list: []daemon.Info{in, {Name: "fix-cart"}, {Name: "spike-search"}}})
+	if s := dashScreen(d); !strings.Contains(s, "▸ feat-auth     suspended") {
+		t.Fatalf("no suspended worktree in:\n%s", s)
+	}
+	dashPress(d, "s")
+	if !slices.Equal(c.calls, []string{"suspend feat-auth", "resume feat-auth"}) {
+		t.Fatalf("calls %q", c.calls)
+	}
+}
+
+func TestDashShowsWhatAWorktreeUses(t *testing.T) {
+	d, _, _ := testDash()
+	in := daemon.Info{Name: "feat-auth", Usage: map[string]daemon.Usage{"api": {CPU: 12, Mem: 100 << 20}, "db": {CPU: 3.4, Mem: 50 << 20}}}
+	d.Update(dashListMsg{asked: time.Now(), list: []daemon.Info{in, {Name: "fix-cart"}, {Name: "spike-search"}}})
+	if s := dashScreen(d); strings.Contains(s, "MEMORY") {
+		t.Errorf("no room for it at 120 columns:\n%s", s)
+	}
+	d.Update(tea.WindowSizeMsg{Width: 150, Height: 20})
+	if s := dashScreen(d); !strings.Contains(s, "CPU  MEMORY") || !strings.Contains(s, "15%  150 MB") {
+		t.Errorf("no usage in:\n%s", s)
 	}
 }
 

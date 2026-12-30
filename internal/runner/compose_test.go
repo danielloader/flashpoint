@@ -57,13 +57,18 @@ func TestContainerStates(t *testing.T) {
 {"Service":"slow","State":"running","Health":"starting"}
 {"Service":"ill","State":"running","Health":"unhealthy"}
 {"Service":"gone","State":"exited","Health":""}
+{"Service":"was","State":"exited","Health":"healthy"}
 {"Service":"two","State":"running","Health":""}
 {"Service":"two","State":"restarting","Health":""}`
-	want := map[string]string{"db": "ready", "plain": "ready", "slow": "starting", "ill": "unhealthy", "gone": "stopped", "two": "restarting"}
-	if got := containerStates([]byte(lines)); !maps.Equal(got, want) {
+	want := map[string]string{"db": "ready", "plain": "ready", "slow": "starting", "ill": "unhealthy", "gone": "stopped", "was": "stopped", "two": "restarting"}
+	got, health := containerStates([]byte(lines))
+	if want := map[string]string{"db": "healthy", "slow": "starting", "ill": "unhealthy", "was": "unhealthy"}; !maps.Equal(health, want) {
+		t.Errorf("health: %v", health)
+	}
+	if !maps.Equal(got, want) {
 		t.Errorf("lines: %v", got)
 	}
-	if got := containerStates([]byte("[" + strings.ReplaceAll(lines, "\n", ",") + "]")); !maps.Equal(got, want) {
+	if got, _ := containerStates([]byte("[" + strings.ReplaceAll(lines, "\n", ",") + "]")); !maps.Equal(got, want) {
 		t.Errorf("array: %v", got)
 	}
 }

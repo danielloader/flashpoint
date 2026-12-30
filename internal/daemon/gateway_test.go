@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/danielloader/flashpoint/internal/gitstate"
 	"github.com/danielloader/flashpoint/internal/pull"
 	"github.com/danielloader/flashpoint/internal/runner"
+	"github.com/danielloader/flashpoint/internal/usage"
 )
 
 func testGateway(t *testing.T) (*gateway, *capture.Recorder) {
@@ -163,7 +165,7 @@ func TestTapReachesTheWorktreesRecorder(t *testing.T) {
 func TestGatewayListener(t *testing.T) {
 	g, _ := testGateway(t)
 	w := ask(g, "GET", "localhost", "/", "")
-	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "http://api.demo.localhost") || !strings.Contains(b, `href="postgres://app:pw@postgres.demo.localhost/app?sslmode=require"`) || !strings.Contains(b, `bad">unhealthy`) || !strings.Contains(b, ">other<") {
+	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "http://api.demo.localhost") || !strings.Contains(b, `href="postgres://app:pw@postgres.demo.localhost/app?sslmode=require"`) || !strings.Contains(b, `bg-danger"></span>unhealthy`) || !strings.Contains(b, ">other<") {
 		t.Errorf("every worktree: %d\n%s", w.Code, b)
 	}
 	w = ask(g, "GET", "demo.localhost", "/", "")
@@ -221,6 +223,120 @@ func TestGatewayPerPlatform(t *testing.T) {
 	}
 }
 
+func TestPageSaysAWorktreeIsSuspended(t *testing.T) {
+	g, _ := testGateway(t)
+	g.d.kept = []keptWorktree{{UpRequest: UpRequest{Name: "idle", Root: t.TempDir(), Suspended: true}}}
+	for host, want := range map[string]string{
+		"localhost":          `bg-secondary"></span>suspended`,
+		"idle.localhost":     `bg-secondary"></span>suspended`,
+		"api.idle.localhost": "<code>idle</code> is suspended: <code>flashpoint up</code> in it resumes it",
+		"api.none.localhost": "Is <code>none</code> up?",
+	} {
+		if body := ask(g, "GET", host, "/", "").Body.String(); !strings.Contains(body, want) {
+			t.Errorf("%s: no %q in:\n%s", host, want, body)
+		}
+	}
+}
+
+// Only a click on flashpoint's own page suspends and resumes.
+func TestPageButton(t *testing.T) {
+	g, _ := testGateway(t)
+	d := g.d
+	close(d.ready)
+	d.kept = []keptWorktree{{UpRequest: UpRequest{Name: "idle", Root: t.TempDir()}, why: "no Docker"}}
+	d.opts.StateDir = t.TempDir()
+	post := func(host, origin, token, path string) int {
+		r := httptest.NewRequest("POST", path, nil)
+		r.Host = host
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		r.Header.Set(tokenHeader, token)
+		w := httptest.NewRecorder()
+		g.handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	const suspend = "/worktrees/idle/suspend"
+	for _, c := range []struct{ what, host, origin, token string }{
+		{"another site", "localhost", "https://evil.example", d.pageToken},
+		{"a component's page", "localhost", "http://api.demo.localhost", d.pageToken},
+		{"another port", "localhost", "http://localhost:3000", d.pageToken},
+		{"no origin", "localhost", "", d.pageToken},
+		{"a component's name", "api.idle.localhost", "http://api.idle.localhost", d.pageToken},
+		{"a rebound name", "evil.example", "http://evil.example", d.pageToken},
+		{"no token", "localhost", "http://localhost", ""},
+		{"the wrong token", "localhost", "http://localhost", "x"},
+	} {
+		if code := post(c.host, c.origin, c.token, suspend); code != http.StatusForbidden || d.kept[0].Suspended {
+			t.Errorf("%s: %d, suspended %v", c.what, code, d.kept[0].Suspended)
+		}
+	}
+	if code := post("localhost", "http://localhost", d.pageToken, "/worktrees/idle/down"); code != http.StatusNotFound {
+		t.Errorf("down: %d", code)
+	}
+	if code := post("idle.localhost", "http://idle.localhost", d.pageToken, suspend); code != http.StatusNoContent || !d.kept[0].Suspended {
+		t.Errorf("its own page: %d, suspended %v", code, d.kept[0].Suspended)
+	}
+
+	// The token is on the pages with buttons, and on no component's name.
+	for host, want := range map[string]bool{"localhost": true, "idle.localhost": true, "api.idle.localhost": false, "127.0.0.1": false} {
+		w := ask(g, "GET", host, "/", "")
+		if got := strings.Contains(w.Body.String(), d.pageToken); got != want || strings.Contains(w.Body.String(), "<button") != want {
+			t.Errorf("%s: token on the page %v, want %v", host, got, want)
+		}
+		if !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Errorf("%s can be framed", host)
+		}
+	}
+}
+
+func TestPageStyle(t *testing.T) {
+	g, _ := testGateway(t)
+	page := ask(g, "GET", "localhost", "/", "").Body.String()
+	if !strings.Contains(page, `href="`+stylePath+`"`) || strings.Contains(page, "//cdn") {
+		t.Errorf("the page's style is not its own:\n%s", page)
+	}
+	w := ask(g, "GET", "localhost", stylePath, "")
+	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/css") || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") || !strings.Contains(w.Body.String(), "Bootstrap") {
+		t.Errorf("style: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestChart(t *testing.T) {
+	now := time.Now()
+	at := func(ago time.Duration, cpu float64, mb uint64) usage.Sample {
+		return usage.Sample{At: now.Add(-ago), CPU: cpu, Mem: mb << 20}
+	}
+	u := Usage{CPU: 9.96, Mem: 1500 << 20, samples: []usage.Sample{
+		at(5*time.Minute, 0, 1000), at(5*time.Minute-3*time.Second, 200, 1000), // then nobody looked
+		at(3*time.Second, 100, 1000), at(0, 9.96, 1500),
+	}}
+	cpu, mem := string(u.CPUChart()), string(u.MemChart())
+	_, line, _ := strings.Cut(cpu, `stroke-linecap="round" d="`)
+	// Left edge at zero, the peak at the top, a gap, and now at the right.
+	if !strings.HasPrefix(line, "M1.5 22.5L2.4 1.5M93.6 12.0L94.5 ") || strings.Count(line, "M") != 2 {
+		t.Errorf("line %s", line)
+	}
+	if !strings.Contains(cpu, "now 10% of a core, at most 200%") || !strings.Contains(mem, "now 1.5 GB, at most 1.5 GB") {
+		t.Errorf("titles:\n%s\n%s", cpu, mem)
+	}
+	if u := (Usage{CPU: 0.04, Mem: 48<<20 + 1<<19}); u.CPUText() != "0.0%" || u.MemText() != "49 MB" {
+		t.Errorf("%s %s", u.CPUText(), u.MemText())
+	}
+}
+
+func TestTargets(t *testing.T) {
+	d := New(Options{})
+	d.hub.sinkFor("a").Status(event.Status{
+		Components: []event.Component{{Name: "api", Pid: 7}, {Name: "crashed"}},
+		Services:   []event.Service{{Name: "s3", Service: "s3"}, {Name: "s3-9001", Service: "s3"}},
+	})
+	got := d.targets()
+	if len(got) != 3 || got[0] != (usage.Target{Worktree: "a", Name: "api", Pid: 7}) || got[1] != (usage.Target{Worktree: "a", Name: "s3", Project: "fp-a"}) {
+		t.Errorf("targets %+v", got)
+	}
+}
+
 // TestDemoPage renders the page for a made-up project. With FLASHPOINT_PAGE
 // set it writes the page there, which is how docs/worktrees.png is made.
 func TestDemoPage(t *testing.T) {
@@ -228,7 +344,23 @@ func TestDemoPage(t *testing.T) {
 	row := func(name, api, detail string, ago time.Duration, git gitstate.State, pr *pull.Request) Info {
 		since := time.Now().Add(-ago)
 		at := func(c string) string { return "http://" + c + "." + name + ".localhost" }
-		return Info{Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost", Git: &git, Pull: pr,
+		use := func(cpu, mem, busy float64) Usage {
+			var l []usage.Sample
+			for i := range 100 {
+				x := float64(i) + float64(len(name))*7
+				s := usage.Sample{At: time.Now().Add(-time.Duration(99-i) * usage.Every)}
+				s.CPU = cpu * (1 + 0.5*math.Sin(x/3) + 0.4*math.Sin(x*1.7))
+				if i%41 > 36 {
+					s.CPU += busy
+				}
+				s.Mem = uint64(mem * (1 + 0.12*math.Sin(x/17) + 0.02*math.Sin(x)) * (1 << 20))
+				l = append(l, s)
+			}
+			last := l[len(l)-1]
+			return Usage{CPU: last.CPU, Mem: last.Mem, samples: l}
+		}
+		return Info{Usage: map[string]Usage{"api": use(3, 48, 60), "web": use(1, 145, 25), "dex": use(0.2, 14, 0), "postgres": use(4, 80, 12)},
+			Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost", Git: &git, Pull: pr,
 			Status: runner.StatusDoc{
 				Components: []runner.ComponentStatus{
 					{Name: "api", State: api, Detail: detail, URL: at("api"), BuildMs: 1130, ReloadMs: 42, Since: since},
@@ -236,7 +368,7 @@ func TestDemoPage(t *testing.T) {
 				},
 				Services: []event.Service{
 					{Name: "dex", State: "ready", Address: at("dex")},
-					{Name: "postgres", State: "ready", Address: fmt.Sprintf(pg, name)},
+					{Name: "postgres", State: "ready", Health: "healthy", Address: fmt.Sprintf(pg, name)},
 				},
 			}}
 	}
@@ -244,20 +376,22 @@ func TestDemoPage(t *testing.T) {
 		return &pull.Request{Number: n, Title: title, URL: fmt.Sprintf("https://github.com/example/shop/pull/%d", n), State: state, Checks: checks}
 	}
 	var page bytes.Buffer
-	if err := indexPage.Execute(&page, obj{"Build": BuildInfo{Version: "0.6.0"}, "Rows": []Info{
+	if err := indexPage.Execute(&page, obj{"Token": "x", "Style": stylePath, "Build": BuildInfo{Version: "0.6.0"}, "Rows": []Info{
 		row("feat-auth", "ready", "", 12*time.Second, gitstate.State{Branch: "feat/auth", Changed: 3, Unpushed: 2, Counted: true}, pr(42, "Sign in with a passkey", "draft", "passing")),
 		row("fix-cart", "ready", "", 25*time.Minute, gitstate.State{Branch: "fix/cart", Counted: true}, pr(47, "Keep the cart after sign-in", "open", "pending")),
 		row("spike-search", "build failed", "./search/index.go:41:2: undefined: tokenizer", 40*time.Second, gitstate.State{Branch: "spike/search", Changed: 8, Counted: true}, nil),
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"3 uncommitted", "2 not pushed", "committed and pushed", "undefined: tokenizer", "#42", "releases/tag/v0.6.0"} {
+	for _, want := range []string{"3 uncommitted", "2 not pushed", "committed and pushed", "undefined: tokenizer", "#42", "releases/tag/v0.6.0", "CPU over the last 5 minutes", "Health check: healthy"} {
 		if !strings.Contains(page.String(), want) {
 			t.Errorf("no %q in the page", want)
 		}
 	}
 	if path := os.Getenv("FLASHPOINT_PAGE"); path != "" {
-		if err := os.WriteFile(path, page.Bytes(), 0o644); err != nil {
+		// With its style inside, it can be opened as a file.
+		whole := strings.Replace(page.String(), `<link rel="stylesheet" href="`+stylePath+`">`, "<style>"+string(pageStyle)+"</style>", 1)
+		if err := os.WriteFile(path, []byte(whole), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

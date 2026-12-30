@@ -107,7 +107,27 @@ func TestComposeLifecycle(t *testing.T) {
 	}
 	up()
 
-	// --purge removes them.
+	// So does a suspend, which keeps the worktree listed too.
+	if code, out := fp(t, state, root, "suspend"); code != 0 || !strings.Contains(out, name+" ▸ suspended") {
+		t.Fatalf("suspend: %d %s", code, out)
+	}
+	if got := containers(t, stack); sorted(got) != "migrate exited, svc exited" {
+		t.Fatalf("after suspend: %q", got)
+	}
+	if _, out := fp(t, state, root, "ls"); !strings.Contains(out, "suspended") {
+		t.Fatalf("ls: %s", out)
+	}
+	for _, args := range [][]string{{"status"}, {"reload"}, {"logs", "api"}, {"env"}, {"http"}} {
+		if code, out := fp(t, state, root, args...); code != exitNotRunning || !strings.Contains(out, name+" is suspended; flashpoint up resumes it") {
+			t.Fatalf("%s of a suspended worktree: %d %s", args[0], code, out)
+		}
+	}
+	up()
+
+	// --purge removes them, and from a suspended worktree.
+	if code, out := fp(t, state, root, "suspend", "--all"); code != 0 {
+		t.Fatalf("suspend --all: %d %s", code, out)
+	}
 	if code, out := fp(t, state, root, "down", "--purge"); code != 0 || !strings.Contains(out, "containers and volumes removed") {
 		t.Fatalf("down --purge: %d %s", code, out)
 	}

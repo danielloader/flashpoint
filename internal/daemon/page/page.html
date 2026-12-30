@@ -1,0 +1,92 @@
+{{define "use"}}<div class="col-12 col-md-6 col-lg-3 d-flex gap-4 fs-7 text-nowrap text-body-secondary"><div>{{.CPUChart}}CPU <span class="text-body">{{.CPUText}}</span></div><div>{{.MemChart}}Memory <span class="text-body">{{.MemText}}</span></div></div>{{end -}}
+{{define "dot"}}<span class="d-inline-block rounded-circle p-1 me-2 bg-{{.}}"></span>{{end -}}
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{if .One}}{{.One}} · {{end}}flashpoint</title>
+<script>
+const dark = matchMedia("(prefers-color-scheme: dark)")
+const theme = () => document.documentElement.dataset.bsTheme = dark.matches ? "dark" : "light"
+theme()
+dark.addEventListener("change", theme)
+</script>
+<link rel="stylesheet" href="{{.Style}}">
+<style>
+/* Two steps below Bootstrap's smallest text, fs-6; the rest is its own. */
+.fs-7{font-size:.75rem} .fs-8{font-size:.6875rem}
+</style>
+<body class="bg-body-tertiary">
+<main class="container-xl py-4" data-token="{{.Token}}">
+<header class="d-flex flex-wrap align-items-baseline column-gap-2 mb-4">
+<h1 class="h4 mb-0">⚡ flashpoint</h1>
+{{with .Build.Shown}}<small>{{if $.Build.Release}}<a class="link-body-emphasis opacity-75 link-underline-opacity-0 link-underline-opacity-100-hover" href="{{$.Build.Release}}">{{.}}</a>{{else}}<span class="text-body-secondary">{{.}}</span>{{end}}</small>{{end}}
+{{if .One}}<a class="ms-auto" href="{{.Home}}">every worktree</a>{{end}}
+</header>
+{{if .Missing}}<div class="alert alert-danger">Nothing answers at <code>{{.Host}}</code>.{{if .Suspended}} <code>{{.Name}}</code> is suspended: <code>flashpoint up</code> in it resumes it.{{else if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</div>{{end}}
+{{range $row := .Rows}}<section class="card mb-4 shadow-sm">
+<div class="card-header d-flex align-items-start gap-3 py-2">
+<div class="flex-grow-1">
+<div class="d-flex flex-wrap align-items-baseline column-gap-3">
+<h2 class="h5 mb-0">{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
+{{with .Git}}{{if .Changed}}<span class="text-nowrap">{{template "dot" "warning"}}{{.Changed}} uncommitted</span>{{end}}
+{{if .Unpushed}}<span class="text-nowrap">{{template "dot" "info"}}{{.Unpushed}} not pushed</span>{{end}}
+{{if not (or .Changed .Unpushed)}}<span class="text-nowrap">{{if .Counted}}{{template "dot" "success"}}committed and pushed{{else}}{{template "dot" "secondary"}}committed, not known to be pushed{{end}}</span>{{end}}
+{{if .Branch}}<small class="text-body-secondary text-break">{{.Branch}}</small>{{end}}{{end}}
+{{with .Pull}}<span class="text-nowrap">{{template "dot" (pull .)}}{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}
+</div>
+<small class="text-body-secondary text-break">{{.Root}}</small>
+</div>
+{{if $.Token}}{{if eq .Status.State "suspended"}}<button class="btn btn-sm btn-primary" data-do="resume" data-name="{{.Name}}" aria-label="Resume {{.Name}}">Resume</button>{{else if not .Problem}}<button class="btn btn-sm btn-outline-secondary text-body" data-do="suspend" data-name="{{.Name}}" aria-label="Suspend {{.Name}}" title="Stop its processes and containers; its data is kept">Suspend</button>{{end}}{{end}}
+</div>
+{{if eq .Status.State "suspended"}}<div class="card-body"><span class="text-nowrap">{{template "dot" "secondary"}}suspended</span> <small class="text-body-secondary">{{if $.Token}}Resume, or {{end}}<code>flashpoint up</code> in it, starts it again with its data</small></div>{{end}}
+{{if .Problem}}<div class="card-body text-danger-emphasis bg-danger-subtle">Registered, but not running: {{.Problem}}</div>{{end}}
+<ul class="list-group list-group-flush">
+{{range .Status.Components}}<li class="list-group-item"><div class="row g-2">
+<div class="col-6 col-lg-2">{{.Name}}</div>
+<div class="col-6 col-lg-3"><span class="text-nowrap">{{template "dot" (tone .State)}}{{.State}}</span>{{with .Age}} <span class="fs-8 text-nowrap text-body-secondary ms-1">{{.}}</span>{{end}}<div class="fs-7 text-nowrap text-body-secondary ps-3">{{or .Took "\u00a0"}}</div></div>
+<div class="col-12 col-md-6 col-lg-4 small text-break">{{if .URL}}<a class="font-monospace" href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<div class="text-body-secondary">{{.Detail}}</div>{{end}}</div>
+{{template "use" index $row.Usage .Name}}
+</div></li>
+{{end}}{{range .Status.Services}}<li class="list-group-item"><div class="row g-2">
+<div class="col-6 col-lg-2 d-flex flex-wrap align-items-center align-content-start column-gap-1">{{.Name}}<span class="badge border fw-normal text-body-secondary ms-1">container</span>{{if .Health}}<svg class="{{if eq .Health "healthy"}}text-success{{else}}text-body-tertiary{{end}}" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" role="img" aria-label="Health check: {{.Health}}"><title>Health check: {{.Health}}</title><path d="M8 14.2 2.3 8.6a3.7 3.7 0 0 1 0-5.3 3.8 3.8 0 0 1 5.3 0l.4.4.4-.4a3.8 3.8 0 0 1 5.3 0 3.7 3.7 0 0 1 0 5.3z"/></svg>{{end}}</div>
+<div class="col-6 col-lg-3"><span class="text-nowrap">{{template "dot" (tone .State)}}{{.State}}</span></div>
+<div class="col-12 col-md-6 col-lg-4 small text-break">{{if .Link}}<a class="font-monospace" href="{{href .Address}}">{{.Address}}</a>{{else}}<code class="text-body">{{.Address}}</code>{{end}}</div>
+{{template "use" index $row.Usage .Name}}
+</div></li>
+{{end}}</ul>
+</section>
+{{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
+</main>
+<script>
+let busy = 0
+async function refresh() {
+  try {
+    const page = new DOMParser().parseFromString(await (await fetch(location.href)).text(), "text/html")
+    if (busy) return
+    const at = document.activeElement?.dataset?.name
+    document.querySelector("main").replaceWith(page.querySelector("main"))
+    if (at) document.querySelector('button[data-name="' + at + '"]')?.focus()
+  } catch {}
+}
+setInterval(() => { if (!document.hidden && !busy && !String(getSelection())) refresh() }, 3000)
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-do]")
+  if (!b) return
+  const {do: action, name} = b.dataset
+  busy++
+  b.disabled = true
+  b.textContent = action === "suspend" ? "Suspending…" : "Resuming…"
+  let problem = ""
+  try {
+    const r = await fetch("/worktrees/" + name + "/" + action, {method: "POST", headers: {"X-Flashpoint-Token": document.querySelector("main").dataset.token}})
+    if (!r.ok) problem = await r.text()
+  } catch { problem = "The daemon did not answer." }
+  busy--
+  if (!problem) return refresh()
+  b.disabled = false
+  b.textContent = action === "suspend" ? "Suspend" : "Resume"
+  alert(problem)
+})
+</script>
+</body>
+</html>

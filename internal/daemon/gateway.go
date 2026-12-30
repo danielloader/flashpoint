@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -305,8 +308,57 @@ func (g *gateway) handler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
 	})
+	mux.HandleFunc("POST /worktrees/{name}/{action}", g.d.pageAction)
+	mux.HandleFunc("GET "+stylePath, style)
 	mux.HandleFunc("/", g.d.index)
 	return mux
+}
+
+// tokenHeader carries the page's token. No other site can send a header of
+// its own here: the browser would ask first, and nothing answers that.
+const tokenHeader = "X-Flashpoint-Token"
+
+// pageAction is the page's button: it suspends or resumes a worktree. Every
+// site open in the browser can send requests here, and so can what runs in
+// the worktrees, so only flashpoint's own page is obeyed.
+func (d *Daemon) pageAction(w http.ResponseWriter, r *http.Request) {
+	if !d.ownPage(r.Host) || r.Header.Get("Origin") != "http://"+r.Host ||
+		subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(d.pageToken)) != 1 {
+		http.Error(w, "only flashpoint's own page can do this; reload it if it was open while the daemon restarted", http.StatusForbidden)
+		return
+	}
+	var err error
+	switch name := r.PathValue("name"); r.PathValue("action") {
+	case "suspend":
+		err = d.Suspend(name)
+	case "resume":
+		_, err = d.Resume(name)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ownPage reports whether host is one that only ever shows flashpoint's
+// page: localhost, or a worktree's own name. What is in front of that name
+// is a component's, whose scripts may still run in the browser when it does
+// not.
+func (d *Daemon) ownPage(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "localhost" {
+		return true
+	}
+	name, ok := strings.CutSuffix(host, ".localhost")
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return ok && (d.wts[name] != nil || slices.ContainsFunc(d.kept, func(k keptWorktree) bool { return k.Name == name }))
 }
 
 type obj = map[string]any
@@ -405,75 +457,52 @@ func loopbackName(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// pageStyle is Bootstrap, unchanged. The page brings its own, as it must work
+// with no network.
+var (
+	//go:embed page/page.html
+	pageHTML string
+	//go:embed page/bootstrap.min.css
+	pageStyle []byte
+
+	// stylePath changes with the file, so a browser can keep it for good.
+	stylePath = fmt.Sprintf("/flashpoint-%.8x.css", sha256.Sum256(pageStyle))
+)
+
+func style(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Write(pageStyle)
+}
+
 // The page keeps itself current while it is on screen, unless someone is
 // selecting text in it.
 var indexPage = template.Must(template.New("index").Funcs(template.FuncMap{
+	// Bootstrap's colours.
 	"tone": func(state string) string {
 		switch state {
 		case "ready":
-			return "ok"
+			return "success"
 		case "starting", "building", "queued", "restarting":
-			return "busy"
+			return "warning"
 		}
-		return "bad"
+		return "danger"
 	},
 	"pull": func(p *pull.Request) string {
 		switch {
 		case p.State == "merged":
-			return "push"
+			return "info"
 		case p.State == "closed", p.Checks == "failing":
-			return "bad"
+			return "danger"
 		case p.Checks == "pending":
-			return "busy"
+			return "warning"
 		}
-		return "ok"
+		return "success"
 	},
 	// Only flashpoint's own addresses, whose postgres:// html/template
 	// would otherwise refuse.
 	"href": func(address string) template.URL { return template.URL(address) },
-}).Parse(`<!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{if .One}}{{.One}} · {{end}}flashpoint</title>
-<style>
-:root{color-scheme:light dark;--ink:#17202b;--dim:#5b6878;--bg:#f4f6f8;--card:#fff;--line:#dde3ea;--link:#0b5cad;--ok:#1a7f37;--busy:#b26a00;--bad:#c62f21;--push:#6f42c1;--miss:#fde8e6}
-@media (prefers-color-scheme:dark){:root{--ink:#e3e8ee;--dim:#93a1b1;--bg:#12171d;--card:#1a2129;--line:#35414e;--link:#6cb6ff;--ok:#3fb950;--busy:#e3a008;--bad:#f85149;--push:#b392f0;--miss:#3a1f1c}}
-body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:1160px;margin:40px auto;padding:0 16px;color:var(--ink);background:var(--bg)}
-h1{font-size:20px} h2{font-size:17px;margin:0} a{color:var(--link)} small{color:var(--dim)}
-header{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;margin:32px 0 2px}
-table{border-collapse:collapse;width:100%;background:var(--card);margin-top:8px} td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-td:first-child{width:19%} td:nth-child(2){width:21%} code,td a{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
-.light{white-space:nowrap} .light::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:currentColor}
-.ok::before{color:var(--ok)} .busy::before{color:var(--busy)} .bad::before{color:var(--bad)} .push::before{color:var(--push)}
-.tag{border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:6px;font-size:12px;color:var(--dim)}
-.version,.version a{font-size:12px;font-weight:400;color:var(--dim)} .version a:not(:hover){text-decoration:none}
-.time{display:block;color:var(--dim);font-size:12px;margin-left:16px}
-.miss{background:var(--miss);padding:10px 14px;border-radius:6px}
-</style>
-<main>
-<h1>⚡ flashpoint{{with .Build.Shown}} <small class="version">{{if $.Build.Release}}<a href="{{$.Build.Release}}">{{.}}</a>{{else}}{{.}}{{end}}</small>{{end}}{{if .One}} <small><a href="{{.Home}}">every worktree</a></small>{{end}}</h1>
-{{if .Missing}}<p class="miss">Nothing answers at <code>{{.Host}}</code>.{{if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</p>{{end}}
-{{range .Rows}}<header><h2>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}</h2>
-{{with .Git}}{{if .Changed}}<span class="light busy">{{.Changed}} uncommitted</span>{{end}}
-{{if .Unpushed}}<span class="light push">{{.Unpushed}} not pushed</span>{{end}}
-{{if not (or .Changed .Unpushed)}}<span class="light {{if .Counted}}ok">committed and pushed{{else}}unsure">committed, not known to be pushed{{end}}</span>{{end}}
-{{if .Branch}}<small>{{.Branch}}</small>{{end}}{{end}}
-{{with .Pull}}<span class="light {{pull .}}">{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}</header>
-<small>{{.Root}}</small>
-{{if .Problem}}<p class="miss">Registered, but not running: {{.Problem}}</p>{{end}}<table>{{range .Status.Components}}<tr><td>{{.Name}}</td><td><span class="light {{tone .State}}">{{.State}}</span>{{with .Timing}}<span class="time">{{.}}</span>{{end}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<br><small>{{.Detail}}</small>{{end}}</td></tr>
-{{end}}{{range .Status.Services}}<tr><td>{{.Name}}<span class="tag">container</span></td><td><span class="light {{tone .State}}">{{.State}}</span></td><td>{{if .Link}}<a href="{{href .Address}}">{{.Address}}</a>{{else}}<code>{{.Address}}</code>{{end}}</td></tr>
-{{end}}</table>
-{{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
-</main>
-<script>
-setInterval(async () => {
-  if (document.hidden || String(getSelection())) return
-  try {
-    const page = new DOMParser().parseFromString(await (await fetch(location.href)).text(), "text/html")
-    document.querySelector("main").replaceWith(page.querySelector("main"))
-  } catch {}
-}, 3000)
-</script>
-`))
+}).Parse(pageHTML))
 
 // index answers what no route matches: localhost gets every worktree and
 // its links, a worktree's own name just that one, and any other name also
@@ -493,16 +522,25 @@ func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 		Rows                  []Info
 		One, Home, Host, Name string
 		Build                 BuildInfo
-		Missing               bool
-	}{Rows: d.List(), Build: d.opts.Build, Host: r.Host, Home: d.gateway().URL("localhost")}
+		Missing, Suspended    bool
+		Token                 string // empty on a page without buttons
+		Style                 string
+	}{Style: stylePath, Rows: d.ListUsage(), Build: d.opts.Build, Host: r.Host, Home: d.gateway().URL("localhost")}
 	if rest, ok := strings.CutSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost"); ok {
 		i := slices.IndexFunc(page.Rows, func(in Info) bool { return in.Name == rest })
 		if i >= 0 {
 			page.One, page.Rows = rest, page.Rows[i:i+1]
 		} else {
 			page.Missing, page.Name = true, rest[strings.LastIndex(rest, ".")+1:]
+			page.Suspended = slices.ContainsFunc(page.Rows, func(in Info) bool { return in.Name == page.Name && in.Status.State == "suspended" })
 		}
 	}
+	if d.ownPage(r.Host) {
+		page.Token = d.pageToken
+	}
+	// In another site's frame, a click on it could be meant for that site.
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	w.Header().Set("Cache-Control", "no-store")
 	code := http.StatusOK
 	if page.Missing {
 		code = http.StatusNotFound

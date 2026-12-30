@@ -152,10 +152,27 @@ func (c *Client) Down(name string, purge bool) error {
 	return c.do("DELETE", path, nil, nil)
 }
 
+// Suspend stops a worktree's stack and keeps it registered.
+func (c *Client) Suspend(name string) error {
+	return c.do("POST", "/worktrees/"+url.PathEscape(name)+"/suspend", nil, nil)
+}
+
+// Resume starts a suspended worktree's stack.
+func (c *Client) Resume(name string) error {
+	return c.do("POST", "/worktrees/"+url.PathEscape(name)+"/resume", nil, nil)
+}
+
 // List describes every registered worktree.
 func (c *Client) List() ([]Info, error) {
 	var out []Info
 	return out, c.do("GET", "/worktrees", nil, &out)
+}
+
+// ListUsage is List with the CPU and memory that everything uses, which the
+// daemon measures while it keeps being asked.
+func (c *Client) ListUsage() ([]Info, error) {
+	var out []Info
+	return out, c.do("GET", "/worktrees?usage=1", nil, &out)
 }
 
 // Get describes one worktree.

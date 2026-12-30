@@ -1,0 +1,140 @@
+package usage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// docker reads containers from the engine itself, on its unix socket: a
+// `docker stats` each time would cost more than most of what it measures.
+type docker struct {
+	client *http.Client
+	tried  time.Time
+}
+
+// connect finds the engine the docker command uses.
+func (d *docker) connect(ctx context.Context) error {
+	if d.client != nil {
+		return nil
+	}
+	if time.Since(d.tried) < time.Minute {
+		return errors.New("no docker engine")
+	}
+	d.tried = time.Now()
+	host := os.Getenv("DOCKER_HOST")
+	if host == "" {
+		out, err := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}").Output()
+		if err != nil {
+			return err
+		}
+		host = strings.TrimSpace(string(out))
+	}
+	path, ok := strings.CutPrefix(host, "unix://")
+	if !ok {
+		return errors.New("the docker engine is not on this machine")
+	}
+	d.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}}
+	return nil
+}
+
+func (d *docker) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// stats is the part of GET /containers/{id}/stats that is used.
+type stats struct {
+	Read time.Time `json:"read"`
+	CPU  struct {
+		Usage struct {
+			Total int64 `json:"total_usage"` // nanoseconds
+		} `json:"cpu_usage"`
+	} `json:"cpu_stats"`
+	Memory struct {
+		Usage uint64            `json:"usage"`
+		Stats map[string]uint64 `json:"stats"`
+	} `json:"memory_stats"`
+}
+
+// mem leaves out the files the kernel caches for the container, as docker
+// stats does: they are given up when something needs the memory.
+func (s stats) mem() uint64 {
+	cache, ok := s.Memory.Stats["inactive_file"] // cgroup v2
+	if v1, old := s.Memory.Stats["total_inactive_file"]; old {
+		cache, ok = v1, true
+	}
+	if ok && cache < s.Memory.Usage {
+		return s.Memory.Usage - cache
+	}
+	return s.Memory.Usage
+}
+
+// read reads the targets that are compose services into now.
+func (d *docker) read(ctx context.Context, targets []Target, now map[key]reading) {
+	type service struct{ project, name string }
+	want := map[service]key{}
+	for _, t := range targets {
+		if t.Project != "" {
+			want[service{t.Project, t.Name}] = key{t.Worktree, t.Name}
+		}
+	}
+	if len(want) == 0 || d.connect(ctx) != nil {
+		return
+	}
+	var running []struct {
+		ID     string `json:"Id"`
+		Labels map[string]string
+	}
+	if err := d.get(ctx, "/containers/json?filters="+url.QueryEscape(`{"label":["com.docker.compose.project"]}`), &running); err != nil {
+		if ctx.Err() == nil {
+			d.client = nil // Docker stopped, or moved; look again in a while
+		}
+		return
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, c := range running {
+		k, ok := want[service{c.Labels["com.docker.compose.project"], c.Labels["com.docker.compose.service"]}]
+		if !ok {
+			continue
+		}
+		wg.Go(func() {
+			var s stats
+			if d.get(ctx, "/containers/"+c.ID+"/stats?stream=false&one-shot=true", &s) != nil || s.Read.IsZero() {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			r := now[k]
+			if r.cpu == nil {
+				r = reading{at: s.Read, cpu: map[string]time.Duration{}}
+			}
+			r.cpu[c.ID] = time.Duration(s.CPU.Usage.Total)
+			r.mem += s.mem()
+			now[k] = r
+		})
+	}
+	wg.Wait()
+}

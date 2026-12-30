@@ -84,6 +84,13 @@ func (q *queue) push(t trigger) {
 	}
 }
 
+// pending reports whether something waits to be taken.
+func (q *queue) pending() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.t != nil
+}
+
 func (q *queue) take() (trigger, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -125,6 +132,9 @@ type component struct {
 	tail    *tail
 	dials   *dialCounter
 	builds  int
+	queue   *queue
+	begun   time.Time // when what runs was started
+	retries int       // since the last trigger
 }
 
 // set changes the component's part of the status.
@@ -143,6 +153,7 @@ func (a *component) set(f func(*event.Component)) {
 }
 
 func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
+	a.queue = q
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,15 +194,30 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 				continue
 			}
 			a.serving.Store(false)
+			a.set(func(s *event.Component) { s.Pid = 0 })
+			if q.pending() {
+				continue // it is about to be started again anyway
+			}
+			// One that listens, or has no port, before it connects to what it
+			// needs was ready for a moment.
+			if time.Since(a.begun) < earlyExit && a.retry(ctx) {
+				a.restart(ctx, time.Now(), 0)
+				continue
+			}
+			if ctx.Err() != nil || q.pending() {
+				continue
+			}
 			code := p.ExitCode()
 			hint := "waiting for a change"
 			if !a.plan.Rebuilt() {
 				hint = "flashpoint reload " + a.plan.Name + " starts it again"
 			}
-			a.log.errorf(a.src, "exited with code %d; %s", code, hint)
-			a.set(func(c *event.Component) {
-				c.State, c.Serving, c.Detail = event.Crashed, false, fmt.Sprintf("exited with code %d", code)
-			})
+			what := fmt.Sprintf("exited with code %d", code)
+			if a.retries > 0 {
+				what += fmt.Sprintf(", after %d retries", a.retries)
+			}
+			a.log.errorf(a.src, "%s; %s", what, hint)
+			a.set(func(c *event.Component) { c.State, c.Serving, c.Detail = event.Crashed, false, what })
 			a.goOffline(fmt.Sprintf("%s exited with code %d.\n\nIts last output:\n\n%s", a.plan.Name, code, a.tail.String()))
 		}
 	}
@@ -207,6 +233,7 @@ func (a *component) covers(t trigger) bool {
 
 func (a *component) cycle(ctx context.Context, t trigger) Result {
 	began := time.Now()
+	a.retries = 0
 	changed := a.reloadEnv()
 	envOnly := len(t.files) > 0 && len(t.reasons) == 0 && !t.force && a.built && !a.failed
 	for _, f := range t.files {
@@ -366,13 +393,19 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 		a.waitPortFree()
 	}
 	a.rec.SetBuild(a.plan.Name, a.builds)
-	if err := a.startChild(); err != nil {
-		a.log.errorf(a.src, "start: %v", err)
-		a.set(func(s *event.Component) { s.State, s.Serving, s.Detail = event.Offline, false, err.Error() })
-		a.goOffline("flashpoint could not start it: " + err.Error())
-		return Result{State: "not_ready", Detail: err.Error()}
-	}
-	if !a.waitReady(ctx) {
+	for {
+		if err := a.startChild(); err != nil {
+			a.log.errorf(a.src, "start: %v", err)
+			a.set(func(s *event.Component) { s.State, s.Serving, s.Detail = event.Offline, false, err.Error() })
+			a.goOffline("flashpoint could not start it: " + err.Error())
+			return Result{State: "not_ready", Detail: err.Error()}
+		}
+		if a.waitReady(ctx) {
+			break
+		}
+		if !a.p.Running() && a.retry(ctx) {
+			continue
+		}
 		detail := a.notListening()
 		if !a.p.Running() {
 			detail = fmt.Sprintf("exited with code %d", a.p.ExitCode())
@@ -394,6 +427,45 @@ func (a *component) restart(ctx context.Context, t0 time.Time, tb time.Duration)
 	a.started = true
 	a.serving.Store(true)
 	return Result{OK: true, State: "ready", BuildMs: tb.Milliseconds(), Detail: msg, took: total}
+}
+
+// maxRetries is how often a component that exits while its stack starts is
+// started again, after 1, 2 and 4 seconds, and earlyExit how soon after its
+// start that is.
+const (
+	maxRetries = 3
+	earlyExit  = 10 * time.Second
+)
+
+// retry waits a little and reports whether to start what has just exited
+// again. It does so only while the stack is settling: what it needs may be
+// about to answer, whereas later its own code is to blame, and whoever
+// changed it wants to know at once.
+func (a *component) retry(ctx context.Context) bool {
+	if a.retries >= maxRetries || ctx.Err() != nil || a.retries == 0 && !a.svc.settling() {
+		return false
+	}
+	wait := time.Second << a.retries
+	a.retries++
+	why := fmt.Sprintf("exited with code %d while the stack was starting", a.p.ExitCode())
+	a.log.errorf(a.src, "%s; trying again in %s (%d of %d)", why, wait, a.retries, maxRetries)
+	a.set(func(s *event.Component) {
+		s.State, s.Serving, s.Detail = event.Starting, false, fmt.Sprintf("%s; retry %d of %d", why, a.retries, maxRetries)
+	})
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); {
+		if a.queue.pending() {
+			return false // a change, or a reload: that starts it
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if a.plan.Port > 0 {
+		a.waitPortFree()
+	}
+	return true
 }
 
 // reloadEnv reads the environment again and returns the names of the
@@ -580,7 +652,8 @@ func (a *component) startChild() error {
 	if err != nil {
 		return err
 	}
-	a.p, a.sum = p, a.made
+	a.p, a.sum, a.begun = p, a.made, time.Now()
+	a.set(func(s *event.Component) { s.Pid = p.Pid() })
 	go func() {
 		<-p.Done()
 		a.exited <- p

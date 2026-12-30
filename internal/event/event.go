@@ -87,27 +87,46 @@ type Component struct {
 	// without an address.
 	URL   string
 	Local string
+	// Pid is the process it runs under, 0 for none.
+	Pid int
 }
 
 // Timing says how long the last build and reload took, and how long ago; or
 // how long what is under way has been.
 func Timing(state string, build, reload time.Duration, since, now time.Time) string {
-	if since.IsZero() {
+	age := Age(state, since, now)
+	if took := Took(state, build, reload); took != "" && age != "" {
+		return took + " · " + age
+	}
+	return age
+}
+
+// Took is the part of Timing that stays as it is: how long the last build
+// and reload took.
+func Took(state string, build, reload time.Duration) string {
+	if state != "ready" && state != "build failed" {
 		return ""
 	}
 	var parts []string
-	switch state {
-	case "starting", "building", "queued":
-		return Seconds(max(0, now.Sub(since)))
-	case "ready", "build failed":
-		if build > 0 {
-			parts = append(parts, "build "+Seconds(build))
-		}
-		if reload > 0 {
-			parts = append(parts, "reload "+Seconds(reload))
-		}
+	if build > 0 {
+		parts = append(parts, "build "+Seconds(build))
 	}
-	return strings.Join(append(parts, Ago(now.Sub(since))), " · ")
+	if reload > 0 {
+		parts = append(parts, "reload "+Seconds(reload))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// Age is the part that changes: how long ago the state began, or how long
+// what is under way has been.
+func Age(state string, since, now time.Time) string {
+	switch {
+	case since.IsZero():
+		return ""
+	case state == "starting", state == "building", state == "queued":
+		return Seconds(max(0, now.Sub(since)))
+	}
+	return Ago(now.Sub(since))
 }
 
 // Timing is the component's.
@@ -188,6 +207,9 @@ type Service struct {
 	// State is its container's: "ready", "starting", "restarting",
 	// "unhealthy", "paused" or "stopped".
 	State string `json:"state"`
+	// Health is what its health check says: "healthy", "unhealthy" or
+	// "starting"; "" when it has none.
+	Health string `json:"health,omitempty"`
 	// Address is where a person reaches it: a URL, or host:port.
 	Address string `json:"address"`
 	// Local is its own port on this machine, which needs no name lookup.

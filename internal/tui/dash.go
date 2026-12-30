@@ -21,10 +21,12 @@ import (
 // DashClient is what the dashboard needs from the daemon.
 type DashClient interface {
 	Events(ctx context.Context, wt string, n int, follow bool) (<-chan daemon.Event, error)
-	List() ([]daemon.Info, error)
+	ListUsage() ([]daemon.Info, error)
 	Tests() (daemon.TestQueue, error)
 	Reload(name string, components ...string) error
 	Down(name string, purge bool) error
+	Suspend(name string) error
+	Resume(name string) error
 }
 
 type dashView int
@@ -167,7 +169,7 @@ func (d *dashModel) Init() tea.Cmd { return tea.Batch(tick(), d.list()) }
 func (d *dashModel) list() tea.Cmd {
 	return func() tea.Msg {
 		asked := time.Now()
-		l, err := d.client.List()
+		l, err := d.client.ListUsage()
 		if err != nil {
 			return dashFlashMsg(err.Error())
 		}
@@ -378,6 +380,16 @@ func (d *dashModel) key(k tea.KeyPressMsg) tea.Cmd {
 		if w != nil && w.info.URL != "" {
 			d.open(w.info.URL)
 		}
+	case "s":
+		switch {
+		case w == nil:
+		case w.info.Status.State == "suspended":
+			d.flash = "resuming " + w.name
+			return d.act(w.name+" resumed", func() error { return d.client.Resume(w.name) })
+		default:
+			d.flash = "suspending " + w.name
+			return d.act(w.name+" suspended; s resumes it", func() error { return d.client.Suspend(w.name) })
+		}
 	case "d":
 		if w == nil {
 			break
@@ -512,8 +524,12 @@ func (d *dashModel) overview() string {
 		nameW = max(nameW, len(n))
 		compW = max(compW, lipgloss.Width(d.componentCells(d.wts[n])))
 	}
-	compW = min(compW, max(20, d.width-nameW-66))
-	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-14s  %-14s  %s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "RELOAD", "TESTS", "ADDRESS")))
+	useW := 0
+	if d.width >= 130 {
+		useW = 16
+	}
+	compW = min(compW, max(20, d.width-nameW-66-useW))
+	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-14s  %-14s  %-*s%s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "RELOAD", "TESTS", useW, "CPU  MEMORY"[:min(11, useW)], "ADDRESS")))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
 	}
@@ -529,7 +545,7 @@ func (d *dashModel) overview() string {
 		if c, ok := lastReload(w.status); ok {
 			ready = event.Seconds(c.LastReady) + ", " + event.Ago(d.now.Sub(c.Since))
 		}
-		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + pad(useCell(w.info.Usage, useW), useW) + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		if w.info.Problem != "" {
 			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render("not running: "+w.info.Problem), d.width, "…"))
@@ -551,6 +567,9 @@ func (d *dashModel) overview() string {
 // componentCells is a dot and a name for each component, with its state
 // when that is not simply ready.
 func (d *dashModel) componentCells(w *wtView) string {
+	if len(w.status.Components) == 0 && w.info.Status.State == "suspended" {
+		return sDim.Render("suspended")
+	}
 	var out []string
 	for _, c := range w.status.Components {
 		st, text := w.log.stateOf(c)
@@ -567,7 +586,7 @@ func (d *dashModel) hints() string {
 	if d.flash != "" {
 		return " " + lipgloss.NewStyle().Foreground(amber).Render(d.flash)
 	}
-	keys := []string{"enter open", "r rebuild", "o open in browser", "a all logs", "d down", "q detach"}
+	keys := []string{"enter open", "r rebuild", "o browser", "s suspend", "a all logs", "d down", "q detach"}
 	for i, k := range keys {
 		key, rest, _ := strings.Cut(k, " ")
 		keys[i] = sKey.Render(key) + sDim.Render(" "+rest)
@@ -589,6 +608,22 @@ func (d *dashModel) testCell(name string) string {
 		}
 	}
 	return "-"
+}
+
+// useCell is what everything in a worktree uses together.
+func useCell(all map[string]daemon.Usage, width int) string {
+	if width == 0 {
+		return ""
+	}
+	if len(all) == 0 {
+		return "-"
+	}
+	var sum daemon.Usage
+	for _, u := range all {
+		sum.CPU += u.CPU
+		sum.Mem += u.Mem
+	}
+	return sum.CPUText() + "  " + sum.MemText()
 }
 
 // httpCell is the worktree's capture state: "● on", "off", or "-" when

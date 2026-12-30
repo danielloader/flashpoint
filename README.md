@@ -42,7 +42,7 @@ Do the same in another worktree and it gets its own names, ports, containers and
 | `postgres.alpha.localhost` | its Postgres, for `psql` and database clients |
 | `http://anything.api.alpha.localhost` | `[api]` too, which can read the name: for tenants, or an S3 server's buckets |
 | `http://alpha.localhost` | a page with links to everything in `alpha` |
-| `http://localhost` | a page with every worktree: the state of each component and container, how long its last build and reload took, the work not yet committed or pushed, and the branch's pull request |
+| `http://localhost` | a page with every worktree: the state of each component and container, the [CPU and memory](#cpu-and-memory) each uses, how long its last build and reload took, the work not yet committed or pushed, and the branch's pull request, with a button to [suspend](#suspending-a-worktree) or resume each |
 
 The names work on macOS and Linux with nothing to set up. Behind them is one [Traefik](https://traefik.io) container that flashpoint starts, tells what to route, and removes when its daemon stops. It listens on this machine only and needs no access to the Docker socket.
 
@@ -128,6 +128,7 @@ Every table is a component, except `[env]` and `[test]`. Its name is its hostnam
 A service with `network_mode: host` can't be kept apart, so flashpoint refuses it. Plain `docker compose up` still works as the file says.
 
 - **Order:** the containers start while the first builds run, and components start once they are healthy. If they fail, a reload tries again.
+- **Health checks:** give one to each service a component needs as it starts. The page shows a heart beside a container that has one, green while it is healthy and grey while it isn't. Without one, compose can only say that the container runs, not that it answers. For what that misses, a component that exits within 30 seconds of the containers coming up is started again up to three times, after 1, 2 and 4 seconds. Later, a crash is reported at once, as it is then most likely the code's.
 - **Stopping** keeps containers and volumes for next time. `flashpoint down --purge` removes them, data included.
 - **Run-once services,** such as a migration, may finish: components start once each has exited with success and the rest are healthy.
 - **Several replicas** have no address, as they cannot share one port. Other containers reach them as usual.
@@ -169,6 +170,7 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint` | `up`, then the dashboard on this worktree |
 | `flashpoint up [--name n] [--wait]` | run this worktree. `--wait` exits 0 once every component is ready, and 1 with the reason if one fails |
 | `flashpoint down [name...] [--all] [--purge]` | stop it. `--purge` also removes its containers and volumes |
+| `flashpoint suspend [name...] [--all]` | stop it until the next `up`, which resumes it as it was ([below](#suspending-a-worktree)) |
 | `flashpoint reload [component...] [--wait]` | rebuild now. Those you name always restart; without a name, every one flashpoint rebuilds does if its build changed something. With `--wait`, a failure prints the compiler errors and exits 1 |
 | `flashpoint status [--json]` | its components, containers and addresses |
 | `flashpoint logs <name> [-n 100] [--since-build] [-f]` | the log of a component or a container; `flashpoint` for what flashpoint did, `all` for everything |
@@ -183,13 +185,23 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 
 Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out.
 
-**The dashboard** lists every worktree with the state of each component, its Git work (`●3` files not committed, `↑2` commits no remote has), and a failed build's first error under its row. `enter` opens one: a tab with everything and a tab for each component, `/` to filter, `e` to jump to the error, `H` for its captured requests. `r` rebuilds and restarts what is shown, even if nothing changed, and `o` opens it. `q` only detaches, and `?` in a worktree lists every key.
+**The dashboard** lists every worktree with the state of each component, its Git work (`●3` files not committed, `↑2` commits no remote has), and a failed build's first error under its row. `enter` opens one: a tab with everything and a tab for each component, `/` to filter, `e` to jump to the error, `H` for its captured requests. `r` rebuilds and restarts what is shown, even if nothing changed, and `o` opens it. `s` suspends a worktree in the list, or resumes it. `q` only detaches, and `?` in a worktree lists every key.
 
 ![The dashboard on one worktree: a tab of logs for each component, and a failed build](docs/demo.png)
+
+### CPU and memory
+
+The page draws what each component and container has used over the last five minutes, with everything a component started counted together, such as npm and node. The dashboard gives a worktree's total, in a terminal at least 130 columns wide.
+
+- **Only while someone looks:** flashpoint measures every 3 seconds while the page is in view or the dashboard is open, and stops 10 seconds later. So the charts start empty, and a gap is a time when nobody was looking.
+- **CPU** is a percentage of one core, so four busy cores are 400%. **Memory** is what Activity Monitor shows on macOS, and on Linux what a process doesn't share with others. A container's leaves out cached files, as `docker stats` does.
+- **Each chart has its own scale,** from zero to a little over its highest point. Hover over one for its peak.
 
 ## For agents and scripts
 
 `flashpoint reload --wait` after an edit says whether it built, and `flashpoint logs api --since-build` what the new build said. Saves are built as they come, so the reload usually waits for a build already under way rather than start another.
+
+When it won't need its stack for a while, an agent can run `flashpoint suspend`, and `flashpoint up --wait` before it next does.
 
 ### With Claude Code
 
@@ -270,10 +282,29 @@ Integration tests that start containers are heavy, and a machine runs only a cou
 
 ## Worktrees and the daemon
 
-**A worktree with a stack up can't be removed.** `flashpoint up` locks the worktree in git, exactly as `git worktree lock` does, and `flashpoint down` unlocks it. While the stack is up, `git worktree remove`, even with `--force`, refuses and says what to do:
+### Suspending a worktree
+
+`flashpoint suspend` frees the memory and CPU of a stack nobody is using. It stops the worktree's processes and containers, and keeps everything else, so `flashpoint up` brings back the same stack:
+
+| | `suspend` | `down` | `down --purge` |
+|---|---|---|---|
+| Processes and containers | stopped | stopped | removed |
+| Data in its volumes | kept | kept | **removed** |
+| Its name and ports | kept | freed | freed |
+| In `ls`, the page and the dashboard | as suspended | no | no |
+| `git worktree remove` | refused | allowed | allowed |
+
+- **Other ways:** `Suspend` on the page at `http://localhost`, and `s` in the dashboard. Both resume it too.
+- **Nothing else wakes it.** Its web addresses answer with a page that says it is suspended. Commands that need the stack, such as `reload` and `logs`, say so too and exit 4.
+- **Restarting the daemon** leaves it suspended.
+- **Its log** is still in `flashpoint logs --all`, until the daemon restarts.
+
+### Removing a worktree
+
+**A worktree with a stack can't be removed.** `flashpoint up` locks the worktree in git, exactly as `git worktree lock` does, and `flashpoint down` unlocks it. Until then, also while it is suspended, `git worktree remove`, even with `--force`, refuses and says what to do:
 
 ```
-fatal: cannot remove a locked working tree, lock reason: flashpoint: demo-alpha's stack is up; run flashpoint down in /src/shop.wt/demo-alpha first
+fatal: cannot remove a locked working tree, lock reason: flashpoint: demo-alpha has a stack; run flashpoint down in /src/shop.wt/demo-alpha first
 ```
 
 So an agent brings its stack down before it removes its worktree. Notes:
@@ -291,7 +322,9 @@ So an agent brings its stack down before it removes its worktree. Notes:
 
 **A worktree keeps its name while it is registered,** because its containers and data are stored under it: `flashpoint up --name other` is refused until you run `flashpoint down`. The new name then starts with fresh volumes. The old ones stay unless you add `--purge`.
 
-**The daemon** runs every worktree, two builds at a time (`--builds` or `$FLASHPOINT_BUILD_SLOTS`). It keeps its socket, its log (`daemon.log`) and its list of worktrees in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`, or `$FLASHPOINT_STATE_DIR`), private to you. What builds write to `$OUT` goes in your user cache directory, or `$FLASHPOINT_CACHE_DIR`. A restarted daemon brings back what was up, on the same ports. Only one runs, however many are started at once.
+### The daemon
+
+It runs every worktree, two builds at a time (`--builds` or `$FLASHPOINT_BUILD_SLOTS`). It keeps its socket, its log (`daemon.log`) and its list of worktrees in `~/.local/state/flashpoint` (or `$XDG_STATE_HOME/flashpoint`, or `$FLASHPOINT_STATE_DIR`), private to you. What builds write to `$OUT` goes in your user cache directory, or `$FLASHPOINT_CACHE_DIR`. A restarted daemon brings back what was up, on the same ports. Only one runs, however many are started at once.
 
 **In CI** the same commands bring a stack up for browser or API tests. On a GitHub Actions `ubuntu` runner, which has Docker:
 
@@ -308,7 +341,7 @@ So an agent brings its stack down before it removes its worktree. Notes:
 ## How it works
 
 - **Build first, then restart.** The old build keeps serving while the new one compiles. The restart itself is stop, a bounded wait for the port, and start. While nothing runs at all, after a failed first build or a crash, flashpoint answers on the port with a `503` that carries the reason.
-- **Probing is cheap and bounded.** Ready means the port accepts a connection. Once a component is ready it isn't probed again, which the tests assert. While idle, Traefik asks the daemon for its routes once a second, and every 15 seconds the daemon checks that the worktrees and the gateway are still there.
+- **Probing is cheap and bounded.** Ready means the port accepts a connection. Once a component is ready it isn't probed again, which the tests assert. While idle, Traefik asks the daemon for its routes once a second, and every 15 seconds the daemon checks that the worktrees and the gateway are still there. CPU and memory are measured only while something shows them.
 - **Nothing is left behind.** Each component runs under a small shim in its own process group. When flashpoint exits, even by `kill -9`, the shim stops the whole group: npm, its shell and node.
 
 **macOS tip:** macOS scans the first launch of each new binary, which adds 0.3–1s to each restart. To avoid it, enable your terminal app (and your editor) under System Settings → Privacy & Security → Developer Tools. If it isn't in that list, `sudo spctl developer-mode enable-terminal` adds Terminal.
@@ -357,4 +390,4 @@ Push a `v*` tag. The Release workflow runs goreleaser, which publishes the archi
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). The page at `http://localhost` uses [Bootstrap](https://getbootstrap.com)'s stylesheet, also [MIT](internal/daemon/page/bootstrap.LICENSE), which is built into the binary: it needs no network.

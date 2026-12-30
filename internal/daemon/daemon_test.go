@@ -439,8 +439,15 @@ func TestUpLocksTheWorktree(t *testing.T) {
 	h.waitReady(in.Name)
 
 	out, err := git("worktree", "remove", "--force", root)
-	if err == nil || !strings.Contains(out, "locked's stack is up; run flashpoint down in "+root+" first") {
+	if err == nil || !strings.Contains(out, "locked has a stack; run flashpoint down in "+root+" first") {
 		t.Fatalf("git removed a worktree with a stack up: %v\n%s", err, out)
+	}
+	// Suspended, it still has data to lose.
+	if err := h.c.Suspend(in.Name); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := git("worktree", "remove", "--force", root); err == nil {
+		t.Fatalf("git removed a suspended worktree:\n%s", out)
 	}
 	if err := h.c.Down(in.Name, false); err != nil {
 		t.Fatal(err)
@@ -518,7 +525,7 @@ func TestKeptWorktreeComesBackAsItWas(t *testing.T) {
 	close(d.ready)
 	root := project(t, t.TempDir(), "dir")
 	root, _ = filepath.EvalSymlinks(root)
-	d.kept = []keptWorktree{{UpRequest{Root: root, Name: "shop", Ports: map[string]int{"api.port": 43342}}, "no Docker"}}
+	d.kept = []keptWorktree{{UpRequest: UpRequest{Root: root, Name: "shop", Ports: map[string]int{"api.port": 43342}}, why: "no Docker"}}
 	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
 	in, err := d.Up(UpRequest{Root: root, Env: env(t, root, "x")})
 	if err != nil {
@@ -531,6 +538,122 @@ func TestKeptWorktreeComesBackAsItWas(t *testing.T) {
 	if len(d.kept) != 0 {
 		t.Errorf("still kept: %+v", d.kept)
 	}
+}
+
+// A suspended worktree runs nothing, keeps its place across a daemon
+// restart, and comes back as it was.
+func TestSuspendAndResume(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root := project(t, src, "idle")
+	h := startDaemon(t, state)
+	if _, err := h.c.Up(UpRequest{Root: root, Name: "shop", Env: env(t, root, "hi")}); err != nil {
+		t.Fatal(err)
+	}
+	addr := port(h.waitReady("shop"))
+	suspended := func() {
+		t.Helper()
+		list, err := h.c.List()
+		if err != nil || len(list) != 1 || list[0].Name != "shop" || list[0].Status.State != "suspended" || list[0].Problem != "" {
+			t.Fatalf("list %+v %v", list, err)
+		}
+		if conn, err := net.Dial("tcp", addr); err == nil {
+			conn.Close()
+			t.Fatalf("something still listens on %s", addr)
+		}
+	}
+
+	if err := h.c.Suspend("shop"); err != nil {
+		t.Fatal(err)
+	}
+	suspended()
+	if err := h.c.Suspend("shop"); err != nil {
+		t.Fatalf("a second time: %v", err)
+	}
+	// What happened before is still there to read.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	events, err := h.c.Lines(ctx, "", 1000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log string
+	for e := range events {
+		if e.Line != nil {
+			log += e.Line.Text + "\n"
+		}
+	}
+	if !strings.Contains(log, "ready in") || !strings.HasSuffix(log, "suspended\n") {
+		t.Fatalf("its log:\n%s", log)
+	}
+	if err := h.c.Reload("shop"); err == nil || !strings.Contains(err.Error(), "shop is suspended; flashpoint up resumes it") {
+		t.Fatalf("reload: %v", err)
+	}
+	if err := h.c.Suspend("nobody"); err == nil || !strings.Contains(err.Error(), "no worktree named nobody") {
+		t.Fatalf("suspend of nothing: %v", err)
+	}
+	// Its name and ports stay its own.
+	other := project(t, filepath.Join(src, "elsewhere"), "other")
+	if _, err := h.c.Up(UpRequest{Root: other, Name: "shop", Env: env(t, other, "x")}); err == nil {
+		t.Fatal("its name was given away")
+	}
+	in, err := h.c.Up(UpRequest{Root: other, Env: env(t, other, "x")})
+	if err != nil || port(in) == addr {
+		t.Fatalf("its port was given away: %+v %v", in, err)
+	}
+	if err := h.c.Down("other", false); err != nil {
+		t.Fatal(err)
+	}
+
+	h.stop()
+	h = startDaemon(t, state)
+	if err := h.c.Reload("shop"); err == nil { // once it has restored the rest
+		t.Fatal("reloaded a suspended worktree")
+	}
+	if err := h.c.Suspend("shop"); err != nil {
+		t.Fatal(err)
+	}
+	suspended()
+
+	// The dashboard's way, then up's.
+	if err := h.c.Resume("shop"); err != nil {
+		t.Fatal(err)
+	}
+	if in := h.waitReady("shop"); port(in) != addr || greeting(t, addr) != "hi" {
+		t.Fatalf("resumed at %s, was at %s", port(in), addr)
+	}
+	if err := h.c.Resume("shop"); err != nil {
+		t.Fatalf("resume of one that runs: %v", err)
+	}
+	if err := h.c.Suspend("shop"); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "again")}); err != nil || in.Name != "shop" {
+		t.Fatalf("up: %+v %v", in, err)
+	}
+	if in := h.waitReady("shop"); port(in) != addr {
+		t.Fatalf("up at %s, was at %s", port(in), addr)
+	}
+
+	// An up at the same time waits for the stop, then has the same port.
+	done := make(chan error, 1)
+	go func() { done <- h.c.Suspend("shop") }()
+	for {
+		if list, _ := h.c.List(); len(list) == 1 && list[0].Status.State == "suspended" {
+			break
+		}
+	}
+	if in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "again")}); err != nil || port(in) != addr {
+		t.Fatalf("up during a suspend: %+v %v", in, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	h.waitReady("shop")
 }
 
 // Stopped before it has brought everything back, a daemon forgets nothing.
@@ -572,7 +695,7 @@ func TestRegisteredWorktreeIsNotRenamed(t *testing.T) {
 	d := New(Options{StateDir: t.TempDir(), Ports: [2]int{43400, 43499}})
 	close(d.ready)
 	root, _ := filepath.EvalSymlinks(project(t, t.TempDir(), "dir"))
-	d.kept = []keptWorktree{{UpRequest{Root: root, Name: "shop"}, "x"}}
+	d.kept = []keptWorktree{{UpRequest: UpRequest{Root: root, Name: "shop"}, why: "x"}}
 	if _, err := d.Up(UpRequest{Root: root, Name: "other", Env: env(t, root, "x")}); err == nil || !strings.Contains(err.Error(), "registered as shop") {
 		t.Errorf("rename: %v", err)
 	}
@@ -580,7 +703,7 @@ func TestRegisteredWorktreeIsNotRenamed(t *testing.T) {
 
 func TestKeptWorktreesPortsAreTheirs(t *testing.T) {
 	d := New(Options{Ports: [2]int{43500, 43599}})
-	d.kept = []keptWorktree{{UpRequest{Name: "beta", Ports: map[string]int{"api.port": 43500}}, "x"}}
+	d.kept = []keptWorktree{{UpRequest: UpRequest{Name: "beta", Ports: map[string]int{"api.port": 43500}}, why: "x"}}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if p, _ := d.allocate("alpha", "api.port", nil); p == 43500 {

@@ -36,6 +36,7 @@ type services struct {
 
 	mu     sync.Mutex
 	up     bool
+	upAt   time.Time // when Up last succeeded
 	failed time.Time // when Up last failed, with err
 	err    error
 	built  atomic.Int64 // when the last build started, in Unix nanoseconds
@@ -135,9 +136,20 @@ func (s *services) Up(ctx context.Context, began time.Time) error {
 		s.failed, s.err = time.Now(), err
 		return err
 	}
-	s.up = true
+	s.up, s.upAt = true, time.Now()
 	return nil
 }
+
+// settling reports whether the stack came up so recently that what it needs
+// may not answer yet: compose takes a service without a health check for
+// ready once its container runs.
+func (s *services) settling() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return time.Since(s.upAt) < settlingFor
+}
+
+const settlingFor = 30 * time.Second
 
 // running reports whether the stack is up, as far as is known.
 func (s *services) running() bool {
@@ -339,7 +351,7 @@ func (s *services) refresh(ctx context.Context) {
 	if err := s.output(ctx, []string{"compose", "-p", s.project, "ps", "--all", "--format", "json"}, &out); err != nil {
 		return
 	}
-	states := containerStates(out.Bytes())
+	states, health := containerStates(out.Bytes())
 	down := false
 	s.log.update(func(st *event.Status) {
 		for i := range st.Services {
@@ -349,6 +361,12 @@ func (s *services) refresh(ctx context.Context) {
 				sv.State = now
 			case sv.State != "starting":
 				sv.State = "stopped" // it is gone
+			}
+			switch now := health[sv.Service]; {
+			case now != "":
+				sv.Health = now
+			case sv.Health != "":
+				sv.Health = "unhealthy" // it has a check, but is not running
 			}
 			down = down || sv.State == "stopped"
 		}
@@ -416,14 +434,21 @@ func containers(out []byte) (list []container) {
 }
 
 // containerStates is each service's state; one with several containers has
-// that of the worst.
-func containerStates(out []byte) map[string]string {
+// that of the worst. health is what the check of each that has one says.
+func containerStates(out []byte) (states, health map[string]string) {
 	rank := []string{"", "ready", "starting", "paused", "restarting", "unhealthy", "stopped"}
-	states := map[string]string{}
+	states, health = map[string]string{}, map[string]string{}
 	for _, c := range containers(out) {
 		if now := c.state(); slices.Index(rank, now) > slices.Index(rank, states[c.Service]) {
 			states[c.Service] = now
 		}
+		switch {
+		case c.Health == "":
+		case c.State != "running":
+			health[c.Service] = "unhealthy" // Docker keeps what it last was
+		case health[c.Service] == "" || health[c.Service] == "healthy":
+			health[c.Service] = c.Health
+		}
 	}
-	return states
+	return states, health
 }

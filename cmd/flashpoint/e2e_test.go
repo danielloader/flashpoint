@@ -47,6 +47,11 @@ func TestMain(m *testing.M) {
 	os.Setenv("FLASHPOINT_PORT", "0")
 	// One that does has its own, never the one of a real daemon here.
 	os.Setenv("FLASHPOINT_GATEWAY_PROJECT", "fp-e2e-"+strconv.Itoa(os.Getpid()))
+	// Nor do they take the ports of its worktrees. Parts of these tests can
+	// run at the same time, each with a range of its own.
+	if os.Getenv("FLASHPOINT_PORTS") == "" {
+		os.Setenv("FLASHPOINT_PORTS", "44000-44499")
+	}
 	stubWebBin = filepath.Join(dir, "stubweb")
 	for bin, pkg := range map[string]string{flashpointBin: ".", stubWebBin: "./testdata/stubweb"} {
 		args := append(append([]string{"build"}, buildFlags...), "-o", bin, pkg)
@@ -688,6 +693,71 @@ watch = ["app/in.txt"]
 	}
 	if strings.Contains(out, "worker ▸ app/in.txt") {
 		t.Fatal("a change the worker does not watch restarted it")
+	}
+}
+
+// What a component needs may not answer the moment its container runs, so
+// one that exits while the stack starts is started again.
+func TestEarlyExitIsRetried(t *testing.T) {
+	root := project(t, t.TempDir(), "impatient")
+	// api exits before it listens, worker after it has been ready; each does
+	// so twice.
+	count := func(name string) string {
+		return "echo x >> " + name + ".starts; if [ $(wc -l < " + name + ".starts) -lt 3 ]; then "
+	}
+	writeConfig(t, root, `
+[api]
+run = "`+count("api")+`echo no database; exit 7; fi; exec `+stubWebBin+` $PORT"
+
+[worker]
+run = "`+count("worker")+`sleep 1; exit 8; fi; exec sleep 600"
+address = false
+`)
+	starts := func(name string) int {
+		b, _ := os.ReadFile(filepath.Join(root, name+".starts"))
+		return strings.Count(string(b), "x")
+	}
+	r := startDaemon(t, root)
+	if code, out := r.fp("up", "--wait"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	if log := r.output(); !strings.Contains(log, "api ▸ exited with code 7 while the stack was starting; trying again in 1s (1 of 3)") || !strings.Contains(log, "in 2s (2 of 3)") || starts("api") != 3 {
+		t.Fatalf("%d starts of api:\n%s", starts("api"), log)
+	}
+	for deadline := time.Now().Add(20 * time.Second); starts("worker") < 3 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(1500 * time.Millisecond) // it now stays up
+	if d := r.status(); d.State != "ready" || starts("worker") != 3 {
+		t.Fatalf("%d starts of worker: %+v", starts("worker"), d)
+	}
+}
+
+// One that never starts is given up on, and says so; a reload during the
+// retries does not wait for them.
+func TestEarlyExitIsGivenUpOn(t *testing.T) {
+	root := project(t, t.TempDir(), "hopeless")
+	writeConfig(t, root, "[api]\nrun = \"echo x >> starts; test -f ok || exit 7; exec "+stubWebBin+" $PORT\"\n")
+	r := startDaemon(t, root)
+	if code, out := r.fp("up", "--wait"); code != exitError || !strings.Contains(out, "api: crashed: exited with code 7, after 3 retries") {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "starts")); strings.Count(string(b), "x") != 4 {
+		t.Fatalf("starts: %q", b)
+	}
+	if code, out := r.fp("reload", "api"); code != 0 {
+		t.Fatalf("reload: %d %s", code, out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(r.status().Component("api").Detail, "retry 3 of 3") && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	os.WriteFile(filepath.Join(root, "ok"), nil, 0o644)
+	t0 := time.Now()
+	if code, out := r.fp("reload", "api", "--wait"); code != 0 {
+		t.Fatalf("reload once it can start: %d %s", code, out)
+	}
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Errorf("the reload took %v", took)
 	}
 }
 

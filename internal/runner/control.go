@@ -275,6 +275,14 @@ func (c ComponentStatus) Timing() string {
 	return event.Timing(c.State, time.Duration(c.BuildMs)*ms, time.Duration(c.ReloadMs)*ms, c.Since, time.Now())
 }
 
+// Took and Age are Timing in two parts, for the page.
+func (c ComponentStatus) Took() string {
+	ms := time.Millisecond
+	return event.Took(c.State, time.Duration(c.BuildMs)*ms, time.Duration(c.ReloadMs)*ms)
+}
+
+func (c ComponentStatus) Age() string { return event.Age(c.State, c.Since, time.Now()) }
+
 // Component returns the named component's status.
 func (d StatusDoc) Component(name string) ComponentStatus {
 	for _, c := range d.Components {

@@ -65,7 +65,7 @@ func httpCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	c, err := runner.Client(root)
 	if err != nil {
-		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+		return notRunning(stderr, err, root)
 	}
 	switch verb {
 	case "on", "off":

@@ -52,6 +52,7 @@ Usage:
   flashpoint                                   run this worktree, and show the dashboard on it
   flashpoint up [--name n] [--wait]            run this worktree
   flashpoint down [name...] [--all] [--purge]  stop it, or others
+  flashpoint suspend [name...] [--all]         stop it until the next up; its place and data are kept
   flashpoint reload [component...] [--wait]    rebuild it now
   flashpoint status [--json]                   its components, containers and their addresses
   flashpoint logs <name> [-n 100] [--since-build] [-f]
@@ -165,7 +166,7 @@ func reload(args []string, stdout, stderr io.Writer) int {
 	res, err := runner.Reload(root, names, *wait, *timeout)
 	switch {
 	case errors.Is(err, runner.ErrNotRunning):
-		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+		return notRunning(stderr, err, root)
 	case errors.Is(err, runner.ErrTimeout):
 		return fail(stderr, exitTimeout, err)
 	case err != nil:
@@ -230,7 +231,7 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	}
 	c, err := runner.Client(root)
 	if err != nil {
-		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+		return notRunning(stderr, err, root)
 	}
 	c.Timeout = 10 * time.Second
 	url := fmt.Sprintf("http://flashpoint/logs/%s?n=%d", stream, *n)
@@ -261,12 +262,12 @@ var subcommands map[string]command
 func init() {
 	subcommands = map[string]command{
 		"reload": reload, "logs": logs, "status": status, "env": env,
-		"up": up, "down": down, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
+		"up": up, "down": down, "suspend": suspend, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
 	}
 }
 
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status", "env", "http", "up", "down", "ls", "dash", "daemon", "test"}
+var commands = []string{"reload", "logs", "status", "env", "http", "up", "down", "suspend", "ls", "dash", "daemon", "test"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {
@@ -323,7 +324,7 @@ func env(args []string, stdout, stderr io.Writer) int {
 	}
 	c, err := runner.Client(root)
 	if err != nil {
-		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+		return notRunning(stderr, err, root)
 	}
 	c.Timeout = 5 * time.Second
 	resp, err := c.Get("http://flashpoint/env")
@@ -362,7 +363,7 @@ func status(args []string, stdout, stderr io.Writer) int {
 	}
 	c, err := runner.Client(root)
 	if err != nil {
-		return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+		return notRunning(stderr, err, root)
 	}
 	c.Timeout = 5 * time.Second
 	resp, err := c.Get("http://flashpoint/status")

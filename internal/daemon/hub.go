@@ -88,6 +88,15 @@ func (h *hub) remove(wt, reason string) {
 	h.publish(Event{Worktree: wt, Gone: true, Reason: reason})
 }
 
+// pause is remove for a suspended worktree: its lines stay, to say what
+// happened before.
+func (h *hub) pause(wt, reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.status, wt)
+	h.publish(Event{Worktree: wt, Gone: true, Reason: reason})
+}
+
 func (h *hub) touch(wt string) {
 	if _, ok := h.status[wt]; ok {
 		return

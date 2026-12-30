@@ -74,6 +74,22 @@ func worktreeFor(c *daemon.Client, dir string) (string, error) {
 	return "", fmt.Errorf("%s is not up; run flashpoint up there", root)
 }
 
+// notRunning reports that root's stack does not run: err, or that it is
+// suspended.
+func notRunning(stderr io.Writer, err error, root string) int {
+	if state, serr := daemon.StateDir(); serr == nil {
+		if c, cerr := daemon.Connect(state); cerr == nil {
+			list, _ := c.List()
+			for _, in := range list {
+				if in.Root == root && in.Status.State == "suspended" {
+					return fail(stderr, exitNotRunning, fmt.Errorf("%s is suspended; flashpoint up resumes it", in.Name))
+				}
+			}
+		}
+	}
+	return fail(stderr, exitNotRunning, fmt.Errorf("%w (%s)", err, root))
+}
+
 // daemonCmd runs the daemon in the foreground, or stops it.
 func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "stop" {
@@ -131,7 +147,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
 	checkEvery, _ := time.ParseDuration(os.Getenv("FLASHPOINT_WORKTREE_CHECK")) // tests shorten it
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery,
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery, Ports: envPorts(),
 		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
@@ -267,24 +283,8 @@ func down(args []string, stdout, stderr io.Writer) int {
 	if c == nil {
 		return code
 	}
-	switch {
-	case *all:
-		list, err := c.List()
-		if err != nil {
-			return fail(stderr, exitError, err)
-		}
-		names = names[:0]
-		for _, in := range list {
-			names = append(names, in.Name)
-		}
-	case len(names) == 0:
-		n, err := worktreeFor(c, *dir)
-		if err != nil {
-			return fail(stderr, exitNotRunning, err)
-		}
-		names = []string{n}
-	}
-	rc := exitOK
+	names, code = chosen(c, names, *all, *dir, stderr)
+	rc := code
 	for _, n := range names {
 		if err := c.Down(n, *purge); err != nil {
 			fmt.Fprintf(stderr, "flashpoint: %s: %v\n", n, err)
@@ -298,6 +298,66 @@ func down(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return rc
+}
+
+// suspend stops worktrees' stacks and keeps them registered.
+func suspend(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("flashpoint suspend", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("C", ".", "the project")
+	all := fs.Bool("all", false, "every worktree")
+	fs.Usage = func() {
+		fmt.Fprint(stderr, `Usage: flashpoint suspend [name...] [--all] [-C dir]
+
+Stops the worktree's processes and containers until the next flashpoint up. It keeps its
+name, addresses, ports and data, and git still refuses to remove it.
+
+`)
+		fs.PrintDefaults()
+	}
+	names, code, done := words(fs, args)
+	if done {
+		return code
+	}
+	c, _, code := connect(stderr)
+	if c == nil {
+		return code
+	}
+	warnStale(c, stderr)
+	names, code = chosen(c, names, *all, *dir, stderr)
+	rc := code
+	for _, n := range names {
+		if err := c.Suspend(n); err != nil {
+			fmt.Fprintf(stderr, "flashpoint: %s: %v\n", n, err)
+			rc = exitError
+			continue
+		}
+		fmt.Fprintf(stdout, "%s ▸ %s\n", n, daemon.Suspended)
+	}
+	return rc
+}
+
+// chosen is the worktrees a command is for: those named, every one, or the
+// one at dir. Without any, code is what to exit with.
+func chosen(c *daemon.Client, names []string, all bool, dir string, stderr io.Writer) (_ []string, code int) {
+	switch {
+	case all:
+		list, err := c.List()
+		if err != nil {
+			return nil, fail(stderr, exitError, err)
+		}
+		names = nil
+		for _, in := range list {
+			names = append(names, in.Name)
+		}
+	case len(names) == 0:
+		n, err := worktreeFor(c, dir)
+		if err != nil {
+			return nil, fail(stderr, exitNotRunning, err)
+		}
+		names = []string{n}
+	}
+	return names, exitOK
 }
 
 // ls lists the daemon's worktrees.
@@ -386,6 +446,8 @@ func followLogs(stream string, n int, follow bool, stdout, stderr io.Writer) int
 		switch {
 		case e.Dropped > 0:
 			fmt.Fprintf(stdout, "%s … %d events dropped (this reader fell behind)\n", e.Worktree, e.Dropped)
+		case e.Gone && e.Reason == daemon.Suspended:
+			fmt.Fprintf(stdout, "%s ▸ %s\n", e.Worktree, e.Reason)
 		case e.Gone && e.Reason != "":
 			fmt.Fprintf(stdout, "%s ▸ down: %s\n", e.Worktree, e.Reason)
 		case e.Gone:
@@ -427,6 +489,13 @@ func dash(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitError, err)
 	}
 	return exitOK
+}
+
+// envPorts is the range that worktrees' own ports come from, which tests set
+// so that they take none from a real daemon here; zero is the default one.
+func envPorts() (r [2]int) {
+	fmt.Sscanf(os.Getenv("FLASHPOINT_PORTS"), "%d-%d", &r[0], &r[1])
+	return r
 }
 
 // envIntOrZero is envInt that also accepts 0, to turn something off.

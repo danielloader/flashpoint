@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQueueMerges(t *testing.T) {
@@ -51,5 +52,20 @@ func TestExpandEnv(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// Long after the stack came up a crash is the code's own: no retry.
+func TestRetriesOnlyWhileTheStackSettles(t *testing.T) {
+	a := &component{svc: &services{}, queue: newQueue()}
+	if a.retry(t.Context()) {
+		t.Error("retried with no stack up")
+	}
+	a.svc.upAt = time.Now().Add(-settlingFor - time.Second)
+	if a.retry(t.Context()) {
+		t.Error("retried long after")
+	}
+	if a.svc.upAt = time.Now(); !a.svc.settling() {
+		t.Error("not settling just after")
 	}
 }
