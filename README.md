@@ -294,7 +294,7 @@ Integration tests that start containers are heavy, and a machine runs only a cou
 | In `ls`, the page and the dashboard | as suspended | no | no |
 | `git worktree remove` | refused | allowed | allowed |
 
-- **Other ways:** `Suspend` on the page at `http://localhost`, and `s` in the dashboard. Both resume it too.
+- **Other ways:** `Suspend` on the page at `http://localhost`, and `s` in the dashboard. Both resume it too. Other websites can't press that button, but a program that can reach the page can, containers and this machine's other users included. It can do nothing else, and no data is lost.
 - **Nothing else wakes it.** Its web addresses answer with a page that says it is suspended. Commands that need the stack, such as `reload` and `logs`, say so too and exit 4.
 - **Restarting the daemon** leaves it suspended.
 - **Its log** is still in `flashpoint logs --all`, until the daemon restarts.

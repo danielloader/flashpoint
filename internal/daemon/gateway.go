@@ -320,7 +320,9 @@ const tokenHeader = "X-Flashpoint-Token"
 
 // pageAction is the page's button: it suspends or resumes a worktree. Every
 // site open in the browser can send requests here, and so can what runs in
-// the worktrees, so only flashpoint's own page is obeyed.
+// the worktrees, so only flashpoint's own page is obeyed. That holds for
+// browsers: any other program that reaches the page can read its token. Such
+// a one can stop and start stacks, hence no more than that is offered here.
 func (d *Daemon) pageAction(w http.ResponseWriter, r *http.Request) {
 	if !d.ownPage(r.Host) || r.Header.Get("Origin") != "http://"+r.Host ||
 		subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(d.pageToken)) != 1 {
