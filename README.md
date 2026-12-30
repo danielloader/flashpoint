@@ -42,7 +42,7 @@ Do the same in another worktree and it gets its own names, ports, containers and
 | `postgres.alpha.localhost` | its Postgres, for `psql` and database clients |
 | `http://anything.api.alpha.localhost` | `[api]` too, which can read the name: for tenants, or an S3 server's buckets |
 | `http://alpha.localhost` | a page with links to everything in `alpha` |
-| `http://localhost` | a page with every worktree: the state of each component and container, the [CPU and memory](#cpu-and-memory) each uses, how long its last build and reload took, the work not yet committed or pushed, and the branch's pull request, with a button to [suspend](#suspending-a-worktree) or resume each |
+| `http://localhost` | a page with every worktree: the state of each component and container, the [CPU, memory and disk](#cpu-memory-and-disk) each uses, how long its last build and reload took, the work not yet committed or pushed, and the branch's pull request, with a button to [suspend](#suspending-a-worktree) or resume each |
 
 The names work on macOS and Linux with nothing to set up. Behind them is one [Traefik](https://traefik.io) container that flashpoint starts, tells what to route, and removes when its daemon stops. It listens on this machine only and needs no access to the Docker socket.
 
@@ -88,11 +88,14 @@ run = "npm run dev"
 [test]
 build = "go test -run '^$' ./..."
 run   = "go test ./..."
+
+[queues]                                    # how many of each may run at once
+e2e = 1
 ```
 
 ### Components
 
-Every table is a component, except `[env]` and `[test]`. Its name is its hostname, so it's lower-case letters, digits and dashes. What you give it decides what flashpoint does:
+Every table is a component, except `[env]`, `[test]` and `[queues]`. Its name is its hostname, so it's lower-case letters, digits and dashes. What you give it decides what flashpoint does:
 
 | Given | On a change |
 |---|---|
@@ -116,7 +119,7 @@ Every table is a component, except `[env]` and `[test]`. Its name is its hostnam
 
 ### Tests
 
-`[test]` is what [`flashpoint test`](#tests-share-a-queue) runs: `run`, after `build` if there is one. Tests get your shell's whole environment, unlike components, with `WORKTREE` and the variables in `[test.env]` added.
+`[test]` is what [`flashpoint test`](#queues) runs: `run`, after `build` if there is one. Tests get your shell's whole environment, unlike components, with `WORKTREE` and the variables in `[test.env]` added.
 
 ### Containers
 
@@ -176,11 +179,12 @@ Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from t
 | `flashpoint logs <name> [-n 100] [--since-build] [-f]` | the log of a component or a container; `flashpoint` for what flashpoint did, `all` for everything |
 | `flashpoint http …` | its requests and responses ([below](#http-capture)) |
 | `flashpoint env [NAME]` | flashpoint's own variables, or one's value |
-| `flashpoint test [--no-build] [-- command]` | run the tests once a slot is free ([below](#tests-share-a-queue)) |
+| `flashpoint test [--no-build] [-- command]` | run the tests once a slot is free ([below](#queues)) |
+| `flashpoint queue [keyword] [--max n] -- command` | run any command once few enough of its kind run ([below](#queues)). Without a command, list the queues |
 | `flashpoint ls [--json]` | every worktree, with its state, its uncommitted and unpushed work, and its pull request |
 | `flashpoint logs [name] --all [-f]` | every worktree's logs, labelled |
 | `flashpoint dash [name]` | the dashboard; `q` detaches |
-| `flashpoint daemon [--builds 2] [--tests 2] [--port 80] [--postgres-port 5432]` | run the daemon in the foreground. `up` starts one by itself |
+| `flashpoint daemon [--builds 2] [--queue test=2] [--port 80] [--postgres-port 5432]` | run the daemon in the foreground. `up` starts one by itself |
 | `flashpoint daemon stop` | stop it and every stack |
 
 Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 a port is taken, 4 nothing is running here, 124 `--timeout` ran out.
@@ -189,12 +193,14 @@ Exit codes: 0 success, 1 a failure, 2 a mistake in the command or the config, 3 
 
 ![The dashboard on one worktree: a tab of logs for each component, and a failed build](docs/demo.png)
 
-### CPU and memory
+### CPU, memory and disk
 
-The page draws what each component and container has used over the last five minutes, with everything a component started counted together, such as npm and node. A worktree's total is beside its name, and in the dashboard, in a terminal at least 130 columns wide.
+The page draws the CPU, memory and disk that each component and container has used over the last five minutes. Everything a component started counts together, such as npm and node, and so does building it. What a worktree runs in a [queue](#queues) is in its total. A worktree's total is beside its name, and in the dashboard, in a terminal at least 130 columns wide.
 
 - **Only while someone looks:** flashpoint measures every 3 seconds while the page is in view or the dashboard is open, and stops 10 seconds later. So the charts start empty, and a gap is a time when nobody was looking.
 - **CPU** is a percentage of one core, so four busy cores are 400%. **Memory** is what Activity Monitor shows on macOS, and on Linux what a process doesn't share with others. A container's leaves out cached files, as `docker stats` does.
+- **Disk** is what is read from and written to it, not what comes from memory. On macOS, some of what very short processes write is missed, as a compiler's may be.
+- **Not counted:** containers that tests start themselves, as nothing says whose they are.
 - **Each chart has its own scale,** from zero to a little over its highest point. Hover over one for its peak.
 
 ## For agents and scripts
@@ -265,20 +271,35 @@ flashpoint http off
 - **Secrets are masked before anything is stored:** `Authorization`, cookies, and anything whose name ends like a secret's (`X-Api-Key`, `sessionToken`, `new_password`, a presigned URL's signature), with the codes and state of a sign-in, in headers, URLs, forms and JSON. A secret under another name is recorded as it is.
 - **Other forms:** `--json` for `jq`, `--har` for browser dev tools, `-f` to follow, `--path /api/x` to narrow.
 
-## Tests share a queue
+## Queues
 
-Integration tests that start containers are heavy, and a machine runs only a couple of suites well at once. `flashpoint test` runs the `run` command of `[test]` only while it holds one of the daemon's test slots (two by default: `flashpoint daemon --tests N` or `$FLASHPOINT_TEST_SLOTS`). Runs are served first come, first served.
+Some work is too heavy for every agent to do at once: a suite that starts containers, a browser, a large build. `flashpoint queue` runs a command only while few enough of its kind run, in any worktree on the machine. The rest wait, first come, first served:
 
-- **Waiting:** a run says where it is on stderr, so its stdout stays the test output. It reports again whenever its position changes, and every 30 seconds:
+```
+flashpoint queue -- make images             # the queue "default", two at once
+flashpoint queue e2e -- npx playwright test # the queue "e2e", a keyword of your own
+flashpoint queue                            # what runs, waits, and how long the last ones took
+```
+
+**A keyword is a queue.** `test` runs one at a time, and any other, `default` included, two at once. The first of these that says otherwise wins:
+
+1. `--max n`, for that command.
+2. `flashpoint daemon --queue test=2`, or `FLASHPOINT_QUEUES="test=2,e2e=1"`, for a machine that can bear more, or less.
+3. `[queues]` in `flashpoint.toml`, for the project.
+
+**`flashpoint test`** runs the `run` command of `[test]` in the queue `test`. Its `build` runs first, without a slot, so compiling doesn't hold one up. That is skipped with `--no-build`, and for a command after `--`: `flashpoint test -- go test ./pkg/...`.
+
+- **Make it the only way.** Nothing stops an agent from running the suite directly, so put the queue inside the task that everybody runs, around the heavy step alone: `flashpoint queue test -- go test ./...`. What runs in a slot and asks for one of the same keyword already has it, so `flashpoint test` can still run that task. CI has no need for a queue: leave it out there.
+- **Waiting:** a run says where it is on stderr, so its stdout stays the command's. It reports again whenever its position changes, and every 30 seconds:
   ```
-  flashpoint ▸ test queued: position 2 of 3 · running: demo-alpha 1m12s, demo-bravo 40s · waited 31s
+  flashpoint ▸ test queued: position 2 of 3 · running: demo-alpha 1m12s · waited 31s
   flashpoint ▸ test slot granted after 2m4s; running sh -c task test
   flashpoint ▸ tests passed in 3m1s
   ```
-- **Before queueing,** the `build` command of `[test]` runs first, without a slot, so compiling doesn't spend one. It's skipped with `--no-build`, and for a command after `--`.
 - **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
-- **Exit code:** `flashpoint test` exits with the tests' own exit code. `flashpoint test -- go test ./pkg/...` runs another command under the same queue.
-- **Seeing the queue:** `flashpoint test --queue` prints it, and `ls` and the dashboard show it too.
+- **The exit code** is the command's own.
+- **Seeing them:** `http://localhost` has a table for each queue: its slots, used and available, and who waits for one. A worktree's own page lists the queues it is in, and for an hour after, how each command ended. `ls` and the dashboard show what is in them too.
+- **How long it took:** each command's wait and its run are measured apart. `flashpoint queue` lists the last ones, with their exit codes, and `--json` the last 500. They are in `queue.jsonl` in the daemon's [state directory](#the-daemon), without the commands themselves.
 
 ## Worktrees and the daemon
 
@@ -341,7 +362,7 @@ It runs every worktree, two builds at a time (`--builds` or `$FLASHPOINT_BUILD_S
 ## How it works
 
 - **Build first, then restart.** The old build keeps serving while the new one compiles. The restart itself is stop, a bounded wait for the port, and start. While nothing runs at all, after a failed first build or a crash, flashpoint answers on the port with a `503` that carries the reason.
-- **Probing is cheap and bounded.** Ready means the port accepts a connection. Once a component is ready it isn't probed again, which the tests assert. While idle, Traefik asks the daemon for its routes once a second, and every 15 seconds the daemon checks that the worktrees and the gateway are still there. CPU and memory are measured only while something shows them.
+- **Probing is cheap and bounded.** Ready means the port accepts a connection. Once a component is ready it isn't probed again, which the tests assert. While idle, Traefik asks the daemon for its routes once a second, and every 15 seconds the daemon checks that the worktrees and the gateway are still there. CPU, memory and disk are measured only while something shows them.
 - **Nothing is left behind.** Each component runs under a small shim in its own process group. When flashpoint exits, even by `kill -9`, the shim stops the whole group: npm, its shell and node.
 
 **macOS tip:** macOS scans the first launch of each new binary, which adds 0.3–1s to each restart. To avoid it, enable your terminal app (and your editor) under System Settings → Privacy & Security → Developer Tools. If it isn't in that list, `sudo spctl developer-mode enable-terminal` adds Terminal.

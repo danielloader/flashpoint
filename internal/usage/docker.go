@@ -76,6 +76,22 @@ type stats struct {
 		Usage uint64            `json:"usage"`
 		Stats map[string]uint64 `json:"stats"`
 	} `json:"memory_stats"`
+	Disk struct {
+		Bytes []struct {
+			Op    string `json:"op"`
+			Value uint64 `json:"value"`
+		} `json:"io_service_bytes_recursive"`
+	} `json:"blkio_stats"`
+}
+
+// disk is what the container has read and written.
+func (s stats) disk() (n uint64) {
+	for _, b := range s.Disk.Bytes {
+		if op := strings.ToLower(b.Op); op == "read" || op == "write" {
+			n += b.Value
+		}
+	}
+	return n
 }
 
 // mem leaves out the files the kernel caches for the container, as docker
@@ -129,10 +145,11 @@ func (d *docker) read(ctx context.Context, targets []Target, now map[key]reading
 			defer mu.Unlock()
 			r := now[k]
 			if r.cpu == nil {
-				r = reading{at: s.Read, cpu: map[string]time.Duration{}}
+				r = reading{at: s.Read, cpu: map[string]time.Duration{}, disk: map[string]uint64{}}
 			}
 			r.cpu[c.ID] = time.Duration(s.CPU.Usage.Total)
 			r.mem += s.mem()
+			r.disk[c.ID] = s.disk()
 			now[k] = r
 		})
 	}

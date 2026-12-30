@@ -13,6 +13,9 @@ import (
 )
 
 func TestUnder(t *testing.T) {
+	if got := under(5, []process{{5, 1, 5}, {6, 5, 5}, {7, 1, 5}}); !slices.Equal(got, []int{6}) {
+		t.Errorf("a stranger in its own group counts: %v", got)
+	}
 	all := []process{
 		{1, 0, 1}, {10, 1, 10}, // the shim
 		{11, 10, 11}, {12, 11, 11}, {13, 12, 13}, // npm, node, and a child with a group of its own
@@ -29,12 +32,24 @@ func TestUnder(t *testing.T) {
 	}
 }
 
-func TestPercent(t *testing.T) {
+func TestRate(t *testing.T) {
 	t0 := time.Now()
-	was := reading{at: t0, cpu: map[string]time.Duration{"a": time.Second, "gone": time.Minute}}
-	now := reading{at: t0.Add(2 * time.Second), cpu: map[string]time.Duration{"a": 2 * time.Second, "new": 2 * time.Second}}
-	if got := percent(was, now); got < 149 || got > 151 {
-		t.Errorf("percent %v, want 150", got)
+	was := reading{at: t0, cpu: map[string]time.Duration{"a": time.Second, "gone": time.Minute}, disk: map[string]uint64{"a": 1000, "reset": 500}}
+	now := reading{at: t0.Add(2 * time.Second), mem: 7, cpu: map[string]time.Duration{"a": 2 * time.Second, "new": 2 * time.Second},
+		disk: map[string]uint64{"a": 5000, "reset": 1}}
+	if got := rate(was, now); got.CPU < 149 || got.CPU > 151 || got.Disk != 2000 || got.Mem != 7 {
+		t.Errorf("rate %+v, want 150%%, 2000 bytes a second", got)
+	}
+}
+
+// What a process wrote counts once, also when it ends between two looks.
+func TestDiskIsAddedUp(t *testing.T) {
+	var r processReader
+	k := key{"w", "api"}
+	r.add(k, map[int]uint64{1: 100})
+	r.add(k, map[int]uint64{1: 150, 2: 40})
+	if got := r.add(k, map[int]uint64{2: 60, 3: 5}); got != 215 {
+		t.Errorf("%d bytes, want 215", got)
 	}
 }
 
@@ -72,7 +87,7 @@ func TestSamplesABusyChild(t *testing.T) {
 		cmd.Wait()
 	}()
 	s := New(func() []Target {
-		return []Target{{Worktree: "w", Name: "api", Pid: cmd.Process.Pid}, {Worktree: "w", Name: "gone", Pid: 1 << 30}}
+		return []Target{{Worktree: "w", Name: "api", Pids: []int{cmd.Process.Pid}}, {Worktree: "w", Name: "gone", Pids: []int{1 << 30}}}
 	})
 	s.Watch()
 	var got []Sample
@@ -97,4 +112,31 @@ func TestSamplesABusyChild(t *testing.T) {
 		}
 	}
 	t.Error("still sampling with nobody looking")
+}
+
+// Many short processes, none there when anyone looks, still count: their
+// CPU time stays with the shell that waited for them, and their writes are
+// seen while they last.
+func TestSamplesABuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes a few seconds")
+	}
+	dir := t.TempDir()
+	cmd := exec.Command("sh", "-c", `i=0; while [ $i -lt 400 ]; do i=$((i+1)); sh -c 'n=0; while [ $n -lt 40000 ]; do n=$((n+1)); done'; dd if=/dev/zero of=$0/f$((i%4)) bs=1048576 count=128 conv=fsync 2>/dev/null; done`, dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); cmd.Wait() }()
+	s := New(func() []Target {
+		return []Target{{Worktree: "w", Name: "api", Pids: []int{cmd.Process.Pid}, Busy: true}}
+	})
+	s.Watch()
+	var got []Sample
+	for deadline := time.Now().Add(12 * time.Second); len(got) < 2 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		got = s.Series("w", "api")
+	}
+	if len(got) < 2 || got[1].CPU < 15 || got[0].Disk+got[1].Disk < 1e6 {
+		t.Fatalf("a busy build: %+v", got)
+	}
 }

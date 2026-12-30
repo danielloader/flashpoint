@@ -91,7 +91,7 @@ func TestDaemonUpLsLogsDown(t *testing.T) {
 func TestTestCommandQueues(t *testing.T) {
 	src, _ := filepath.EvalSymlinks(t.TempDir())
 	// One slot, so the runs queue.
-	state := startDaemon(t, src, "--tests", "1").state
+	state := startDaemon(t, src).state
 
 	type result struct {
 		code int
@@ -127,6 +127,28 @@ func TestTestCommandQueues(t *testing.T) {
 	}
 }
 
+// A command that asks for a slot inside a run that has one gets on with it:
+// with one slot, it would wait for itself for ever.
+func TestTestCommandInsideATestSlot(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	state := startDaemon(t, src).state
+	root := project(t, src, "nested")
+	nested := flashpointBin + " test -- sh -c 'echo inner; exit 5'"
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[test]\nrun = \"\"\""+nested+"\"\"\"\n"), 0o644)
+	if code, out := fp(t, state, root, "test"); code != 5 || !strings.Contains(out, "inner") || strings.Count(out, "test slot granted") != 1 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	// On its own it queues as any other.
+	if code, out := fp(t, state, root, "test", "--", "sh", "-c", "exit 5"); code != 5 || !strings.Contains(out, "test slot granted") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	// One that would run itself is refused.
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[test]\nrun = \"\"\""+flashpointBin+" test\"\"\"\n"), 0o644)
+	if code, out := fp(t, state, root, "test"); code != exitUsage || !strings.Contains(out, "without a command of its own") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
 // Told to stop, the tests stop, not just their shell.
 func TestTestCommandStopsAllOfIt(t *testing.T) {
 	src, _ := filepath.EvalSymlinks(t.TempDir())
@@ -148,5 +170,73 @@ func TestTestCommandStopsAllOfIt(t *testing.T) {
 	cmd.Wait()
 	if pid == 0 || syscall.Kill(pid, 0) == nil {
 		t.Errorf("process %d of the tests is still running", pid)
+	}
+}
+
+// Any command can queue, by keyword, from any directory.
+func TestQueueCommand(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	state := startDaemon(t, src).state
+	dir := t.TempDir() // no project
+	type result struct {
+		code int
+		out  string
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			code, out := fp(t, state, dir, "queue", "e2e", "--max", "1", "--", "sh", "-c", "mkdir busy && until [ -f go ]; do sleep 0.05; done && rmdir busy")
+			results <- result{code, out}
+		}()
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if code, out := fp(t, state, dir, "queue"); code == 0 && strings.Contains(out, "e2e (1 at once) ▸ running: ") && strings.Contains(out, "queued: #1") {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("queues: %d %s", code, out)
+		}
+	}
+	// Another keyword does not wait, nor does the same one inside its slot:
+	// nothing has let the first go yet.
+	if code, out := fp(t, state, dir, "queue", "--", "sh", "-c", flashpointBin+" queue -- sh -c 'exit 6'"); code != 6 || strings.Count(out, "default slot granted") != 1 {
+		t.Fatalf("default: %d %s", code, out)
+	}
+	time.Sleep(500 * time.Millisecond)
+	os.WriteFile(filepath.Join(dir, "go"), nil, 0o644)
+	all := ""
+	for range 2 {
+		r := <-results
+		if r.code != 0 { // mkdir fails if both run at once
+			t.Fatalf("exit %d: %s", r.code, r.out)
+		}
+		all += r.out
+	}
+	if !strings.Contains(all, "e2e queued: position 1 of 1") || strings.Count(all, "e2e slot granted") != 2 {
+		t.Fatalf("output:\n%s", all)
+	}
+	if !strings.Contains(all, "e2e: waited ") || !strings.Contains(all, ", ran ") {
+		t.Errorf("times:\n%s", all)
+	}
+	_, out := fp(t, state, dir, "queue", "--json")
+	var list daemon.QueueList
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list.Recent) != 3 {
+		t.Fatalf("recent: %v %s", err, out)
+	}
+	var waited time.Duration // the longest of an e2e run; they end in any order
+	for _, r := range list.Recent {
+		if r.Key == "e2e" {
+			waited = max(waited, r.Waited())
+		}
+		if r.Exit == nil || (r.Key == "e2e") != (*r.Exit == 0) {
+			t.Errorf("run %+v", r)
+		}
+	}
+	if waited < 500*time.Millisecond {
+		t.Errorf("the second e2e run waited %v", waited)
+	}
+	for _, args := range [][]string{{"queue", "npm", "test"}, {"queue", "E2E", "--", "true"}, {"queue", "e2e", "--"}} {
+		if code, out := fp(t, state, dir, args...); code != exitUsage {
+			t.Errorf("%v: %d %s", args, code, out)
+		}
 	}
 }

@@ -21,7 +21,7 @@ func (f *fakeClient) Events(context.Context, string, int, bool) (<-chan daemon.E
 	return nil, nil
 }
 func (f *fakeClient) ListUsage() ([]daemon.Info, error) { return nil, nil }
-func (f *fakeClient) Tests() (daemon.TestQueue, error)  { return daemon.TestQueue{}, nil }
+func (f *fakeClient) Queues() (daemon.QueueList, error) { return daemon.QueueList{}, nil }
 func (f *fakeClient) Reload(n string, only ...string) error {
 	f.calls = append(f.calls, strings.Join(append([]string{"reload", n}, only...), " "))
 	return nil
@@ -205,14 +205,14 @@ func TestDashQDetaches(t *testing.T) {
 	}
 }
 
-func TestDashShowsTheTestQueue(t *testing.T) {
+func TestDashShowsTheQueues(t *testing.T) {
 	d, _, _ := testDash()
 	now := time.Now()
-	d.Update(dashListMsg{tests: daemon.TestQueue{Slots: 2,
-		Running: []daemon.TestHolder{{Worktree: "feat-auth", Since: now.Add(-90 * time.Second)}},
-		Waiting: []daemon.TestHolder{{Worktree: "fix-cart", Since: now}}}})
+	d.Update(dashListMsg{queues: []daemon.Queue{{Key: "test", Max: 2,
+		Running: []daemon.Holder{{Worktree: "feat-auth", Since: now.Add(-90 * time.Second)}},
+		Waiting: []daemon.Holder{{Worktree: "fix-cart", Since: now}}}}})
 	s := dashScreen(d)
-	for _, want := range []string{"tests 1/2 running, 1 queued", "running 90.", "queued #1"} {
+	for _, want := range []string{"queues 1 running, 1 waiting", "test 90.", "test #1"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("no %q in:\n%s", want, s)
 		}

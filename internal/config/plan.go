@@ -22,6 +22,8 @@ type Plan struct {
 	Env        []string // for every component and compose; not yet expanded
 	EnvFiles   []string // absolute
 	Compose    *ComposePlan
+	// Queues is how many commands of a queue may run at once, by keyword.
+	Queues map[string]int
 }
 
 // ComponentPlan is one component, resolved.
@@ -95,7 +97,7 @@ func (p *Plan) PortKeys() map[string]int {
 // Resolve builds the Plan for the project at root. allocate gives a free
 // port that stays the worktree's own; key names what for.
 func Resolve(root string, f File, allocate func(key string) (int, error)) (*Plan, error) {
-	p := &Plan{Root: root, ConfigFile: filepath.Join(root, FileName), Env: envList(f.Env)}
+	p := &Plan{Root: root, ConfigFile: filepath.Join(root, FileName), Env: envList(f.Env), Queues: f.Queues}
 	abs := func(name string) string {
 		if filepath.IsAbs(name) {
 			return filepath.Clean(name)

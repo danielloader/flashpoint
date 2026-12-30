@@ -74,9 +74,9 @@ type Options struct {
 	StateDir string
 	// Builds is how many builds may run at once across all worktrees.
 	Builds int
-	// Tests is how many `flashpoint test` runs may run at once across all
-	// worktrees; the rest queue.
-	Tests int
+	// Queues is how many commands of a keyword may run at once on this
+	// machine, whatever their projects say.
+	Queues map[string]int
 	// RouterPort is where the gateway answers on loopback; 0 runs none, and
 	// worktrees have only their localhost ports. PostgresPort is the port
 	// every worktree's Postgres shares there.
@@ -103,10 +103,10 @@ type Options struct {
 
 // Daemon supervises registered worktrees.
 type Daemon struct {
-	opts  Options
-	hub   *hub
-	slots chan struct{}
-	tests *testQueue
+	opts   Options
+	hub    *hub
+	slots  chan struct{}
+	queues *queues
 	// gw is the gateway, nil without one; gwErr says why. ready closes once
 	// that is known and the worktrees of the last run are back: a client's Up that came
 	// between would be replaced by its own older registration.
@@ -212,6 +212,8 @@ type Info struct {
 	// Usage is what each component and container uses, by name, when asked
 	// for.
 	Usage map[string]Usage `json:"usage,omitempty"`
+	// Queues are where it has something running or waiting; with Usage.
+	Queues []QueueRun `json:"queues,omitempty"`
 }
 
 // New returns a daemon; Serve runs it.
@@ -226,13 +228,13 @@ func New(opts Options) *Daemon {
 		opts.Log = io.Discard
 	}
 	d := &Daemon{
-		opts:  opts,
-		hub:   newHub(),
-		slots: make(chan struct{}, opts.Builds),
-		tests: newTestQueue(opts.Tests),
-		ready: make(chan struct{}),
-		wts:   map[string]*worktree{},
-		held:  map[int]string{},
+		opts:   opts,
+		hub:    newHub(),
+		slots:  make(chan struct{}, opts.Builds),
+		queues: newQueues(opts.Queues),
+		ready:  make(chan struct{}),
+		wts:    map[string]*worktree{},
+		held:   map[int]string{},
 
 		pageToken: rand.Text(),
 	}
@@ -252,6 +254,7 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	defer stop()
 	srv := &http.Server{Handler: d.handler(stop), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
+	d.queues.restore(filepath.Join(d.opts.StateDir, "queue.jsonl"))
 	// The gateway first: worktrees brought back take their names from it.
 	d.gatewayUp(ctx)
 	defer func() {
@@ -1209,9 +1212,19 @@ func (d *Daemon) handler(stop func()) http.Handler {
 	mux.HandleFunc("GET /build", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.opts.Build)
 	})
-	mux.HandleFunc("POST /tests/lease", d.serveLease)
-	mux.HandleFunc("GET /tests", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, d.tests.snapshot())
+	mux.HandleFunc("POST /queues/lease", d.serveLease)
+	mux.HandleFunc("GET /queues", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, d.queues.list())
+	})
+	mux.HandleFunc("POST /queues/ended", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseUint(r.URL.Query().Get("id"), 10, 64)
+		exit, err := strconv.Atoi(r.URL.Query().Get("exit"))
+		if err != nil {
+			fail(w, http.StatusBadRequest, "request", err)
+			return
+		}
+		d.queues.ended(id, exit)
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -347,12 +349,71 @@ func TestPageShowsAStacksTotal(t *testing.T) {
 func TestTargets(t *testing.T) {
 	d := New(Options{})
 	d.hub.sinkFor("a").Status(event.Status{
-		Components: []event.Component{{Name: "api", Pid: 7}, {Name: "crashed"}},
+		Components: []event.Component{{Name: "api", Pids: []int{7, 8}, Spent: time.Second, State: event.Building}, {Name: "crashed"}},
 		Services:   []event.Service{{Name: "s3", Service: "s3"}, {Name: "s3-9001", Service: "s3"}},
 	})
-	got := d.targets()
-	if len(got) != 3 || got[0] != (usage.Target{Worktree: "a", Name: "api", Pid: 7}) || got[1] != (usage.Target{Worktree: "a", Name: "s3", Project: "fp-a"}) {
+	l := d.queues.join(LeaseRequest{Key: TestKey, Worktree: "a"}, 99)
+	defer d.queues.leave(l)
+	want := []usage.Target{{Worktree: "a", Name: queueRow(TestKey), Pids: []int{99}, Busy: true},
+		{Worktree: "a", Name: "api", Pids: []int{7, 8}, Spent: time.Second, Busy: true}, {Worktree: "a", Name: "s3", Project: "fp-a"}}
+	if got := d.targets(); len(got) != 4 || !reflect.DeepEqual(got[:3], want) {
 		t.Errorf("targets %+v", got)
+	}
+}
+
+func TestPageShowsQueues(t *testing.T) {
+	g, _ := testGateway(t)
+	for _, key := range []string{TestKey, "e2e"} {
+		for _, wt := range []string{"demo", "x", "other"} {
+			l := g.d.queues.join(LeaseRequest{Key: key, Worktree: wt, Max: 2}, 0)
+			defer g.d.queues.leave(l)
+		}
+	}
+	for host, want := range map[string]string{"demo.localhost": "bg-primary\"></span>running<", "other.localhost": "bg-secondary\"></span>queued #1<"} {
+		if b := ask(g, "GET", host, "/", "").Body.String(); strings.Count(b, want) != 2 || !strings.Contains(b, ">e2e</span>") || strings.Index(b, ">e2e</span>") > strings.Index(b, ">test</span>") || strings.Index(b, ">e2e</span>") < strings.LastIndex(b, "</li>") {
+			t.Errorf("%s: queues are not on the page:\n%s", host, b)
+		}
+	}
+}
+
+func TestPageShowsSlots(t *testing.T) {
+	g, _ := testGateway(t)
+	g.d.opts.Queues = map[string]int{"lint": 4}
+	g.d.queues.limits = g.d.opts.Queues
+	g.d.wts["demo"].plan.Queues = map[string]int{"e2e": 1, "lint": 9}
+	for _, wt := range []string{"demo", "other", "x"} {
+		l := g.d.queues.join(LeaseRequest{Key: "e2e", Worktree: wt, Config: 1}, 0)
+		defer g.d.queues.leave(l)
+	}
+	got := map[string][4]int{}
+	for _, r := range g.d.queueTable() {
+		got[r.Key] = [4]int{r.Used, r.Max, r.Free, len(r.Waiting)}
+	}
+	if want := map[string][4]int{"default": {0, 2, 2, 0}, "e2e": {1, 1, 0, 2}, "lint": {0, 4, 4, 0}, "test": {0, 1, 1, 0}}; !maps.Equal(got, want) {
+		t.Errorf("queues %v, want %v", got, want)
+	}
+	lines := func(q QueueRow) string {
+		var out []string
+		for _, l := range q.Lines() {
+			out = append(out, strings.TrimSpace(l.Place+" "+l.State+" "+l.Worktree))
+		}
+		return strings.Join(append(out, q.More()), "; ")
+	}
+	for _, r := range g.d.queueTable() {
+		if want := "1 running demo; #1 waiting other; #2 waiting x; "; r.Key == "e2e" && lines(r) != want {
+			t.Errorf("e2e: %q, want %q", lines(r), want)
+		}
+	}
+	long := QueueRow{Queue: Queue{Max: 9, Running: make([]Holder, 1), Waiting: make([]Holder, 7)}, Used: 1, Free: 8}
+	if got := lines(long); strings.Count(got, "available") != 6 || !strings.HasSuffix(got, "3 more available, 2 more waiting") {
+		t.Errorf("a long one: %q", got)
+	}
+	home := ask(g, "GET", "localhost", "/", "").Body.String()
+	if strings.Count(home, "<table") != 4 || !strings.Contains(home, "1 of 1 used") || !strings.Contains(home, "2 waiting") || strings.Contains(home, "card-footer") {
+		t.Errorf("every worktree's page:\n%s", home)
+	}
+	if one := ask(g, "GET", "demo.localhost", "/", "").Body.String(); strings.Contains(one, "<table") || !strings.Contains(one, "card-footer") {
+		t.Errorf("one worktree's page:\n%s", one)
 	}
 }
 
@@ -363,7 +424,7 @@ func TestDemoPage(t *testing.T) {
 	row := func(name, api, detail string, ago time.Duration, git gitstate.State, pr *pull.Request) Info {
 		since := time.Now().Add(-ago)
 		at := func(c string) string { return "http://" + c + "." + name + ".localhost" }
-		use := func(cpu, mem, busy float64) Usage {
+		use := func(cpu, mem, busy, disk float64) Usage {
 			var l []usage.Sample
 			for i := range 100 {
 				x := float64(i) + float64(len(name))*7
@@ -371,14 +432,16 @@ func TestDemoPage(t *testing.T) {
 				s.CPU = cpu * (1 + 0.5*math.Sin(x/3) + 0.4*math.Sin(x*1.7))
 				if i%41 > 36 {
 					s.CPU += busy
+					s.Disk = disk * 1e6
 				}
+				s.Disk += 1e4 * disk * (1 + math.Sin(x*2.3))
 				s.Mem = uint64(mem * (1 + 0.12*math.Sin(x/17) + 0.02*math.Sin(x)) * (1 << 20))
 				l = append(l, s)
 			}
 			last := l[len(l)-1]
-			return Usage{CPU: last.CPU, Mem: last.Mem, samples: l}
+			return Usage{CPU: last.CPU, Mem: last.Mem, Disk: last.Disk, samples: l}
 		}
-		return Info{Usage: map[string]Usage{"api": use(3, 48, 60), "web": use(1, 145, 25), "dex": use(0.2, 14, 0), "postgres": use(4, 80, 12)},
+		return Info{Usage: map[string]Usage{"api": use(3, 48, 210, 38), "web": use(1, 145, 25, 2), "dex": use(0.2, 14, 0, 0), "postgres": use(4, 80, 12, 6), queueRow(TestKey): use(160, 620, 90, 14)},
 			Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost", Git: &git, Pull: pr,
 			Status: runner.StatusDoc{
 				Components: []runner.ComponentStatus{
@@ -395,11 +458,20 @@ func TestDemoPage(t *testing.T) {
 		return &pull.Request{Number: n, Title: title, URL: fmt.Sprintf("https://github.com/example/shop/pull/%d", n), State: state, Checks: checks}
 	}
 	var page bytes.Buffer
-	if err := indexPage.Execute(&page, obj{"Token": "x", "Style": stylePath, "Build": BuildInfo{Version: "0.6.0"}, "Rows": []Info{
+	rows := []Info{
 		row("feat-auth", "ready", "", 12*time.Second, gitstate.State{Branch: "feat/auth", Changed: 3, Unpushed: 2, Counted: true}, pr(42, "Sign in with a passkey", "draft", "passing")),
 		row("fix-cart", "ready", "", 25*time.Minute, gitstate.State{Branch: "fix/cart", Counted: true}, pr(47, "Keep the cart after sign-in", "open", "pending")),
 		row("spike-search", "build failed", "./search/index.go:41:2: undefined: tokenizer", 40*time.Second, gitstate.State{Branch: "spike/search", Changed: 8, Counted: true}, nil),
-	}}); err != nil {
+	}
+	rows[1].Queues = []QueueRun{{Key: "e2e", State: "done", Since: time.Now().Add(-6 * time.Minute), Times: "waited 310ms · ran 52.4s", tone: "success"},
+		{Key: TestKey, State: "running", Since: time.Now().Add(-48 * time.Second), Times: "waited 1m12s", tone: "primary"}}
+	delete(rows[0].Usage, queueRow(TestKey))
+	delete(rows[2].Usage, queueRow(TestKey))
+	if err := indexPage.Execute(&page, obj{"Token": "x", "Style": stylePath, "Queues": []QueueRow{
+		{Queue: Queue{Key: DefaultKey, Max: 2}, Free: 2},
+		{Queue: Queue{Key: "e2e", Max: 1, Running: []Holder{{Worktree: "spike-search", Since: time.Now().Add(-21 * time.Second)}}, Waiting: []Holder{{Worktree: "feat-auth", Since: time.Now().Add(-14 * time.Second)}, {Worktree: "fix-cart", Since: time.Now().Add(-3 * time.Second)}}}, Used: 1},
+		{Queue: Queue{Key: TestKey, Max: 2, Running: []Holder{{Worktree: "fix-cart", Since: time.Now().Add(-48 * time.Second), WaitedMs: 72000}}}, Used: 1, Free: 1},
+	}, "Build": BuildInfo{Version: "0.6.0"}, "Rows": rows}); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"3 uncommitted", "2 not pushed", "committed and pushed", "undefined: tokenizer", "#42", "releases/tag/v0.6.0", "CPU over the last 5 minutes", "Health check: healthy"} {

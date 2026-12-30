@@ -331,7 +331,8 @@ volumes:
 	// An API restart: the gateway tries again until the new server answers.
 	var failures, ok atomic.Int64
 	stop := make(chan struct{})
-	for range 4 {
+	const clients = 4
+	for range clients {
 		wg.Go(func() {
 			for {
 				select {
@@ -363,8 +364,9 @@ volumes:
 	t.Logf("across the restart: %d ok, %d failed", ok.Load(), failures.Load())
 	// A request that reaches the old server just as it stops listening is
 	// lost, and cannot be sent again safely; without the gateway's retries
-	// every request in the gap would be.
-	if failures.Load() > 2 || ok.Load() < 50 {
+	// every request in the gap would be. On a busy machine that can be the
+	// one that each client has under way, but no more.
+	if failures.Load() > clients || ok.Load() < 50 {
 		t.Errorf("too many requests failed across the restart")
 	}
 	if code, out := httpCLI(t, root, "--since-build", "-n", "0", "--json"); code != 0 || !strings.Contains(out, "Hello again") {

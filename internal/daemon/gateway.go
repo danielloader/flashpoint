@@ -529,6 +529,7 @@ func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 		Missing, Suspended    bool
 		Token                 string // empty on a page without buttons
 		Style                 string
+		Queues                []QueueRow // of the machine, on the page of every worktree
 	}{Style: stylePath, Rows: d.ListUsage(), Build: d.opts.Build, Host: r.Host, Home: d.gateway().URL("localhost")}
 	if rest, ok := strings.CutSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost"); ok {
 		i := slices.IndexFunc(page.Rows, func(in Info) bool { return in.Name == rest })
@@ -538,6 +539,9 @@ func (d *Daemon) index(w http.ResponseWriter, r *http.Request) {
 			page.Missing, page.Name = true, rest[strings.LastIndex(rest, ".")+1:]
 			page.Suspended = slices.ContainsFunc(page.Rows, func(in Info) bool { return in.Name == page.Name && in.Status.State == "suspended" })
 		}
+	}
+	if page.One == "" && !page.Missing {
+		page.Queues = d.queueTable()
 	}
 	if d.ownPage(r.Host) {
 		page.Token = d.pageToken

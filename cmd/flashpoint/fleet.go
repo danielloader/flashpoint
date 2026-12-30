@@ -112,15 +112,23 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flashpoint daemon", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	builds := fs.Int("builds", envInt("FLASHPOINT_BUILD_SLOTS", 2), "how many builds may run at once across all worktrees ($FLASHPOINT_BUILD_SLOTS)")
-	tests := fs.Int("tests", envInt("FLASHPOINT_TEST_SLOTS", 2), "how many flashpoint test runs may run at once across all worktrees ($FLASHPOINT_TEST_SLOTS)")
+	queues, qerr := parseLimits(os.Getenv("FLASHPOINT_QUEUES"))
+	fs.Func("queue", "keyword=n: how many commands of a queue may run at once on this machine, whatever its projects say; repeat it for others ($FLASHPOINT_QUEUES, as test=2,e2e=1)", func(s string) error {
+		more, err := parseLimits(s)
+		maps.Copy(queues, more)
+		return err
+	})
 	routerPort := fs.Int("port", envIntOrZero("FLASHPOINT_PORT", 80), "the port every worktree's addresses are on; 0 gives none, only localhost ports ($FLASHPOINT_PORT)")
 	pgPort := fs.Int("postgres-port", envInt("FLASHPOINT_POSTGRES_PORT", 5432), "the port every worktree's Postgres shares ($FLASHPOINT_POSTGRES_PORT)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--tests 2] [--port 80] [--postgres-port 5432]\n       flashpoint daemon stop\n\nRuns the daemon in the foreground, or stops it and every stack it runs. flashpoint up starts one by itself.\n\n")
+		fmt.Fprintf(stderr, "Usage: flashpoint daemon [--builds 2] [--queue test=2] [--port 80] [--postgres-port 5432]\n       flashpoint daemon stop\n\nRuns the daemon in the foreground, or stops it and every stack it runs. flashpoint up starts one by itself.\n\n")
 		fs.PrintDefaults()
 	}
 	if code, done := parse(fs, args); done {
 		return code
+	}
+	if qerr != nil {
+		return fail(stderr, exitUsage, fmt.Errorf("FLASHPOINT_QUEUES: %w", qerr))
 	}
 	state, err := daemon.StateDir()
 	if err != nil {
@@ -147,7 +155,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	fmt.Fprintf(stderr, "flashpoint daemon %s listening on %s (pid %d)\n", versionString(), sock, os.Getpid())
 	checkEvery, _ := time.ParseDuration(os.Getenv("FLASHPOINT_WORKTREE_CHECK")) // tests shorten it
-	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Tests: *tests, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery, Ports: envPorts(),
+	d := daemon.New(daemon.Options{StateDir: state, Builds: *builds, Queues: queues, RouterPort: *routerPort, PostgresPort: *pgPort, GatewayProject: os.Getenv("FLASHPOINT_GATEWAY_PROJECT"), Log: stderr, CheckEvery: checkEvery, Ports: envPorts(),
 		Build: daemon.BuildInfo{Version: versionString(), Binary: daemon.BinaryID()}})
 	if err := d.Serve(ctx, ln); err != nil {
 		return fail(stderr, exitError, err)
@@ -410,8 +418,11 @@ func ls(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	defer func() {
-		if q, err := c.Tests(); err == nil && len(q.Running)+len(q.Waiting) > 0 {
-			fmt.Fprintln(stdout, "\n"+queueLine(q, -1))
+		if all, err := c.Queues(); err == nil && len(all.Queues) > 0 {
+			fmt.Fprintln(stdout)
+			for _, q := range all.Queues {
+				fmt.Fprintln(stdout, queueLine(q, -1))
+			}
 		}
 	}()
 	if len(list) == 0 {
@@ -518,6 +529,20 @@ func dash(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// parseLimits reads "test=2,e2e=1".
+func parseLimits(s string) (map[string]int, error) {
+	out := map[string]int{}
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' }) {
+		k, v, _ := strings.Cut(part, "=")
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || !config.QueueKey.MatchString(k) {
+			return out, fmt.Errorf("%q is not a queue and how many it may run at once, such as test=2", part)
+		}
+		out[k] = n
+	}
+	return out, nil
+}
+
 // envPorts is the range that worktrees' own ports come from, which tests set
 // so that they take none from a real daemon here; zero is the default one.
 func envPorts() (r [2]int) {
@@ -542,9 +567,9 @@ func envInt(name string, def int) int {
 
 func since(t time.Time) string { return time.Since(t).Round(time.Second).String() }
 
-// queueLine describes the test queue; position, when not -1, is the
-// caller's place in it.
-func queueLine(q daemon.TestQueue, position int) string {
+// queueLine describes a queue; position, when not -1, is the caller's place
+// in it.
+func queueLine(q daemon.Queue, position int) string {
 	var run, wait []string
 	for _, h := range q.Running {
 		run = append(run, h.Worktree+" "+since(h.Since))
@@ -552,11 +577,44 @@ func queueLine(q daemon.TestQueue, position int) string {
 	for i, h := range q.Waiting {
 		wait = append(wait, fmt.Sprintf("#%d %s %s", i+1, h.Worktree, since(h.Since)))
 	}
-	s := fmt.Sprintf("tests (%d slots) ▸ running: %s", q.Slots, orNone(run))
 	if position > 0 {
-		return fmt.Sprintf("test queued: position %d of %d · running: %s", position, len(q.Waiting), orNone(run))
+		return fmt.Sprintf("%s queued: position %d of %d · running: %s", q.Key, position, len(q.Waiting), orNone(run))
 	}
-	return s + " · queued: " + orNone(wait)
+	return fmt.Sprintf("%s (%d at once) ▸ running: %s · queued: %s", q.Key, q.Max, orNone(run), orNone(wait))
+}
+
+// printQueues lists the queues, or the one of key.
+func printQueues(c *daemon.Client, key string, asJSON bool, stdout, stderr io.Writer) int {
+	all, err := c.Queues()
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	if key != "" {
+		all.Queues = slices.DeleteFunc(all.Queues, func(q daemon.Queue) bool { return q.Key != key })
+		all.Recent = slices.DeleteFunc(all.Recent, func(r daemon.Run) bool { return r.Key != key })
+	}
+	if asJSON {
+		json.NewEncoder(stdout).Encode(all)
+		return exitOK
+	}
+	for _, q := range all.Queues {
+		fmt.Fprintln(stdout, queueLine(q, -1))
+	}
+	if len(all.Queues) == 0 {
+		fmt.Fprintln(stdout, "nothing runs or waits in a queue")
+	}
+	if len(all.Recent) == 0 {
+		return exitOK
+	}
+	const shown = 15
+	fmt.Fprintln(stdout)
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "QUEUE\tWORKTREE\tWAITED\tRAN\tRESULT\tENDED")
+	for _, r := range all.Recent[max(0, len(all.Recent)-shown):] {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Key, r.Worktree, event.Seconds(r.Waited()), event.Seconds(r.Ran()), r.Result(), event.Ago(time.Since(r.Ended())))
+	}
+	tw.Flush()
+	return exitOK
 }
 
 func orNone(s []string) string {
@@ -565,6 +623,14 @@ func orNone(s []string) string {
 	}
 	return strings.Join(s, ", ")
 }
+
+// slotsHeld names, for what runs in a queue's slot, the keywords it has one
+// for.
+const slotsHeld = "FLASHPOINT_QUEUE_HELD"
+
+// holds reports whether this runs inside a run that has a slot of key:
+// waiting for another could wait for itself.
+func holds(key string) bool { return slices.Contains(strings.Split(os.Getenv(slotsHeld), ","), key) }
 
 // testCmd runs the project's tests while holding one of the daemon's test
 // slots, saying where it is in the queue while it waits.
@@ -585,6 +651,19 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 	if code, done := parse(fs, args); done {
 		return code
 	}
+	if holds(daemon.TestKey) && !*queue {
+		// As in a task that both people and flashpoint test start.
+		if fs.NArg() == 0 {
+			return fail(stderr, exitUsage, errors.New("flashpoint test runs the run command of [test], which must not call it without a command of its own"))
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		root, err := config.FindRoot(*dir) // as below
+		if err != nil {
+			return fail(stderr, exitError, err)
+		}
+		return runIn(ctx, root, os.Environ(), fs.Args(), stdout, stderr)
+	}
 	state, err := daemon.StateDir()
 	if err != nil {
 		return fail(stderr, exitError, err)
@@ -598,16 +677,7 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitError, err)
 	}
 	if *queue {
-		q, err := c.Tests()
-		if err != nil {
-			return fail(stderr, exitError, err)
-		}
-		if *asJSON {
-			json.NewEncoder(stdout).Encode(q)
-		} else {
-			fmt.Fprintln(stdout, queueLine(q, -1))
-		}
-		return exitOK
+		return printQueues(c, daemon.TestKey, *asJSON, stdout, stderr)
 	}
 
 	root, err := config.FindRoot(*dir)
@@ -656,18 +726,38 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	t0 := time.Time{}
+	code, ran := inSlot(ctx, c, daemon.LeaseRequest{Key: daemon.TestKey, Worktree: name, Config: f.Queues[daemon.TestKey]}, func() { t0 = time.Now() }, root, env, argv, stdout, stderr)
+	switch {
+	case !ran:
+	case code == 0:
+		note("tests passed in %s", since(t0))
+	default:
+		note("tests failed in %s (exit %d)", since(t0), code)
+	}
+	return code
+}
+
+// inSlot runs argv once the queue of r has a slot for it, saying where it is
+// while it waits. ran is false if it never came to that.
+func inSlot(ctx context.Context, c *daemon.Client, r daemon.LeaseRequest, started func(), dir string, env, argv []string, stdout, stderr io.Writer) (code int, ran bool) {
+	note := func(format string, a ...any) { fmt.Fprintf(stderr, "flashpoint ▸ "+format+"\n", a...) }
 	lease, cancel := context.WithCancel(ctx)
-	defer cancel()
-	updates, err := c.Lease(lease, name)
+	defer cancel() // frees the slot
+	updates, err := c.Lease(lease, r)
 	if err != nil {
-		return fail(stderr, exitError, err)
+		var ae *daemon.APIError
+		if errors.As(err, &ae) && ae.Code == "key" {
+			return fail(stderr, exitUsage, err), false
+		}
+		return fail(stderr, exitError, err), false
 	}
 	queued := time.Now()
 	lastPos, lastNote := 0, time.Time{}
-	granted := false
+	granted, id := false, uint64(0)
 	for u := range updates {
 		if u.State == "running" {
-			granted = true
+			granted, id = true, u.ID
 			break
 		}
 		if u.Position != lastPos || time.Since(lastNote) >= 30*time.Second {
@@ -677,22 +767,107 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	if !granted {
 		if ctx.Err() != nil {
-			return fail(stderr, 130, errors.New("cancelled while queued"))
+			return fail(stderr, 130, errors.New("cancelled while queued")), false
 		}
-		return fail(stderr, exitError, errors.New("lost the daemon while queued"))
+		return fail(stderr, exitError, errors.New("lost the daemon while queued")), false
 	}
+	after := ""
 	if time.Since(queued) > time.Second {
-		note("test slot granted after %s; running %s", since(queued), strings.Join(argv, " "))
-	} else {
-		note("test slot granted; running %s", strings.Join(argv, " "))
+		after = " after " + since(queued)
 	}
-	t0 := time.Now()
-	code := runIn(ctx, root, env, argv, stdout, stderr)
-	cancel() // frees the slot
-	if code == 0 {
-		note("tests passed in %s", since(t0))
-	} else {
-		note("tests failed in %s (exit %d)", since(t0), code)
+	note("%s slot granted%s; running %s", r.Key, after, strings.Join(argv, " "))
+	started()
+	held := strings.Trim(os.Getenv(slotsHeld)+","+r.Key, ",")
+	code = runIn(ctx, dir, append(slices.Clone(env), slotsHeld+"="+held), argv, stdout, stderr)
+	c.Ended(id, code)
+	return code, true
+}
+
+// queueCmd runs any command once fewer than so many of its kind run, on the
+// whole machine, or lists the queues.
+func queueCmd(args []string, stdout, stderr io.Writer) int {
+	var argv []string
+	split := slices.Index(args, "--")
+	if split >= 0 {
+		args, argv = args[:split], args[split+1:]
+	}
+	fs := flag.NewFlagSet("flashpoint queue", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	most := fs.Int("max", 0, "how many of this keyword may run at once (default: the daemon's --queue, else [queues] in flashpoint.toml, else 1 for test and 2 for others)")
+	asJSON := fs.Bool("json", false, "without a command, print the queues as JSON")
+	fs.Usage = func() {
+		fmt.Fprint(stderr, `Usage: flashpoint queue [keyword] [--max n] -- command...
+       flashpoint queue [keyword] [--json]
+
+Runs a command once fewer than n with the same keyword run, in any worktree: first come,
+first served. Without a keyword it is "default"; flashpoint test uses "test". Queue
+updates go to stderr; the exit code is the command's. Without a command, lists the queues
+and how long the last commands waited and ran.
+
+`)
+		fs.PrintDefaults()
+	}
+	rest, code, done := words(fs, args)
+	if done {
+		return code
+	}
+	if len(rest) > 1 {
+		return fail(stderr, exitUsage, errors.New("put -- before the command: flashpoint queue [keyword] -- command"))
+	}
+	key := ""
+	if len(rest) == 1 {
+		key = rest[0]
+	}
+	if split < 0 {
+		c, _, code := connect(stderr)
+		if c == nil {
+			return code
+		}
+		return printQueues(c, key, *asJSON, stdout, stderr)
+	}
+	if len(argv) == 0 || *most < 0 {
+		fs.Usage()
+		return exitUsage
+	}
+	if key == "" {
+		key = daemon.DefaultKey
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if holds(key) {
+		return runIn(ctx, "", os.Environ(), argv, stdout, stderr)
+	}
+	state, err := daemon.StateDir()
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	c, err := daemon.Ensure(state, exe)
+	if err != nil {
+		return fail(stderr, exitError, err)
+	}
+	// Any directory will do; a worktree's runs are shown with it.
+	dir, _ := os.Getwd()
+	limit := 0
+	if root, err := config.FindRoot("."); err == nil {
+		dir = root
+		f, err := config.Load(root)
+		if err != nil {
+			return fail(stderr, exitUsage, err)
+		}
+		limit = f.Queues[key]
+	}
+	name := config.Name(dir)
+	if n, err := worktreeFor(c, dir); err == nil {
+		name = n
+	}
+	joined, t0 := time.Now(), time.Time{}
+	code, ran := inSlot(ctx, c, daemon.LeaseRequest{Key: key, Worktree: name, Max: *most, Config: limit}, func() { t0 = time.Now() }, "", os.Environ(), argv, stdout, stderr)
+	if ran {
+		fmt.Fprintf(stderr, "flashpoint ▸ %s: waited %s, ran %s (exit %d)\n", key, event.Seconds(t0.Sub(joined)), event.Seconds(time.Since(t0)), code)
 	}
 	return code
 }

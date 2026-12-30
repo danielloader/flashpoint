@@ -124,6 +124,16 @@ func (p *Proc) ExitCode() int {
 	return 0
 }
 
+// Spent is what the child and all it started have used, once Done: CPU
+// time, and disk bytes where the system says (Linux).
+func (p *Proc) Spent() (cpu time.Duration, disk uint64) {
+	st := p.cmd.ProcessState
+	if st == nil {
+		return 0, 0
+	}
+	return st.UserTime() + st.SystemTime(), diskSpent(st)
+}
+
 // Pid is the shim's pid.
 func (p *Proc) Pid() int { return p.cmd.Process.Pid }
 

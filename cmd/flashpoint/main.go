@@ -61,9 +61,12 @@ Usage:
                                                its requests and responses, bodies included
   flashpoint env [NAME]                        the variables flashpoint gives it
   flashpoint test [-- command]                 run the tests once a test slot is free
+  flashpoint queue [keyword] [--max n] -- command
+                                               run any command once few enough of its kind run
 
   flashpoint ls [--json]                       every worktree
   flashpoint logs [name] --all [-f]            every worktree's logs, labelled
+  flashpoint queue [keyword]                   what runs and waits in the queues
   flashpoint dash [name]                       the dashboard (q detaches)
   flashpoint daemon [stop]                     run the daemon, or stop it and every stack
   flashpoint --version
@@ -262,12 +265,12 @@ var subcommands map[string]command
 func init() {
 	subcommands = map[string]command{
 		"reload": reload, "logs": logs, "status": status, "env": env,
-		"up": up, "down": down, "suspend": suspend, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "http": httpCmd,
+		"up": up, "down": down, "suspend": suspend, "ls": ls, "dash": dash, "daemon": daemonCmd, "test": testCmd, "queue": queueCmd, "http": httpCmd,
 	}
 }
 
 // commands are the subcommands, for "did you mean".
-var commands = []string{"reload", "logs", "status", "env", "http", "up", "down", "suspend", "ls", "dash", "daemon", "test"}
+var commands = []string{"reload", "logs", "status", "env", "http", "up", "down", "suspend", "ls", "dash", "daemon", "test", "queue"}
 
 // suggest returns the subcommand within two edits of word, if any.
 func suggest(word string) string {

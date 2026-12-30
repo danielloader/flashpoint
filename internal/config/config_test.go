@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -314,5 +315,17 @@ func TestFindRootResolvesLinks(t *testing.T) {
 	}
 	if got, err := FindRoot(link); err != nil || got != root {
 		t.Errorf("%q %v, want %q", got, err, root)
+	}
+}
+
+func TestQueues(t *testing.T) {
+	f, err := Parse([]byte("[queues]\ndefault = 2\ne2e = 1\n\n[api]\nrun = \"x\"\n"))
+	if err != nil || !maps.Equal(f.Queues, map[string]int{"default": 2, "e2e": 1}) || len(f.Components) != 1 {
+		t.Errorf("%+v %v", f, err)
+	}
+	for _, bad := range []string{"queues = 2\n", "[queues]\ne2e = 0\n", "[queues]\ne2e = \"1\"\n", "[queues]\nE2E = 1\n"} {
+		if _, err := Parse([]byte(bad)); err == nil || !strings.HasPrefix(err.Error(), "queues: ") {
+			t.Errorf("%q: %v", bad, err)
+		}
 	}
 }

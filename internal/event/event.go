@@ -87,8 +87,13 @@ type Component struct {
 	// without an address.
 	URL   string
 	Local string
-	// Pid is the process it runs under, 0 for none.
-	Pid int
+	// Pids are the processes that it, and a build of it, run under. Never
+	// changed in place.
+	Pids []int
+	// Spent and SpentDisk are what those that have ended used: CPU time, and
+	// bytes read and written where the system says.
+	Spent     time.Duration
+	SpentDisk uint64
 }
 
 // Timing says how long the last build and reload took, and how long ago; or
@@ -191,12 +196,15 @@ type Sink interface {
 	Status(Status)
 }
 
-// Seconds formats a duration the way the log lines do: 1.4s, or 85ms.
+// Seconds formats a duration the way the log lines do: 1.4s, 85ms or 2m5s.
 func Seconds(d time.Duration) string {
 	if d < time.Second {
 		return fmt.Sprintf("%dms", d.Milliseconds())
 	}
-	return fmt.Sprintf("%.1fs", d.Seconds())
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return d.Round(time.Second).String()
 }
 
 // Service is one port of a compose service.

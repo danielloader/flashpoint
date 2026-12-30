@@ -48,6 +48,9 @@ type File struct {
 	Env map[string]string
 	// Test is what `flashpoint test` runs.
 	Test Test
+	// Queues is how many commands of a keyword `flashpoint queue` runs at
+	// once, across every worktree on the machine.
+	Queues map[string]int
 	// Components are in the order the file has them.
 	Components []Component
 }
@@ -131,6 +134,29 @@ var oldKeys = map[string]string{
 	"enabled":     `remove the component instead`,
 }
 
+// QueueKey is a queue's keyword.
+var QueueKey = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
+
+// limits reads [queues].
+func limits(v any) (map[string]int, error) {
+	t, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("it is a table of keywords and how many of each may run at once, such as e2e = 1")
+	}
+	out := map[string]int{}
+	for k, v := range t {
+		n, ok := v.(int64)
+		if !ok || n < 1 || n > 1000 {
+			return nil, fmt.Errorf("%s is how many may run at once, from 1", k)
+		}
+		if !QueueKey.MatchString(k) {
+			return nil, fmt.Errorf("%q: a queue's keyword is lower-case letters, digits and dashes", k)
+		}
+		out[k] = int(n)
+	}
+	return out, nil
+}
+
 // Parse decodes a flashpoint.toml, rejecting unknown keys so a typo is not
 // silently ignored.
 func Parse(b []byte) (File, error) {
@@ -164,6 +190,8 @@ func Parse(b []byte) (File, error) {
 			f.Env = t.Env
 		case "test":
 			err = strict(v, &f.Test)
+		case "queues":
+			f.Queues, err = limits(v)
 		default:
 			if why, ok := notComponents[key]; ok {
 				return f, fmt.Errorf("[%s] cannot be a component: %s", key, why)

@@ -30,23 +30,28 @@ func stat(pid int) []string {
 		return nil
 	}
 	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
-	if len(f) < 13 {
+	if len(f) < 15 {
 		return nil
 	}
 	return f
 }
 
+// forgetsDisk: a process has the disk use of the children it has waited for.
+const forgetsDisk = false
+
 // used counts the memory that is the process's own, not what it shares with
 // others, such as libraries, so that several can be added up.
-func used(pid int) (cpu time.Duration, mem uint64, ok bool) {
+func used(pid int) (c counters, ok bool) {
 	f := stat(pid)
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/statm")
 	if f == nil || err != nil {
-		return 0, 0, false
+		return c, false
 	}
-	const tick = 10 * time.Millisecond // USER_HZ is 100 on all that Go runs on
-	user, _ := strconv.ParseInt(f[11], 10, 64)
-	system, _ := strconv.ParseInt(f[12], 10, 64)
+	ticks := func(i int) time.Duration {
+		n, _ := strconv.ParseInt(f[i], 10, 64)
+		return time.Duration(n) * 10 * time.Millisecond // USER_HZ is 100 on all that Go runs on
+	}
+	c.cpu, c.reaped = ticks(11)+ticks(12), ticks(13)+ticks(14)
 	var pages [3]uint64 // size, resident, shared
 	for i, v := range strings.Fields(string(b)) {
 		if i < len(pages) {
@@ -54,7 +59,14 @@ func used(pid int) (cpu time.Duration, mem uint64, ok bool) {
 		}
 	}
 	if pages[1] > pages[2] {
-		mem = (pages[1] - pages[2]) * uint64(os.Getpagesize())
+		c.mem = (pages[1] - pages[2]) * uint64(os.Getpagesize())
 	}
-	return time.Duration(user+system) * tick, mem, true
+	io, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/io")
+	for l := range strings.Lines(string(io)) {
+		if k, v, _ := strings.Cut(strings.TrimSpace(l), ": "); k == "read_bytes" || k == "write_bytes" {
+			n, _ := strconv.ParseUint(v, 10, 64)
+			c.disk += n
+		}
+	}
+	return c, true
 }

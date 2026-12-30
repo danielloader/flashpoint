@@ -1,4 +1,4 @@
-{{define "use"}}<div class="col-12 col-md-6 col-lg-3 d-flex gap-4 fs-7 text-nowrap text-body-secondary"><div>{{.CPUChart}}CPU <span class="text-body">{{.CPUText}}</span></div><div>{{.MemChart}}Memory <span class="text-body">{{.MemText}}</span></div></div>{{end -}}
+{{define "use"}}<div class="col-12 col-md-6 col-lg-4 col-xl-3"><div class="row g-3 fs-7 text-nowrap text-body-secondary"><div class="col-4">{{.CPUChart}}CPU <span class="text-body">{{.CPUText}}</span></div><div class="col-4">{{.MemChart}}Mem <span class="text-body">{{.MemText}}</span></div><div class="col-4">{{.DiskChart}}Disk <span class="text-body">{{.DiskText}}</span></div></div></div>{{end -}}
 {{define "dot"}}<span class="d-inline-block rounded-circle p-1 me-2 bg-{{.}}"></span>{{end -}}
 <!doctype html>
 <html lang="en">
@@ -16,13 +16,26 @@ dark.addEventListener("change", theme)
 .fs-7{font-size:.75rem} .fs-8{font-size:.6875rem}
 </style>
 <body class="bg-body-tertiary">
-<main class="container-xl py-4" data-token="{{.Token}}">
+<main class="container-xxl py-4" data-token="{{.Token}}">
 <header class="d-flex flex-wrap align-items-baseline column-gap-2 mb-4">
 <h1 class="h4 mb-0">⚡ flashpoint</h1>
 {{with .Build.Shown}}<small>{{if $.Build.Release}}<a class="link-body-emphasis opacity-75 link-underline-opacity-0 link-underline-opacity-100-hover" href="{{$.Build.Release}}">{{.}}</a>{{else}}<span class="text-body-secondary">{{.}}</span>{{end}}</small>{{end}}
 {{if .One}}<a class="ms-auto" href="{{.Home}}">every worktree</a>{{end}}
 </header>
 {{if .Missing}}<div class="alert alert-danger">Nothing answers at <code>{{.Host}}</code>.{{if .Suspended}} <code>{{.Name}}</code> is suspended: <code>flashpoint up</code> in it resumes it.{{else if .Name}} Is <code>{{.Name}}</code> up? <code>flashpoint up</code> in it starts it.{{end}}</div>{{end}}
+{{with .Queues}}<div class="row row-cols-1 row-cols-md-2 row-cols-xl-3 g-3 mb-4">
+{{range .}}<div class="col"><section class="card h-100 shadow-sm">
+<div class="card-header d-flex flex-wrap align-items-baseline column-gap-3 py-2"><h2 class="h6 mb-0">{{.Key}}</h2><small class="text-body-secondary">queue</small>
+<small class="ms-auto text-nowrap">{{.Used}} of {{.Max}} used</small><small class="text-nowrap">{{len .Waiting}} waiting</small></div>
+<table class="table table-sm small mb-0"><caption class="visually-hidden">Slots of the queue {{.Key}}, and who waits for one</caption>
+<thead class="visually-hidden"><tr><th scope="col">Slot</th><th scope="col">State</th><th scope="col">Worktree</th><th scope="col">Waited before</th></tr></thead>
+<tbody>{{range .Lines}}<tr><td class="ps-3 text-body-secondary">{{.Place}}</td>
+<td class="text-nowrap">{{template "dot" .Tone}}{{.State}}{{with .Time}} <span class="fs-8 text-body-secondary ms-1">{{.}}</span>{{end}}</td>
+<td class="text-break">{{.Worktree}}</td>
+<td class="pe-3 text-end text-nowrap fs-7 text-body-secondary">{{with .Waited}}waited {{.}}{{end}}</td></tr>
+{{end}}{{with .More}}<tr><td></td><td class="text-body-secondary" colspan="3">{{.}}</td></tr>{{end}}</tbody></table>
+</section></div>
+{{end}}</div>{{end}}
 {{range $row := .Rows}}<section class="card mb-4 shadow-sm">
 <div class="card-header d-flex align-items-start gap-3 py-2">
 <div class="flex-grow-1">
@@ -33,7 +46,7 @@ dark.addEventListener("change", theme)
 {{if not (or .Changed .Unpushed)}}<span class="text-nowrap">{{if .Counted}}{{template "dot" "success"}}committed and pushed{{else}}{{template "dot" "secondary"}}committed, not known to be pushed{{end}}</span>{{end}}
 {{if .Branch}}<small class="text-body-secondary text-break">{{.Branch}}</small>{{end}}{{end}}
 {{with .Pull}}<span class="text-nowrap">{{template "dot" (pull .)}}{{if .URL}}<a href="{{.URL}}" title="{{.Title}}">#{{.Number}}</a>{{else}}#{{.Number}}{{end}} {{.State}}{{if .Checks}}, checks {{.Checks}}{{end}}</span>{{end}}
-{{if .Status.Components}}{{with .Total}}<span class="d-flex gap-3 fs-7 text-nowrap text-body-secondary ms-md-auto" title="Everything in this worktree together"><span>CPU <span class="text-body">{{.CPUText}}</span></span><span>Memory <span class="text-body">{{.MemText}}</span></span></span>{{end}}{{end}}
+{{if .Status.Components}}{{with .Total}}<span class="d-flex gap-3 fs-7 text-nowrap text-body-secondary ms-md-auto" title="Everything in this worktree together"><span>CPU <span class="text-body">{{.CPUText}}</span></span><span>Mem <span class="text-body">{{.MemText}}</span></span><span>Disk <span class="text-body">{{.DiskText}}</span></span></span>{{end}}{{end}}
 </div>
 <small class="text-body-secondary text-break">{{.Root}}</small>
 </div>
@@ -45,16 +58,19 @@ dark.addEventListener("change", theme)
 {{range .Status.Components}}<li class="list-group-item"><div class="row g-2">
 <div class="col-6 col-lg-2">{{.Name}}</div>
 <div class="col-6 col-lg-3"><span class="text-nowrap">{{template "dot" (tone .State)}}{{.State}}</span>{{with .Age}} <span class="fs-8 text-nowrap text-body-secondary ms-1">{{.}}</span>{{end}}<div class="fs-7 text-nowrap text-body-secondary ps-3">{{or .Took "\u00a0"}}</div></div>
-<div class="col-12 col-md-6 col-lg-4 small text-break">{{if .URL}}<a class="font-monospace" href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<div class="text-body-secondary">{{.Detail}}</div>{{end}}</div>
+<div class="col-12 col-md-6 col-lg-3 col-xl-4 small text-break">{{if .URL}}<a class="font-monospace" href="{{.URL}}">{{.URL}}</a>{{end}}{{if .Detail}}<div class="text-body-secondary">{{.Detail}}</div>{{end}}</div>
 {{template "use" index $row.Usage .Name}}
 </div></li>
 {{end}}{{range .Status.Services}}<li class="list-group-item"><div class="row g-2">
 <div class="col-6 col-lg-2 d-flex flex-wrap align-items-center align-content-start column-gap-1">{{.Name}}<span class="badge border fw-normal text-body-secondary ms-1">container</span>{{if .Health}}<svg class="{{if eq .Health "healthy"}}text-success{{else}}text-body-tertiary{{end}}" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" role="img" aria-label="Health check: {{.Health}}"><title>Health check: {{.Health}}</title><path d="M8 14.2 2.3 8.6a3.7 3.7 0 0 1 0-5.3 3.8 3.8 0 0 1 5.3 0l.4.4.4-.4a3.8 3.8 0 0 1 5.3 0 3.7 3.7 0 0 1 0 5.3z"/></svg>{{end}}</div>
 <div class="col-6 col-lg-3"><span class="text-nowrap">{{template "dot" (tone .State)}}{{.State}}</span></div>
-<div class="col-12 col-md-6 col-lg-4 small text-break">{{if .Link}}<a class="font-monospace" href="{{href .Address}}">{{.Address}}</a>{{else}}<code class="text-body">{{.Address}}</code>{{end}}</div>
+<div class="col-12 col-md-6 col-lg-3 col-xl-4 small text-break">{{if .Link}}<a class="font-monospace" href="{{href .Address}}">{{.Address}}</a>{{else}}<code class="text-body">{{.Address}}</code>{{end}}</div>
 {{template "use" index $row.Usage .Name}}
 </div></li>
 {{end}}</ul>
+{{if $.One}}{{with .Queues}}<div class="card-footer d-flex flex-wrap column-gap-4 row-gap-1 small"><span class="text-body-secondary">Queues</span>
+{{range .}}<span><span class="text-nowrap fw-semibold">{{.Key}}</span> <span class="text-nowrap ms-1">{{template "dot" .Tone}}{{.State}}</span> <span class="fs-8 text-nowrap text-body-secondary">{{.Age}}</span>{{if .Times}} <span class="fs-7 text-nowrap text-body-secondary ms-1">{{.Times}}</span>{{end}}</span>
+{{end}}</div>{{end}}{{end}}
 </section>
 {{else}}<p>No worktrees are up. Run <code>flashpoint up</code> in one.</p>{{end}}
 </main>

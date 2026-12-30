@@ -221,8 +221,15 @@ volumes:
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if _, out := fp(t, state, src, "ls"); strings.Contains(out, name) {
-		t.Fatalf("still listed:\n%s", out)
+	for { // it is listed as stopping until the last of it has gone
+		_, out := fp(t, state, src, "ls")
+		if !strings.Contains(out, name) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still listed:\n%s", out)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

@@ -1,4 +1,4 @@
-// Package usage samples the CPU and memory that worktrees' components and
+// Package usage samples the CPU, memory and disk that worktrees' components and
 // containers use, while someone is looking.
 package usage
 
@@ -14,28 +14,39 @@ const (
 	Window = 5 * time.Minute
 	// unwatched is how long after the last look the sampling stops.
 	unwatched = 10 * time.Second
+	// scan is the time between looks at the disk use of processes that come
+	// and go, as a build's do: macOS forgets it with them.
+	scan = 100 * time.Millisecond
 )
 
 // Target is something to measure: a component, by the process it runs
 // under, or a compose service.
 type Target struct {
 	Worktree, Name string
-	Pid            int    // whose descendants are the component
+	Pids           []int  // whose descendants are the component
 	Project        string // the compose project of the service Name
+	// Spent and SpentDisk are what those that have ended used.
+	Spent     time.Duration
+	SpentDisk uint64
+	// Busy is whether many processes come and go.
+	Busy bool
 }
 
 // Sample is one measurement.
 type Sample struct {
-	At  time.Time
-	CPU float64 // percent of one core, since the sample before
-	Mem uint64  // bytes
+	At   time.Time
+	CPU  float64 // percent of one core, since the sample before
+	Mem  uint64  // bytes
+	Disk float64 // bytes a second read and written, since the sample before
 }
 
 // reading is what a target had used by some time.
 type reading struct {
 	at  time.Time
-	cpu map[string]time.Duration // by process or container
+	cpu map[string]time.Duration // by container; all processes are one
 	mem uint64
+	// disk is bytes read and written, by the same.
+	disk map[string]uint64
 }
 
 type key struct{ worktree, name string }
@@ -44,6 +55,7 @@ type key struct{ worktree, name string }
 type Sampler struct {
 	targets func() []Target
 	docker  docker
+	procs   processReader
 
 	mu      sync.Mutex
 	watched time.Time
@@ -72,11 +84,15 @@ func (s *Sampler) run() {
 	// CPU is a difference, so the first two samples come quickly.
 	for wait := time.Second; ; wait = Every {
 		s.sample()
-		time.Sleep(wait)
+		for next := time.Now().Add(wait); time.Now().Before(next); {
+			time.Sleep(min(scan, max(0, time.Until(next))))
+			s.procs.scan(s.targets())
+		}
 		s.mu.Lock()
 		if time.Since(s.watched) > unwatched {
 			s.running = false
 			s.last = map[key]reading{}
+			s.procs = processReader{}
 			s.mu.Unlock()
 			return
 		}
@@ -94,7 +110,7 @@ func (s *Sampler) Series(worktree, name string) []Sample {
 func (s *Sampler) sample() {
 	targets := s.targets()
 	now := map[key]reading{}
-	components(targets, now)
+	s.procs.read(targets, now)
 	ctx, cancel := context.WithTimeout(context.Background(), Every)
 	defer cancel()
 	s.docker.read(ctx, targets, now)
@@ -103,7 +119,7 @@ func (s *Sampler) sample() {
 	defer s.mu.Unlock()
 	for k, r := range now {
 		if was, ok := s.last[k]; ok && r.at.After(was.at) {
-			s.series[k] = append(s.series[k], Sample{At: r.at, CPU: percent(was, r), Mem: r.mem})
+			s.series[k] = append(s.series[k], rate(was, r))
 		}
 	}
 	s.last = now
@@ -117,14 +133,21 @@ func (s *Sampler) sample() {
 	}
 }
 
-// percent is the CPU used from one reading to the next, 100 being one core.
-// A process that is new since then used all of its time in between.
-func percent(was, now reading) float64 {
-	var used time.Duration
+// rate is the use from one reading to the next. What is new since then has
+// used all of its own in between.
+func rate(was, now reading) Sample {
+	var cpu time.Duration
 	for id, t := range now.cpu {
-		used += max(0, t-was.cpu[id])
+		cpu += max(0, t-was.cpu[id])
 	}
-	return 100 * used.Seconds() / now.at.Sub(was.at).Seconds()
+	var disk uint64
+	for id, n := range now.disk {
+		if before := was.disk[id]; n > before {
+			disk += n - before
+		}
+	}
+	secs := now.at.Sub(was.at).Seconds()
+	return Sample{At: now.at, CPU: 100 * cpu.Seconds() / secs, Mem: now.mem, Disk: float64(disk) / secs}
 }
 
 // process is one process and where it belongs.
@@ -136,9 +159,16 @@ type process struct{ pid, parent, group int }
 func under(pid int, all []process) []int {
 	children := map[int][]process{}
 	groups := map[int]bool{}
+	own := 0
 	for _, p := range all {
 		children[p.parent] = append(children[p.parent], p)
-		if p.parent == pid {
+		if p.pid == pid {
+			own = p.group
+		}
+	}
+	for _, p := range children[pid] {
+		// Not the group that pid itself is in, with whatever else is.
+		if p.group != own {
 			groups[p.group] = true
 		}
 	}

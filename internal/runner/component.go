@@ -197,7 +197,6 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 				continue
 			}
 			a.serving.Store(false)
-			a.set(func(s *event.Component) { s.Pid = 0 })
 			if a.pending() {
 				continue // it is about to be started again anyway
 			}
@@ -544,12 +543,14 @@ func (a *component) build(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.runs(p)
 	select {
 	case <-p.Done():
 	case <-ctx.Done():
 		p.Stop()
 		err = ctx.Err()
 	}
+	a.ended(p)
 	if code := p.ExitCode(); err == nil && code != 0 {
 		err = fmt.Errorf("exit code %d", code)
 	}
@@ -663,12 +664,28 @@ func (a *component) startChild() error {
 		return err
 	}
 	a.p, a.sum, a.begun = p, a.made, time.Now()
-	a.set(func(s *event.Component) { s.Pid = p.Pid() })
+	a.runs(p)
 	go func() {
 		<-p.Done()
+		a.ended(p)
 		a.exited <- p
 	}()
 	return nil
+}
+
+// runs and ended keep what the component uses countable: a build is often
+// over before anyone has looked.
+func (a *component) runs(p *proc.Proc) {
+	a.set(func(s *event.Component) { s.Pids = append(slices.Clone(s.Pids), p.Pid()) })
+}
+
+func (a *component) ended(p *proc.Proc) {
+	cpu, disk := p.Spent()
+	a.set(func(s *event.Component) {
+		s.Pids = slices.DeleteFunc(slices.Clone(s.Pids), func(pid int) bool { return pid == p.Pid() })
+		s.Spent += cpu
+		s.SpentDisk += disk
+	})
 }
 
 func (a *component) stopChild() {

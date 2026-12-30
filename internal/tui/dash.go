@@ -22,7 +22,7 @@ import (
 type DashClient interface {
 	Events(ctx context.Context, wt string, n int, follow bool) (<-chan daemon.Event, error)
 	ListUsage() ([]daemon.Info, error)
-	Tests() (daemon.TestQueue, error)
+	Queues() (daemon.QueueList, error)
 	Reload(name string, components ...string) error
 	Down(name string, purge bool) error
 	Suspend(name string) error
@@ -41,10 +41,10 @@ const (
 type (
 	dashEventsMsg []daemon.Event
 	dashListMsg   struct {
-		asked time.Time
-		list  []daemon.Info
-		tests daemon.TestQueue
-		err   error
+		asked  time.Time
+		list   []daemon.Info
+		queues []daemon.Queue
+		err    error
 	}
 	dashClosedMsg struct{}
 	dashFlashMsg  string
@@ -76,7 +76,7 @@ type dashModel struct {
 	cur   string // the worktree shown in viewWorktree
 	all   *model // every worktree's lines, labelled
 
-	tests   daemon.TestQueue
+	queues  []daemon.Queue
 	http    *httpPane // the HTTP tab, while it is open
 	recheck bool      // its capture state may have changed
 	// httpNext is the tab's pending read; tests run it by hand.
@@ -174,8 +174,8 @@ func (d *dashModel) list() tea.Cmd {
 		if err != nil {
 			return dashListMsg{err: err}
 		}
-		q, _ := d.client.Tests()
-		return dashListMsg{asked: asked, list: l, tests: q}
+		q, _ := d.client.Queues()
+		return dashListMsg{asked: asked, list: l, queues: q.Queues}
 	}
 }
 
@@ -217,7 +217,7 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				d.remove(name)
 			}
 		}
-		d.tests = msg.tests
+		d.queues = msg.queues
 		return d, again
 	case dashEventsMsg:
 		d.apply(msg)
@@ -521,8 +521,12 @@ func (d *dashModel) overview() string {
 			}
 		}
 	}
-	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · tests %d/%d running, %d queued",
-		len(d.names), building, queued, len(d.tests.Running), d.tests.Slots, len(d.tests.Waiting)))
+	running, waiting := 0, 0
+	for _, q := range d.queues {
+		running, waiting = running+len(q.Running), waiting+len(q.Waiting)
+	}
+	head := sBrand.Render("⚡ flashpoint") + sDim.Render(fmt.Sprintf("  %d worktrees · builds %d running, %d queued · queues %d running, %d waiting",
+		len(d.names), building, queued, running, waiting))
 	rows = append(rows, head, sDim.Render(strings.Repeat("─", d.width)))
 
 	nameW, compW := 4, 10
@@ -535,7 +539,7 @@ func (d *dashModel) overview() string {
 		useW = 16
 	}
 	compW = min(compW, max(20, d.width-nameW-66-useW))
-	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-14s  %-14s  %-*s%s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "RELOAD", "TESTS", useW, "CPU  MEMORY"[:min(11, useW)], "ADDRESS")))
+	rows = append(rows, sDim.Render(fmt.Sprintf("  %-*s  %-*s  %-9s  %-6s  %-14s  %-14s  %-*s%s", nameW, "NAME", compW, "COMPONENTS", "GIT", "HTTP", "RELOAD", "QUEUES", useW, "CPU  MEMORY"[:min(11, useW)], "ADDRESS")))
 	if len(d.names) == 0 {
 		rows = append(rows, "", "  "+sDim.Render("No worktrees are up. Run ")+sKey.Render("flashpoint up")+sDim.Render(" in a worktree and it appears here."))
 	}
@@ -551,7 +555,7 @@ func (d *dashModel) overview() string {
 		if c, ok := lastReload(w.status); ok {
 			ready = event.Seconds(c.LastReady) + ", " + event.Ago(d.now.Sub(c.Since))
 		}
-		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(d.testCell(n), 14) + "  " + pad(useCell(w.info, useW), useW) + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
+		row := mark + name + "  " + pad(ansi.Truncate(d.componentCells(w), compW, "…"), compW) + "  " + pad(gitCell(w.info.Git), 9) + "  " + pad(httpCell(w.status.HTTP), 6) + "  " + pad(ready, 14) + "  " + pad(ansi.Truncate(d.queueCell(n), 14, "…"), 14) + "  " + pad(useCell(w.info, useW), useW) + sLink.Render(strings.TrimPrefix(w.info.URL, "http://"))
 		rows = append(rows, ansi.Truncate(row, d.width, "…"))
 		if w.info.Problem != "" {
 			rows = append(rows, ansi.Truncate(strings.Repeat(" ", nameW+4)+sRed.Render("not running: "+w.info.Problem), d.width, "…"))
@@ -600,17 +604,21 @@ func (d *dashModel) hints() string {
 	return " " + ansi.Truncate(strings.Join(keys, sDim.Render(" · ")), d.width-1, "")
 }
 
-// testCell is the worktree's place in the test queue: running, queued #n,
-// or "-".
-func (d *dashModel) testCell(name string) string {
-	for _, h := range d.tests.Running {
-		if h.Worktree == name {
-			return lipgloss.NewStyle().Foreground(amber).Render("running " + elapsed(d.now.Sub(h.Since)))
+// queueCell is what the worktree runs in a queue, else its place in one: its
+// keyword, then how long or #n.
+func (d *dashModel) queueCell(name string) string {
+	for _, q := range d.queues {
+		for _, h := range q.Running {
+			if h.Worktree == name {
+				return lipgloss.NewStyle().Foreground(amber).Render(q.Key + " " + elapsed(d.now.Sub(h.Since)))
+			}
 		}
 	}
-	for i, h := range d.tests.Waiting {
-		if h.Worktree == name {
-			return sDim.Render(fmt.Sprintf("queued #%d", i+1))
+	for _, q := range d.queues {
+		for i, h := range q.Waiting {
+			if h.Worktree == name {
+				return sDim.Render(fmt.Sprintf("%s #%d", q.Key, i+1))
+			}
 		}
 	}
 	return "-"
