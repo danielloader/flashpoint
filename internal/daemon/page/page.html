@@ -29,13 +29,14 @@ dark.addEventListener("change", theme)
 <div class="card-header d-flex flex-wrap align-items-baseline column-gap-3 py-2"><h2 class="h6 mb-0">{{.Key}}</h2><small class="text-body-secondary">queue</small>
 <small class="ms-auto text-nowrap">{{.Used}} of {{.Max}} used</small><small class="text-nowrap">{{len .Waiting}} waiting</small></div>
 <table class="table table-sm small mb-0"><caption class="visually-hidden">Slots of the queue {{.Key}}, and who waits for one</caption>
-<thead class="visually-hidden"><tr><th scope="col">Slot</th><th scope="col">State</th><th scope="col">Worktree</th><th scope="col">Waited before</th></tr></thead>
+<thead class="visually-hidden"><tr><th scope="col">Slot</th><th scope="col">State</th><th scope="col">Worktree</th><th scope="col">Waited before</th>{{if $.Token}}<th scope="col">Cancel</th>{{end}}</tr></thead>
 <tbody>{{range .Lines}}{{$line := ""}}{{if .Usage}}{{$line = " border-bottom-0"}}{{end}}<tr><td class="ps-3 text-body-secondary{{$line}}">{{.Place}}</td>
 <td class="text-nowrap{{$line}}">{{template "dot" .Tone}}{{.State}}{{with .Time}} <span class="fs-8 text-body-secondary ms-1">{{.}}</span>{{end}}</td>
 <td class="text-break{{$line}}">{{.Worktree}}</td>
-<td class="pe-3 text-end text-nowrap fs-7 text-body-secondary{{$line}}">{{with .Waited}}waited {{.}}{{end}}</td></tr>
-{{with .Usage}}<tr><td class="px-3 pt-0 pb-2" colspan="4">{{template "charts" .}}</td></tr>
-{{end}}{{end}}{{with .More}}<tr><td></td><td class="text-body-secondary" colspan="3">{{.}}</td></tr>{{end}}</tbody></table>
+<td class="pe-3 text-end text-nowrap fs-7 text-body-secondary{{$line}}">{{with .Waited}}waited {{.}}{{end}}</td>
+{{if $.Token}}<td class="pe-3 text-end{{$line}}">{{if .ID}}<button class="btn btn-sm btn-outline-secondary text-body py-0 fs-7" data-do="cancel" data-name="{{.ID}}" aria-label="Cancel the {{.State}} command of {{.Worktree}}" title="{{if .Usage}}Stop this command and free its slot{{else}}Take this command out of the queue{{end}}">Cancel</button>{{end}}</td>{{end}}</tr>
+{{with .Usage}}<tr><td class="px-3 pt-0 pb-2" colspan="5">{{template "charts" .}}</td></tr>
+{{end}}{{end}}{{with .More}}<tr><td></td><td class="text-body-secondary" colspan="4">{{.}}</td></tr>{{end}}</tbody></table>
 </section></div>
 {{end}}</div>{{end}}
 {{range $row := .Rows}}<section class="card mb-4 shadow-sm">
@@ -96,18 +97,19 @@ document.addEventListener("click", async e => {
   const b = e.target.closest("button[data-do]")
   if (!b) return
   const {do: action, name} = b.dataset
+  const label = b.textContent
   busy++
   b.disabled = true
-  b.textContent = action === "suspend" ? "Suspending…" : "Resuming…"
+  b.textContent = {suspend: "Suspending…", resume: "Resuming…", cancel: "Cancelling…"}[action]
   let problem = ""
   try {
-    const r = await fetch("/worktrees/" + name + "/" + action, {method: "POST", headers: {"X-Flashpoint-Token": document.querySelector("main").dataset.token}})
+    const r = await fetch((action === "cancel" ? "/queues/" : "/worktrees/") + name + "/" + action, {method: "POST", headers: {"X-Flashpoint-Token": document.querySelector("main").dataset.token}})
     if (!r.ok) problem = await r.text()
   } catch { problem = "The daemon did not answer." }
   busy--
   if (!problem) return refresh()
   b.disabled = false
-  b.textContent = action === "suspend" ? "Suspend" : "Resume"
+  b.textContent = label
   alert(problem)
 })
 </script>

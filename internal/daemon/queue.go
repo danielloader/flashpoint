@@ -66,15 +66,20 @@ type LeaseRequest struct {
 
 type lease struct {
 	LeaseRequest
-	id      uint64
-	exit    *int
-	pid     int // the client's, whose children are the run
-	queued  time.Time
-	started time.Time
+	id   uint64
+	exit *int
+	// cancelled is whether somebody has asked it to end. One that waits is
+	// out of the queue then; one that runs keeps its slot until it has gone.
+	cancelled bool
+	pid       int // the client's, whose children are the run
+	queued    time.Time
+	started   time.Time
 }
 
 // Holder is one run in a queue.
 type Holder struct {
+	// ID is what cancels it, until the daemon restarts.
+	ID       uint64 `json:"id"`
 	Worktree string `json:"worktree"`
 	// Since is when it started running, or joined the queue.
 	Since time.Time `json:"since"`
@@ -82,7 +87,6 @@ type Holder struct {
 	WaitedMs int64 `json:"waitedMs,omitempty"`
 
 	pid    int
-	id     uint64
 	nested bool
 }
 
@@ -97,6 +101,8 @@ type Run struct {
 	RanMs    int64     `json:"ranMs"`
 	// Exit is its exit code; absent if flashpoint was killed under it.
 	Exit *int `json:"exit,omitempty"`
+	// Cancelled is whether somebody ended it from outside.
+	Cancelled bool `json:"cancelled,omitempty"`
 }
 
 func (r Run) Waited() time.Duration { return time.Duration(r.WaitedMs) * time.Millisecond }
@@ -108,6 +114,8 @@ func (r Run) Ended() time.Time { return r.Started.Add(r.Ran()) }
 // Result is how it ended, in a word or two.
 func (r Run) Result() string {
 	switch {
+	case r.Cancelled:
+		return "cancelled"
 	case r.Exit == nil:
 		return "killed"
 	case *r.Exit == 0:
@@ -134,9 +142,10 @@ type Queue struct {
 
 // QueueUpdate is one line of POST /queues/lease's stream.
 type QueueUpdate struct {
-	// State is "queued" or "running".
+	// State is "queued", "running", or "cancelled": then the client ends what
+	// it runs, if it has started, and hangs up.
 	State string `json:"state"`
-	// ID names this run, to say how it ended.
+	// ID names this run, to say how it ended or to cancel it.
 	ID uint64 `json:"id"`
 	// Position is this run's place among the waiting, from 1.
 	Position int   `json:"position,omitempty"`
@@ -190,13 +199,30 @@ func (q *queues) leave(l *lease) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if slices.Contains(q.running, l) {
-		q.record(Run{Key: l.Key, Worktree: l.Worktree, Started: l.started, Exit: l.exit,
+		q.record(Run{Key: l.Key, Worktree: l.Worktree, Started: l.started, Exit: l.exit, Cancelled: l.cancelled,
 			WaitedMs: l.started.Sub(l.queued).Milliseconds(), RanMs: time.Since(l.started).Milliseconds()})
 	}
 	q.running = slices.DeleteFunc(q.running, func(x *lease) bool { return x == l })
 	q.waiting = slices.DeleteFunc(q.waiting, func(x *lease) bool { return x == l })
 	q.grant()
 	q.notify()
+}
+
+// cancel asks the run to end, and reports whether there is one by that id.
+func (q *queues) cancel(id uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, l := range slices.Concat(q.running, q.waiting) {
+		if l.id != id {
+			continue
+		}
+		l.cancelled = true
+		q.waiting = slices.DeleteFunc(q.waiting, func(x *lease) bool { return x == l })
+		q.grant() // it may have been in the way of the next
+		q.notify()
+		return true
+	}
+	return false
 }
 
 // ended notes the exit code of a run that is about to leave.
@@ -276,7 +302,10 @@ func (q *queues) state(l *lease) (QueueUpdate, <-chan struct{}) {
 			u.Queue = k
 		}
 	}
-	if slices.Contains(q.waiting, l) {
+	switch {
+	case l.cancelled:
+		u.State = "cancelled"
+	case slices.Contains(q.waiting, l):
 		u.State = "queued"
 		for _, w := range q.waiting {
 			if w.Key == l.Key {
@@ -309,11 +338,11 @@ func (q *queues) snapshotLocked() []Queue {
 	for _, l := range q.running {
 		k := of(l)
 		k.Running = append(k.Running, Holder{Worktree: l.Worktree, Since: l.started, WaitedMs: l.started.Sub(l.queued).Milliseconds(),
-			pid: l.pid, id: l.id, nested: l.Nested})
+			ID: l.id, pid: l.pid, nested: l.Nested})
 	}
 	for _, l := range q.waiting {
 		k := of(l)
-		k.Waiting = append(k.Waiting, Holder{Worktree: l.Worktree, Since: l.queued})
+		k.Waiting = append(k.Waiting, Holder{ID: l.id, Worktree: l.Worktree, Since: l.queued})
 	}
 	out := make([]Queue, 0, len(at))
 	for _, key := range slices.Sorted(maps.Keys(at)) {
@@ -329,7 +358,7 @@ const heartbeat = 15 * time.Second
 // serveLease is POST /queues/lease, with a LeaseRequest and the client's pid
 // in its query: it streams QueueUpdates while the run waits, one "running"
 // update once it has a slot, and then holds the slot until the client closes
-// the connection.
+// the connection. "cancelled" can follow any of them, and is the last.
 func (d *Daemon) serveLease(w http.ResponseWriter, r *http.Request) {
 	v := r.URL.Query()
 	number := func(key string) int { n, _ := strconv.Atoi(v.Get(key)); return n }
@@ -361,9 +390,13 @@ func (d *Daemon) serveLease(w http.ResponseWriter, r *http.Request) {
 	}
 	t := time.NewTicker(heartbeat)
 	defer t.Stop()
-	for {
-		u, changed := d.queues.state(l)
+	u, changed := d.queues.state(l)
+	for ; ; u, changed = d.queues.state(l) {
 		if !send(u) {
+			return
+		}
+		if u.State == "cancelled" {
+			d.queueEvent(wt, key+" cancelled while queued")
 			return
 		}
 		if u.State == "running" {
@@ -378,8 +411,29 @@ func (d *Daemon) serveLease(w http.ResponseWriter, r *http.Request) {
 		case <-t.C:
 		}
 	}
-	// Running: the slot is the client's until it hangs up.
-	<-r.Context().Done()
+	// Running: the slot is the client's until it hangs up, also once it is
+	// cancelled, as what it runs takes a while to stop.
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-changed:
+		}
+		if u, changed = d.queues.state(l); u.State == "cancelled" {
+			d.queueEvent(wt, key+" cancelled")
+			send(u)
+			<-r.Context().Done()
+			return
+		}
+	}
+}
+
+// CancelRun ends a run that waits or runs in a queue.
+func (d *Daemon) CancelRun(id uint64) error {
+	if !d.queues.cancel(id) {
+		return fmt.Errorf("nothing with the id %d waits or runs in a queue now", id)
+	}
+	return nil
 }
 
 // times is how long a run that has left waited and ran.
@@ -402,7 +456,8 @@ func (d *Daemon) queueEvent(wt, msg string) {
 }
 
 // Lease joins the queue of r.Key and returns the updates: queued ones, then
-// one "running" once a slot is this run's. The slot is held until ctx ends;
+// one "running" once a slot is this run's, and one "cancelled" if somebody
+// cancels it. The slot is held until ctx ends;
 // the channel closes if the daemon goes away.
 func (c *Client) Lease(ctx context.Context, r LeaseRequest) (<-chan QueueUpdate, error) {
 	v := url.Values{"key": {r.Key}, "wt": {r.Worktree}, "max": {strconv.Itoa(r.Max)}, "config": {strconv.Itoa(r.Config)}, "pid": {strconv.Itoa(os.Getpid())}}
@@ -449,6 +504,11 @@ func (c *Client) Lease(ctx context.Context, r LeaseRequest) (<-chan QueueUpdate,
 // once its lease's context ends.
 func (c *Client) Ended(id uint64, exit int) error {
 	return c.do("POST", fmt.Sprintf("/queues/ended?id=%d&exit=%d", id, exit), nil, nil)
+}
+
+// Cancel ends a run that waits or runs in a queue.
+func (c *Client) Cancel(id uint64) error {
+	return c.do("POST", fmt.Sprintf("/queues/%d/cancel", id), nil, nil)
 }
 
 // Queues are those with something in them now, and what has ended.

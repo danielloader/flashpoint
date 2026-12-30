@@ -3,7 +3,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -144,7 +146,7 @@ func TestTestCommandInsideATestSlot(t *testing.T) {
 	}
 	// One that would run itself is refused.
 	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[test]\nrun = \"\"\""+flashpointBin+" test\"\"\"\n"), 0o644)
-	if code, out := fp(t, state, root, "test"); code != exitUsage || !strings.Contains(out, "without a command of its own") {
+	if code, out := fp(t, state, root, "test"); code != exitWrapperUsage || !strings.Contains(out, "without a command of its own") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
@@ -220,6 +222,156 @@ func TestTestCommandStopsAllOfIt(t *testing.T) {
 }
 
 // Any command can queue, by keyword, from any directory.
+// A cancelled command stops with all it has started, and its caller is told
+// so by an exit code that no command has given. Every other code is the
+// command's own.
+func TestQueueCancel(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	state := startDaemon(t, src).state
+	dir := t.TempDir()
+	type result struct {
+		code int
+		out  string
+	}
+	start := func(script string) <-chan result {
+		c := make(chan result, 1)
+		go func() {
+			code, out := fp(t, state, dir, "queue", "e2e", "--max", "1", "--", "sh", "-c", script)
+			c <- result{code, out}
+		}()
+		return c
+	}
+	// The queue e2e once it has as many running and waiting.
+	queue := func(running, waiting int) daemon.Queue {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			_, out := fp(t, state, dir, "queue", "e2e", "--json")
+			var l daemon.QueueList
+			json.Unmarshal([]byte(out), &l)
+			var q daemon.Queue
+			if len(l.Queues) == 1 {
+				q = l.Queues[0]
+			}
+			if len(q.Running) == running && len(q.Waiting) == waiting {
+				return q
+			} else if time.Now().After(deadline) {
+				t.Fatalf("not %d running and %d waiting: %s", running, waiting, out)
+			}
+		}
+	}
+	cancel := func(id uint64) {
+		t.Helper()
+		if code, out := fp(t, state, dir, "queue", "--cancel", strconv.FormatUint(id, 10)); code != 0 {
+			t.Fatalf("cancel %d: %d %s", id, code, out)
+		}
+	}
+	// It would say that all is well, and has a child in a group of its own.
+	first := start("trap 'exit 0' TERM; perl -e 'setpgrp; exec @ARGV' sleep 300 & echo $! > child; while :; do sleep 0.05; done")
+	queue(1, 0)
+	second := start("touch second-ran")
+	third := start("exit 7")
+	q := queue(1, 2)
+	cancel(q.Waiting[0].ID)
+	// Those two may have joined in either order.
+	var gone, next result
+	select {
+	case gone = <-second:
+	case gone = <-third:
+		second, third = third, second
+	}
+	if gone.code != exitCancelled || !strings.Contains(gone.out, "cancelled while queued") || strings.Contains(gone.out, "slot granted") {
+		t.Errorf("cancelled while queued: %d %s", gone.code, gone.out)
+	}
+	child := 0
+	for deadline := time.Now().Add(10 * time.Second); child == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(filepath.Join(dir, "child"))
+		child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if child == 0 || syscall.Kill(child, 0) != nil {
+		t.Fatalf("no child %d", child)
+	}
+	cancel(q.Running[0].ID)
+	if r := <-first; r.code != exitCancelled || !strings.Contains(r.out, "cancelled by someone else") || !strings.Contains(r.out, "(exit 86)") {
+		t.Errorf("cancelled while running: %d %s", r.code, r.out)
+	}
+	if syscall.Kill(child, 0) == nil {
+		t.Error("its child still runs")
+	}
+	if next = <-third; next.code != 7 && next.code != 0 {
+		t.Errorf("the next: %d %s", next.code, next.out)
+	}
+	if code, out := fp(t, state, dir, "queue", "--cancel", "999"); code != exitNotRunning {
+		t.Errorf("cancel nothing: %d %s", code, out)
+	}
+	if code, out := fp(t, state, dir, "queue", "e2e", "--cancel", "1"); code != exitUsage {
+		t.Errorf("cancel a keyword: %d %s", code, out)
+	}
+	if _, out := fp(t, state, dir, "queue"); strings.Count(out, "cancelled") != 1 {
+		t.Errorf("history: %s", out)
+	}
+
+	for script, want := range map[string]int{"exit 0": 0, "exit 1": 1, "exit 42": 42, "exit 124": 124, "exit 255": 255, "kill -9 $$": 137, "kill -TERM $$": 143} {
+		if code, out := fp(t, state, dir, "queue", "--", "sh", "-c", script); code != want {
+			t.Errorf("%s: %d, want %d: %s", script, code, want, out)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "plain"), []byte("x"), 0o644)
+	for cmd, want := range map[string]int{"no-such-command": 127, "./plain": 126} {
+		if code, out := fp(t, state, dir, "queue", "--", cmd); code != want {
+			t.Errorf("%s: %d, want %d: %s", cmd, code, want, out)
+		}
+	}
+}
+
+// The first command in a queue starts the daemon, which is then its child:
+// cancelling it must leave that alone.
+func TestQueueCancelLeavesTheDaemon(t *testing.T) {
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	dir := t.TempDir()
+	t.Cleanup(func() { fp(t, state, dir, "daemon", "stop") })
+	code := make(chan int, 1)
+	go func() {
+		c, _ := fp(t, state, dir, "queue", "--", "sleep", "300")
+		code <- c
+	}()
+	pid := 0
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if c, _ := fp(t, state, dir, "queue", "--cancel", "1"); c == 0 {
+			pid = daemon.Pid(state)
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("nothing to cancel")
+		}
+	}
+	if c := <-code; c != exitCancelled {
+		t.Errorf("exit %d", c)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if c, out := fp(t, state, dir, "queue"); c != 0 || pid == 0 || daemon.Pid(state) != pid {
+		t.Errorf("the daemon was %d, is %d: %d %s", pid, daemon.Pid(state), c, out)
+	}
+}
+
+// On a terminal what runs has no group of its own: Ctrl-C reaches all of it,
+// but cancelling has to.
+func TestStopRunOnATerminal(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 300 & echo $!; wait; sleep 300")
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	fmt.Fscan(out, &child)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errCancelled)
+	stopRun(ctx, cmd.Process.Pid, false, done)
+	if child == 0 || syscall.Kill(child, 0) == nil {
+		t.Errorf("child %d still runs", child)
+	}
+}
+
 func TestQueueCommand(t *testing.T) {
 	src, _ := filepath.EvalSymlinks(t.TempDir())
 	state := startDaemon(t, src).state
@@ -280,9 +432,21 @@ func TestQueueCommand(t *testing.T) {
 	if waited < 500*time.Millisecond {
 		t.Errorf("the second e2e run waited %v", waited)
 	}
-	for _, args := range [][]string{{"queue", "npm", "test"}, {"queue", "E2E", "--", "true"}, {"queue", "e2e", "--"}} {
-		if code, out := fp(t, state, dir, args...); code != exitUsage {
-			t.Errorf("%v: %d %s", args, code, out)
+	// Its own mistakes are told apart from the command's.
+	for _, c := range []struct {
+		want int
+		args []string
+	}{
+		{exitUsage, []string{"queue", "npm", "test"}},
+		{exitWrapperUsage, []string{"queue", "E2E", "--", "true"}},
+		{exitWrapperUsage, []string{"queue", "e2e", "--"}},
+		{exitWrapperUsage, []string{"queue", "--no-such-flag", "--", "true"}},
+		{exitWrapperUsage, []string{"queue", "a", "b", "--", "true"}},
+		{exitWrapperUsage, []string{"test", "--no-such-flag"}},
+		{exitWrapper, []string{"test", "--", "true"}}, // no project
+	} {
+		if code, out := fp(t, state, dir, c.args...); code != c.want {
+			t.Errorf("%v: %d, want %d: %s", c.args, code, c.want, out)
 		}
 	}
 }

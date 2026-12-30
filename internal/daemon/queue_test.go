@@ -212,6 +212,56 @@ func TestQueuesRememberRuns(t *testing.T) {
 	}
 }
 
+// Cancelled while it waits, a run leaves the queue at once; while it runs, it
+// keeps its slot until its client has stopped it.
+func TestCancelRun(t *testing.T) {
+	q := newQueues(nil)
+	state := func(l *lease) string { u, _ := q.state(l); return u.State }
+	first := q.join(LeaseRequest{Key: TestKey, Worktree: "a"}, 0)
+	second := q.join(LeaseRequest{Key: TestKey, Worktree: "b"}, 0)
+	third := q.join(LeaseRequest{Key: TestKey, Worktree: "c"}, 0)
+	_, changed := q.state(second)
+	if !q.cancel(second.id) || state(second) != "cancelled" {
+		t.Fatalf("second: %s", state(second))
+	}
+	select {
+	case <-changed:
+	default:
+		t.Error("nobody was told")
+	}
+	if u, _ := q.state(third); u.State != "queued" || u.Position != 1 {
+		t.Errorf("third: %+v", u)
+	}
+	q.leave(second)
+	if !q.cancel(first.id) || state(first) != "cancelled" || state(third) != "queued" {
+		t.Errorf("first %s, third %s", state(first), state(third))
+	}
+	q.ended(first.id, 86)
+	q.leave(first)
+	if state(third) != "running" {
+		t.Errorf("third: %s", state(third))
+	}
+	if r := q.list().Recent; len(r) != 1 || !r[0].Cancelled || r[0].Result() != "cancelled" {
+		t.Errorf("remembered %+v", r)
+	}
+	if r := queueRuns(q.list(), "a"); len(r) != 1 || r[0].State != "cancelled" || r[0].tone != "secondary" || r[0].Age() != "just now" {
+		t.Errorf("shown %+v", r)
+	}
+	if q.cancel(first.id) || q.cancel(0) {
+		t.Error("cancelled what is not there")
+	}
+	// What it was in the way of can start.
+	wide := q.join(LeaseRequest{Key: "e2e", Worktree: "a", Max: 2}, 0)
+	narrow := q.join(LeaseRequest{Key: "e2e", Worktree: "b", Max: 1}, 0)
+	behind := q.join(LeaseRequest{Key: "e2e", Worktree: "c", Max: 2}, 0)
+	if state(wide) != "running" || state(behind) != "queued" {
+		t.Fatalf("wide %s, behind %s", state(wide), state(behind))
+	}
+	if q.cancel(narrow.id); state(behind) != "running" {
+		t.Errorf("behind: %s", state(behind))
+	}
+}
+
 func must(b []byte, err error) []byte {
 	if err != nil {
 		panic(err)

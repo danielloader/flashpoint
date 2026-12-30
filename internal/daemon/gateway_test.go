@@ -275,6 +275,21 @@ func TestPageButton(t *testing.T) {
 			t.Errorf("%s: %d, suspended %v", c.what, code, d.kept[0].Suspended)
 		}
 	}
+	run := d.queues.join(LeaseRequest{Key: TestKey, Worktree: "idle"}, 0)
+	cancel := fmt.Sprintf("/queues/%d/cancel", run.id)
+	if !strings.Contains(ask(g, "GET", "localhost", "/", "").Body.String(), fmt.Sprintf(`data-do="cancel" data-name="%d"`, run.id)) {
+		t.Error("no button to cancel a run")
+	}
+	if code := post("localhost", "http://api.demo.localhost", d.pageToken, cancel); code != http.StatusForbidden || run.cancelled {
+		t.Errorf("a component's page cancels: %d", code)
+	}
+	if code := post("localhost", "http://localhost", d.pageToken, cancel); code != http.StatusNoContent || !run.cancelled {
+		t.Errorf("cancel: %d", code)
+	}
+	d.queues.leave(run)
+	if code := post("localhost", "http://localhost", d.pageToken, cancel); code != http.StatusConflict {
+		t.Errorf("cancel what has ended: %d", code)
+	}
 	if code := post("localhost", "http://localhost", d.pageToken, "/worktrees/idle/down"); code != http.StatusNotFound {
 		t.Errorf("down: %d", code)
 	}
@@ -478,8 +493,8 @@ func TestDemoPage(t *testing.T) {
 	delete(rows[0].Usage, "[1]")
 	if err := indexPage.Execute(&page, obj{"Token": "x", "Style": stylePath, "Queues": []QueueRow{
 		{Queue: Queue{Key: DefaultKey, Max: 2}, Free: 2},
-		{Queue: Queue{Key: "e2e", Max: 1, Running: []Holder{{Worktree: "spike-search", Since: time.Now().Add(-21 * time.Second)}}, Waiting: []Holder{{Worktree: "feat-auth", Since: time.Now().Add(-14 * time.Second)}, {Worktree: "fix-cart", Since: time.Now().Add(-3 * time.Second)}}}, Used: 1, usage: map[uint64]Usage{0: browser}},
-		{Queue: Queue{Key: TestKey, Max: 2, Running: []Holder{{Worktree: "fix-cart", Since: time.Now().Add(-48 * time.Second), WaitedMs: 72000}}}, Used: 1, Free: 1, usage: map[uint64]Usage{0: suite}},
+		{Queue: Queue{Key: "e2e", Max: 1, Running: []Holder{{ID: 1, Worktree: "spike-search", Since: time.Now().Add(-21 * time.Second)}}, Waiting: []Holder{{ID: 3, Worktree: "feat-auth", Since: time.Now().Add(-14 * time.Second)}, {ID: 4, Worktree: "fix-cart", Since: time.Now().Add(-3 * time.Second)}}}, Used: 1, usage: map[uint64]Usage{1: browser}},
+		{Queue: Queue{Key: TestKey, Max: 2, Running: []Holder{{ID: 2, Worktree: "fix-cart", Since: time.Now().Add(-48 * time.Second), WaitedMs: 72000}}}, Used: 1, Free: 1, usage: map[uint64]Usage{2: suite}},
 	}, "Build": BuildInfo{Version: "0.6.0"}, "Rows": rows}); err != nil {
 		t.Fatal(err)
 	}
