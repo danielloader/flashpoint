@@ -1,70 +1,88 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"net"
-	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/event"
 )
 
 // PortError is a port something else already holds. flashpoint never kills
-// the holder: it might be another checkout's dev stack.
+// the holder.
 type PortError struct {
-	Name   string
+	For    string // what wanted it
 	Port   int
-	Holder string // "node (pid 4242)", when lsof can tell
+	Holder string // "nginx (pid 4242)", when the kernel says
 	Err    error
 }
 
 func (e *PortError) Error() string {
-	msg := fmt.Sprintf("%s port %d is already in use", e.Name, e.Port)
-	if e.Holder != "" {
-		msg += " by " + e.Holder
-	}
-	flag := "--api-port"
-	if e.Name == "web" {
-		flag = "--web-port"
-	}
-	return msg + fmt.Sprintf("\n  stop it, or pick another port with %s (0 picks a free one)", flag)
+	return fmt.Sprintf("%s needs port %d, which %s holds; stop that first", e.For, e.Port, e.By())
 }
 
-// checkFree fails if anything answers on port or holds it. A bind alone is
-// not proof: with SO_REUSEADDR, BSD lets a wildcard bind share a port that a
-// process holds on 127.0.0.1 or ::1, which is exactly how Vite binds.
-func checkFree(name string, port int) error {
+// By is Holder, or "something".
+func (e *PortError) By() string {
+	if e.Holder == "" {
+		return "something"
+	}
+	return e.Holder
+}
+
+// CheckFree fails with a PortError if anything answers on port or holds it.
+func CheckFree(what string, port int) error {
+	if err := inUse(port); err != nil {
+		return &PortError{For: what, Port: port, Holder: holder(port), Err: err}
+	}
+	return nil
+}
+
+// PortFree reports whether nothing listens on port or holds it, on any
+// loopback address.
+func PortFree(port int) bool { return inUse(port) == nil }
+
+// inUse fails if anything answers on port or holds it. A bind alone is not
+// proof: with SO_REUSEADDR, BSD lets a wildcard bind share a port that a
+// process holds on 127.0.0.1 or ::1, which is how Vite and Docker's port
+// forwards bind.
+func inUse(port int) error {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 200*time.Millisecond)
 		if err == nil {
 			c.Close()
-			return &PortError{Name: name, Port: port, Holder: holder(port)}
+			return errors.New("something answers on it")
 		}
 	}
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	if errors.Is(err, syscall.EACCES) {
+		// Linux keeps ports under 1024 from ordinary programs. Nothing
+		// answered, and Docker, which will bind it, may.
+		return nil
+	}
 	if err != nil {
-		return &PortError{Name: name, Port: port, Holder: holder(port), Err: err}
+		return err
 	}
 	return ln.Close()
 }
 
-// holder names the process listening on port, if lsof is installed.
-func holder(port int) string {
-	out, err := exec.Command("lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output()
-	if err != nil {
-		return ""
-	}
-	var pid, cmd string
-	for _, l := range strings.Split(string(out), "\n") {
-		switch {
-		case strings.HasPrefix(l, "p") && pid == "":
-			pid = l[1:]
-		case strings.HasPrefix(l, "c") && cmd == "":
-			cmd = l[1:]
+// captureToggled logs each switch, so the log shows when capture ran, and
+// puts it in the status, so ls, status and the dashboard show it. then
+// returns once the gateway acts on it.
+func captureToggled(log *logger, then func(bool)) func([]string) {
+	return func(names []string) {
+		on := len(names) > 0
+		if then != nil {
+			then(on)
 		}
+		state, what := event.HTTPOff, "off"
+		if on {
+			state, what = event.HTTPOn, "on for "+strings.Join(names, ", ")
+		}
+		log.infof(event.System, "http capture %s", what)
+		log.update(func(s *event.Status) { s.HTTP = state })
 	}
-	if pid == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s (pid %s)", cmd, pid)
 }

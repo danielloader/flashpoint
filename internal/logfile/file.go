@@ -29,6 +29,7 @@ type File struct {
 	f      *os.File
 	size   int64
 	warned bool
+	perm   os.FileMode // for the file after a rotation
 }
 
 const queueLen = 4096
@@ -36,25 +37,42 @@ const queueLen = 4096
 // Open opens path for appending (or truncates it), creating its directory.
 // maxSize > 0 rotates the file to path.1 when it would grow past it.
 func Open(path string, truncate bool, maxSize int64, warn func(error)) (*File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	return open(path, truncate, maxSize, warn, 0o644, 0o755)
+}
+
+// OpenPrivate is Open for a file only its owner may read, such as captured
+// HTTP bodies: 0600 in a 0700 directory, an existing file included.
+func OpenPrivate(path string, truncate bool, maxSize int64, warn func(error)) (*File, error) {
+	return open(path, truncate, maxSize, warn, 0o600, 0o700)
+}
+
+func open(path string, truncate bool, maxSize int64, warn func(error), perm, dirPerm os.FileMode) (*File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 		return nil, err
 	}
 	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
 	if truncate {
 		flags |= os.O_TRUNC
 	}
-	f, err := os.OpenFile(path, flags, 0o644)
+	f, err := os.OpenFile(path, flags, perm)
 	if err != nil {
 		return nil, err
 	}
-	return newFile(path, f, maxSize, warn), nil
+	// OpenFile's mode applies only to a new file.
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return nil, err
+	}
+	l := newFile(path, f, maxSize, warn)
+	l.perm = perm
+	return l, nil
 }
 
 func newFile(path string, f *os.File, maxSize int64, warn func(error)) *File {
 	if warn == nil {
 		warn = func(error) {}
 	}
-	l := &File{path: path, maxSize: maxSize, warn: warn, f: f, q: make(chan []byte, queueLen), done: make(chan struct{})}
+	l := &File{path: path, maxSize: maxSize, warn: warn, f: f, perm: 0o644, q: make(chan []byte, queueLen), done: make(chan struct{})}
 	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
 		l.size = fi.Size()
 	}
@@ -137,7 +155,7 @@ func (l *File) rotate() {
 	if err := os.Rename(l.path, l.path+".1"); err != nil {
 		l.fail(fmt.Errorf("rotate: %w", err))
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, l.perm)
 	if err != nil {
 		l.fail(err)
 		// Carry on into the void rather than stop the stream.

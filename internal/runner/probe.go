@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
 	"sync/atomic"
@@ -21,9 +22,23 @@ func (d *dialCounter) dial(ctx context.Context, network, addr string) (net.Conn,
 // dialable reports whether something accepts on localhost:port, over IPv4
 // or IPv6, as the app may bind either.
 func dialable(ctx context.Context, d *dialCounter, port int) bool {
+	return dialHost(ctx, d, "localhost", port)
+}
+
+// onIPv4 reports whether something accepts on 127.0.0.1:port. On macOS
+// the gateway reaches this machine over IPv4 only.
+func onIPv4(ctx context.Context, d *dialCounter, port int) bool {
+	return dialHost(ctx, d, "127.0.0.1", port)
+}
+
+func ipv6Only(port int) string {
+	return fmt.Sprintf("listening on [::1]:%d only, which the gateway cannot reach; listen on 127.0.0.1", port)
+}
+
+func dialHost(ctx context.Context, d *dialCounter, host string, port int) bool {
 	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
-	c, err := d.dial(ctx, "tcp", net.JoinHostPort("localhost", strconv.Itoa(port)))
+	c, err := d.dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false
 	}

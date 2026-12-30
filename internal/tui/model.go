@@ -1,8 +1,9 @@
-// Package tui is flashpoint's terminal UI: tabs of API, web and combined
-// logs, and a status bar with the URLs and the state of each process.
+// Package tui is the dashboard: every worktree the daemon runs, and for each
+// its components' logs, their states and its captured requests.
 package tui
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -10,18 +11,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/danielloader/flashpoint/internal/event"
-	"github.com/danielloader/flashpoint/internal/runner"
 )
 
-type tab int
-
-const (
-	tabAPI tab = iota
-	tabWeb
-	tabAll
-)
-
-var tabNames = [...]string{"API", "Web", "All"}
+// tabAll shows every line; any other tab is a component's name.
+const tabAll = ""
 
 const (
 	maxLines  = 20000
@@ -34,69 +27,84 @@ type entry struct {
 	lower string // plain lower-case text, for the filter
 }
 
-func (e entry) in(t tab) bool {
-	switch t {
-	case tabAPI:
-		return e.Source == event.API
-	case tabWeb:
-		return e.Source == event.Web
-	}
-	return true
-}
+func (e entry) in(tab string) bool { return tab == tabAll || string(e.Source) == tab }
 
 type (
 	linesMsg  []event.Line
 	statusMsg event.Status
-	doneMsg   struct{ err error }
 	tickMsg   time.Time
 )
 
 type zone struct {
 	x0, x1 int
-	tab    tab
+	tab    string
 	url    string
 }
 
+// model is a view of logs: one worktree's, or every worktree's. The
+// dashboard handles the keys that leave it.
 type model struct {
 	width, height int
 
-	tab    tab
+	tab    string
 	lines  []entry
-	offset [3]int // entries scrolled up from the bottom; 0 follows
+	offset map[string]int // entries scrolled up from the bottom, by tab; 0 follows
 
 	filter    string
 	filtering bool
 	input     string
 
-	status   event.Status
-	webShown bool // a web app exists, so the Web tab means something
-	help     bool
-	mouse    bool
-	quitting bool
-	err      error
-	version  string
-	now      time.Time
-	since    time.Time // when the current build started
+	status  event.Status
+	since   map[string]time.Time // when each component's build started
+	help    bool
+	mouse   bool
+	version string
+	now     time.Time
+	url     string // the worktree's own page
 
-	ctl    chan<- runner.Control
-	cancel func()
-	open   func(url string)
+	open func(url string)
 
 	tabZones  []zone
 	linkZones []zone
 }
 
-func newModel(version string, hasWeb bool, ctl chan<- runner.Control, cancel func(), open func(string)) *model {
-	m := &model{version: version, webShown: hasWeb, mouse: true, ctl: ctl, cancel: cancel, open: open, now: time.Now()}
-	if !hasWeb {
-		m.tab = tabAPI
-	} else {
-		m.tab = tabAll
-	}
-	return m
+func newModel(version string, open func(string)) *model {
+	return &model{version: version, mouse: true, open: open, now: time.Now(), offset: map[string]int{}, since: map[string]time.Time{}}
 }
 
-func (m *model) Init() tea.Cmd { return tick() }
+// tabs are the tabs in order: all, then each component.
+func (m *model) tabs() []string {
+	out := []string{tabAll}
+	for _, c := range m.status.Components {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// component is the one whose tab is shown, if any.
+func (m *model) component() (event.Component, bool) {
+	for _, c := range m.status.Components {
+		if c.Name == m.tab {
+			return c, true
+		}
+	}
+	return event.Component{}, false
+}
+
+func (m *model) setStatus(st event.Status) {
+	was := map[string]event.State{}
+	for _, c := range m.status.Components {
+		was[c.Name] = c.State
+	}
+	m.status = st
+	for _, c := range st.Components {
+		if c.State == event.Building && was[c.Name] != event.Building {
+			m.since[c.Name] = time.Now()
+		}
+	}
+}
+
+func (m *model) Init() tea.Cmd { return nil }
 
 func tick() tea.Cmd {
 	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg { return tickMsg(t) })
@@ -109,21 +117,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case linesMsg:
 		m.add(msg)
 	case statusMsg:
-		prev := m.status.API
-		m.status = event.Status(msg)
-		if m.status.API == event.APIBuilding && prev != event.APIBuilding {
-			m.since = time.Now()
-		}
+		m.setStatus(event.Status(msg))
 	case tickMsg:
 		m.now = time.Time(msg)
-		return m, tick()
-	case doneMsg:
-		m.err = msg.err
-		return m, tea.Quit
-	case stoppingMsg:
-		m.quitting = true
 	case tea.KeyPressMsg:
-		return m, m.key(msg)
+		m.key(msg)
 	case tea.MouseClickMsg:
 		m.click(msg.Mouse())
 	case tea.MouseWheelMsg:
@@ -147,7 +145,7 @@ func (m *model) add(ls []event.Line) {
 		m.lines = append(m.lines, e)
 		// Hold the view still for a reader scrolled up.
 		for t := range m.offset {
-			if m.offset[t] > 0 && e.in(tab(t)) && m.matches(e) {
+			if m.offset[t] > 0 && e.in(t) && m.matches(e) {
 				m.offset[t]++
 			}
 		}
@@ -180,29 +178,8 @@ func (m *model) scroll(n int) {
 	m.offset[m.tab] = max(0, o)
 }
 
-func (m *model) quit() tea.Cmd {
-	if m.quitting {
-		// A second request: leave now. The shims stop the children when
-		// flashpoint's pipes to them close.
-		return tea.Quit
-	}
-	m.quitting = true
-	m.cancel()
-	return nil
-}
-
-func (m *model) send(c runner.Control) {
-	select {
-	case m.ctl <- c:
-	default:
-	}
-}
-
-func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
+func (m *model) key(k tea.KeyPressMsg) {
 	s := k.String()
-	if s == "ctrl+c" {
-		return m.quit()
-	}
 	if m.filtering {
 		switch s {
 		case "enter":
@@ -221,32 +198,27 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 			}
 		}
 		m.offset[m.tab] = 0
-		return nil
+		return
 	}
 	if m.help {
 		m.help = false
-		if s == "q" {
-			return m.quit()
+		return
+	}
+	tabs := m.tabs()
+	at := max(0, slices.Index(tabs, m.tab))
+	if len(s) == 1 && s[0] >= '1' && s[0] <= '9' {
+		if i := int(s[0] - '1'); i < len(tabs) {
+			m.tab = tabs[i]
 		}
-		return nil
+		return
 	}
 	switch s {
-	case "q":
-		return m.quit()
 	case "?":
 		m.help = true
-	case "1":
-		m.tab = tabAPI
-	case "2":
-		m.tab = tabWeb
-	case "w":
-		m.send(runner.RestartWeb)
-	case "3":
-		m.tab = tabAll
 	case "tab", "right", "l":
-		m.tab = (m.tab + 1) % 3
+		m.tab = tabs[(at+1)%len(tabs)]
 	case "shift+tab", "left", "h":
-		m.tab = (m.tab + 2) % 3
+		m.tab = tabs[(at+len(tabs)-1)%len(tabs)]
 	case "up", "k":
 		m.scroll(1)
 	case "down", "j":
@@ -265,22 +237,17 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		m.filter = ""
 	case "c":
 		m.clear()
-	case "r":
-		m.send(runner.Rebuild)
 	case "o":
-		if m.status.WebURL != "" {
-			m.open(m.status.WebURL)
-		} else {
-			m.open(m.status.APIURL)
+		if c, ok := m.component(); ok && c.URL != "" {
+			m.open(c.URL)
+		} else if m.url != "" {
+			m.open(m.url)
 		}
-	case "O":
-		m.open(m.status.APIURL)
 	case "e":
 		m.jumpToError()
 	case "m":
 		m.mouse = !m.mouse
 	}
-	return nil
 }
 
 func (m *model) clear() {
@@ -291,21 +258,36 @@ func (m *model) clear() {
 		}
 	}
 	m.lines = kept
-	m.offset = [3]int{}
+	clear(m.offset)
 }
 
-// jumpToError shows the API tab from the first line of the last failed
-// build's output.
+// failed is the component to look at: the one shown if it failed, else the
+// first that did.
+func (m *model) failed() (event.Component, bool) {
+	if c, ok := m.component(); ok && c.State.Failed() && c.Detail != "" {
+		return c, true
+	}
+	for _, c := range m.status.Components {
+		if c.State.Failed() && c.Detail != "" {
+			return c, true
+		}
+	}
+	return event.Component{}, false
+}
+
+// jumpToError shows the failed component's tab from the first line of its
+// last failed build's output.
 func (m *model) jumpToError() {
-	if m.status.ErrorSeq == 0 {
+	c, ok := m.failed()
+	if !ok || c.ErrorSeq == 0 {
 		return
 	}
-	m.tab, m.filter = tabAPI, ""
+	m.tab, m.filter = c.Name, ""
 	vis := m.visible()
 	for i, e := range vis {
-		if e.Seq == m.status.ErrorSeq {
+		if e.Seq == c.ErrorSeq {
 			bottom := min(len(vis)-1, i+m.logHeight()-1)
-			m.offset[tabAPI] = len(vis) - 1 - bottom
+			m.offset[m.tab] = len(vis) - 1 - bottom
 			return
 		}
 	}

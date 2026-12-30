@@ -1,0 +1,11 @@
+# Each component has a name, which is its address: with this directory
+# called basic, http://api.basic.localhost and http://web.basic.localhost.
+
+[api]
+build = "go build -buildvcs=false -ldflags=-w -o bin/api ."
+run   = "bin/api" # listens on $PORT
+watch = ["**/*.go", "go.mod", "go.sum"]
+
+[web]
+dir = "web"
+run = "npm run dev" # reloads itself, so there is nothing to watch

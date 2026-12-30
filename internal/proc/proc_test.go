@@ -119,3 +119,27 @@ func TestStopSignalReachesChild(t *testing.T) {
 		t.Fatalf("exit %d", p.ExitCode())
 	}
 }
+
+// A shell that has run one command before the server dies of the signal at
+// once; the server still gets its time.
+func TestServerBehindAShellDrains(t *testing.T) {
+	out := &lines{ch: make(chan string, 16)}
+	p, err := Start(Spec{
+		Path: "sh",
+		Args: []string{"-c", `true && sh -c 'trap "sleep 0.5; echo drained; exit 0" TERM; echo ready; while :; do sleep 0.05; done'; true`},
+		Env:  os.Environ(), StopSignal: syscall.SIGTERM, Grace: 5 * time.Second, Line: out.add,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := out.next(t); s != "ready" {
+		t.Fatalf("got %q", s)
+	}
+	t0 := time.Now()
+	p.Stop()
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if !strings.Contains(strings.Join(out.l, "\n"), "drained") || time.Since(t0) > 4*time.Second {
+		t.Fatalf("after %v: %q", time.Since(t0), out.l)
+	}
+}

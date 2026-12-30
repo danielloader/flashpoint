@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/runner"
 )
 
 var flashpointBin, stubWebBin string
@@ -40,6 +42,18 @@ func TestMain(m *testing.M) {
 	flashpointBin = filepath.Join(dir, "flashpoint")
 	// Build output goes here, not the user's cache directory.
 	os.Setenv("FLASHPOINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	// Test daemons run no gateway unless a test asks, so they never
+	// fight a real daemon for its port.
+	os.Setenv("FLASHPOINT_PORT", "0")
+	os.Unsetenv(slotsHeld) // these may run under flashpoint test themselves
+	os.Unsetenv(inTest)
+	// One that does has its own, never the one of a real daemon here.
+	os.Setenv("FLASHPOINT_GATEWAY_PROJECT", "fp-e2e-"+strconv.Itoa(os.Getpid()))
+	// Nor do they take the ports of its worktrees. Parts of these tests can
+	// run at the same time, each with a range of its own.
+	if os.Getenv("FLASHPOINT_PORTS") == "" {
+		os.Setenv("FLASHPOINT_PORTS", "44000-44499")
+	}
 	stubWebBin = filepath.Join(dir, "stubweb")
 	for bin, pkg := range map[string]string{flashpointBin: ".", stubWebBin: "./testdata/stubweb"} {
 		args := append(append([]string{"build"}, buildFlags...), "-o", bin, pkg)
@@ -52,99 +66,168 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// project copies examples/basic's server into a temporary module that builds
-// against this checkout, with the stub in place of Vite.
-func project(t *testing.T, apiPort, webPort int) string {
+// apiConfig builds and runs the example server as examples/basic does, and
+// webConfig the stub in place of Vite.
+const apiConfig = "[api]\nbuild = \"go build -buildvcs=false -ldflags=-w -o bin/api .\"\nrun = \"bin/api\"\nwatch = [\"**/*.go\", \"go.mod\"]\n"
+
+func webConfig() string { return "\n[web]\nrun = \"exec " + stubWebBin + " $PORT\"\n" }
+
+// project copies examples/basic's server into parent/name, with the stub in
+// place of Vite.
+func project(t *testing.T, parent, name string) string {
 	t.Helper()
 	repo, _ := filepath.Abs("../..")
-	root, _ := filepath.EvalSymlinks(t.TempDir())
+	parent, _ = filepath.EvalSymlinks(parent)
+	root := filepath.Join(parent, name)
 	main, err := os.ReadFile(filepath.Join(repo, "examples", "basic", "main.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{
-		"main.go": string(main),
-		"go.mod":  "module example.com/e2e\n\ngo 1.26.0\n",
-		// The app's own configuration picks its ports (PORT, the stub's
-		// argument); flashpoint is only told them.
-		"flashpoint.toml": "[api]\nport = " + strconv.Itoa(apiPort) + "\nenv = { PORT = \"" + strconv.Itoa(apiPort) + "\" }\n\n[web]\nport = " + strconv.Itoa(webPort) +
-			"\ncommand = \"exec " + stubWebBin + " " + strconv.Itoa(webPort) + "\"\n\n[watch]\ndebounce = \"50ms\"\n",
-	}
-	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+	os.MkdirAll(root, 0o755)
+	for f, body := range map[string]string{
+		".git":            "gitdir: /elsewhere\n",
+		"main.go":         string(main),
+		"go.mod":          "module example.com/" + name + "\n\ngo 1.26.0\n",
+		"flashpoint.toml": apiConfig + webConfig(),
+	} {
+		if err := os.WriteFile(filepath.Join(root, f), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return root
 }
 
-type session struct {
-	cmd   *exec.Cmd
-	mu    sync.Mutex
-	lines []string
-	ready chan string
-	done  chan struct{}
-}
-
-func start(t *testing.T, root string, args ...string) *session {
+// writeConfig replaces the project's flashpoint.toml.
+func writeConfig(t *testing.T, root, body string) {
 	t.Helper()
-	cmd := exec.Command(flashpointBin, append([]string{"--no-tui"}, args...)...)
-	cmd.Dir = root
-	cmd.Env = os.Environ()
-	out, _ := cmd.StdoutPipe()
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := &session{cmd: cmd, ready: make(chan string, 16), done: make(chan struct{})}
-	go func() {
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			l := sc.Text()
-			r.mu.Lock()
-			r.lines = append(r.lines, l)
-			r.mu.Unlock()
-			if strings.HasPrefix(l, "api ▸ ready in") || strings.HasPrefix(l, "api ▸ build failed") || strings.HasPrefix(l, "api ▸ no change") ||
-				strings.HasSuffix(l, "no variable changed") {
-				r.ready <- l
-			}
-		}
-		cmd.Wait()
-		close(r.done)
-	}()
+}
+
+// session is one worktree under a daemon of its own.
+type session struct {
+	t           *testing.T
+	root, state string
+	daemon      *exec.Cmd
+	done        chan struct{}
+	seen        int // lines of the flashpoint log already waited for
+}
+
+// startDaemon runs a daemon as a child, so a test can signal it.
+func startDaemon(t *testing.T, root string, args ...string) *session {
+	t.Helper()
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	s := &session{t: t, root: root, state: state, done: make(chan struct{})}
+	s.daemon = exec.Command(flashpointBin, append([]string{"daemon"}, args...)...)
+	s.daemon.Env = append(os.Environ(), "FLASHPOINT_STATE_DIR="+state)
+	if err := s.daemon.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Reap it as soon as it exits: an unreaped child still looks alive to
+	// daemon stop, which waits for it.
+	go func() { s.daemon.Wait(); close(s.done) }()
 	t.Cleanup(func() {
-		cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-r.done:
-		case <-time.After(15 * time.Second):
-			cmd.Process.Kill()
-		}
 		if t.Failed() {
-			t.Logf("flashpoint output:\n%s", r.output())
+			t.Logf("flashpoint log:\n%s", strings.Join(s.log("all"), "\n"))
+		}
+		s.daemon.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-s.done:
+		case <-time.After(30 * time.Second):
+			s.daemon.Process.Kill()
 		}
 	})
-	return r
-}
-
-func (r *session) output() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return strings.Join(r.lines, "\n")
-}
-
-func (r *session) wait(t *testing.T, prefix string) {
-	t.Helper()
-	select {
-	case l := <-r.ready:
-		if !strings.HasPrefix(l, prefix) {
-			t.Fatalf("got %q, want %q", l, prefix)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if code, out := s.fp("ls"); code == 0 {
+			return s
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the daemon did not start: %s", out)
 		}
-	case <-r.done:
-		t.Fatalf("flashpoint exited waiting for %q", prefix)
-	case <-time.After(60 * time.Second):
-		t.Fatalf("timed out waiting for %q", prefix)
 	}
 }
+
+// start brings the worktree at root up and waits until it is ready.
+func start(t *testing.T, root string) *session {
+	t.Helper()
+	s := startDaemon(t, root)
+	if code, out := s.fp("up", "--wait"); code != 0 {
+		t.Fatalf("up: exit %d: %s", code, out)
+	}
+	s.wait("api ▸ ready in")
+	return s
+}
+
+func (s *session) fp(args ...string) (int, string) { return fp(s.t, s.state, s.root, args...) }
+
+// fp runs a flashpoint subcommand in dir against the daemon at state.
+func fp(t *testing.T, state, dir string, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(flashpointBin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "FLASHPOINT_STATE_DIR="+state)
+	out, _ := cmd.CombinedOutput()
+	return cmd.ProcessState.ExitCode(), string(out)
+}
+
+// log is one of the worktree's logs, or nothing when it is down.
+func (s *session) log(name string) []string {
+	c, err := runner.Client(s.root)
+	if err != nil {
+		return nil
+	}
+	resp, err := c.Get("http://flashpoint/logs/" + name + "?n=0")
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (s *session) output() string { return strings.Join(s.log("flashpoint"), "\n") }
+
+// wait waits for the api's next outcome, which must start with prefix.
+func (s *session) wait(prefix string) {
+	s.t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		lines := s.log("flashpoint")
+		for ; s.seen < len(lines); s.seen++ {
+			l := lines[s.seen]
+			if !strings.HasPrefix(l, "api ▸ ready in") && !strings.HasPrefix(l, "api ▸ build failed") && !strings.HasPrefix(l, "api ▸ no change") &&
+				(!strings.HasPrefix(l, "api ▸") || !strings.HasSuffix(l, "no variable changed")) {
+				continue
+			}
+			s.seen++
+			if !strings.HasPrefix(l, prefix) {
+				s.t.Fatalf("got %q, want %q", l, prefix)
+			}
+			return
+		}
+	}
+	s.t.Fatalf("timed out waiting for %q", prefix)
+}
+
+func (s *session) status() runner.StatusDoc {
+	s.t.Helper()
+	c, err := runner.Client(s.root)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	resp, err := c.Get("http://flashpoint/status")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var d runner.StatusDoc
+	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+		s.t.Fatal(err)
+	}
+	return d
+}
+
+// api is where the api listens; these daemons run no gateway.
+func (s *session) api() string { return "http://" + s.status().Component("api").Local }
 
 // testDials counts every connection the tests open to the API.
 var testDials atomic.Int64
@@ -157,44 +240,14 @@ var client = &http.Client{
 		MaxIdleConnsPerHost: 8,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			testDials.Add(1)
+			// As browsers do: *.localhost is this machine, DNS or no DNS.
+			if h, p, _ := net.SplitHostPort(addr); strings.HasSuffix(h, ".localhost") {
+				addr = net.JoinHostPort("127.0.0.1", p)
+			}
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		},
 	},
-}
-
-// ctlClient talks to the control socket by its relative path, as curl would:
-// the absolute temp path is too long for a unix socket.
-func ctlClient(t *testing.T, root string) *http.Client {
-	t.Helper()
-	t.Chdir(root)
-	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "unix", ".flashpoint/ctl")
-	}}}
-}
-
-type statusDoc struct {
-	API struct {
-		State   string `json:"state"`
-		Serving bool   `json:"serving"`
-	} `json:"api"`
-	ProbeDials int64             `json:"probeDials"`
-	Logs       map[string]string `json:"logs"`
-}
-
-func getStatus(t *testing.T, c *http.Client) statusDoc {
-	t.Helper()
-	resp, err := c.Get("http://flashpoint/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var d statusDoc
-	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
-		t.Fatal(err)
-	}
-	return d
 }
 
 func get(url string) (string, error) {
@@ -226,10 +279,11 @@ func edit(t *testing.T, root, old, new string) {
 	}
 }
 
-func portOpen(port int) bool {
+// portOpen reports whether anything answers at addr ("localhost:41000").
+func portOpen(addr string) bool {
+	_, port, _ := net.SplitHostPort(addr)
 	for _, host := range []string{"127.0.0.1", "::1"} {
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 100*time.Millisecond)
-		if err == nil {
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 100*time.Millisecond); err == nil {
 			c.Close()
 			return true
 		}
@@ -253,13 +307,9 @@ func longestOutage(times []time.Time, gap time.Duration) time.Duration {
 }
 
 func TestRestartGapIsBounded(t *testing.T) {
-	const apiPort, webPort = 8511, 5511
-	root := project(t, apiPort, webPort)
-	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
-	url := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"
-	ctl := ctlClient(t, root)
-	probeBefore := getStatus(t, ctl).ProbeDials
+	r := start(t, project(t, t.TempDir(), "gap"))
+	root, url := r.root, r.api()+"/api/hello"
+	probeBefore := r.status().ProbeDials
 	dialsBefore := testDials.Load()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -300,14 +350,14 @@ func TestRestartGapIsBounded(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	// A broken build must leave the running server answering throughout.
 	edit(t, root, `const message =`, `const message`)
-	r.wait(t, "api ▸ build failed")
+	r.wait("api ▸ build failed")
 	time.Sleep(200 * time.Millisecond)
 	if n := nfail(); n > 0 {
 		t.Fatalf("%d requests failed while a broken build ran; the old server should have kept serving", n)
 	}
 	// Fixed, with a new message: one restart.
 	edit(t, root, `const message "Hello from Go"`, `const message = "Hello from flashpoint"`)
-	r.wait(t, "api ▸ ready in")
+	r.wait("api ▸ ready in")
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 	wg.Wait()
@@ -327,7 +377,7 @@ func TestRestartGapIsBounded(t *testing.T) {
 	// was one refused dial; anything beyond that is churn.
 	const probes, restarts = 4, 1
 	td := testDials.Load() - dialsBefore
-	pd := getStatus(t, ctl).ProbeDials - probeBefore
+	pd := r.status().ProbeDials - probeBefore
 	bound := int64(probes*(restarts+1) + n + 2)
 	t.Logf("dials: test probes %d (bound %d), flashpoint probes %d (bound %d)", td, bound, pd, 10*restarts)
 	if td > bound {
@@ -339,19 +389,14 @@ func TestRestartGapIsBounded(t *testing.T) {
 }
 
 func TestIdenticalBinaryIsNotRestarted(t *testing.T) {
-	const apiPort, webPort = 8512, 5512
-	root := project(t, apiPort, webPort)
-	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
-	before, _ := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello")
+	r := start(t, project(t, t.TempDir(), "same"))
+	before, _ := get(r.api() + "/api/hello")
 	// The same bytes again, as a formatter or a branch switch writes them.
-	// (A comment edit in the main package would change the binary's build ID;
-	// in any other package it does not.)
-	p := filepath.Join(root, "main.go")
+	p := filepath.Join(r.root, "main.go")
 	b, _ := os.ReadFile(p)
 	os.WriteFile(p, b, 0o644)
-	r.wait(t, "api ▸ no change")
-	after, _ := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello")
+	r.wait("api ▸ no change")
+	after, _ := get(r.api() + "/api/hello")
 	if before == "" || before != after {
 		t.Fatalf("restarted: %q then %q", before, after)
 	}
@@ -360,49 +405,43 @@ func TestIdenticalBinaryIsNotRestarted(t *testing.T) {
 func TestStopLeavesNothingBehind(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		t.Run(sig.String(), func(t *testing.T) {
-			const apiPort, webPort = 8513, 5513
-			root := project(t, apiPort, webPort)
-			r := start(t, root)
-			r.wait(t, "api ▸ ready in")
-			deadline := time.Now().Add(10 * time.Second)
-			for !portOpen(webPort) && time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
+			r := start(t, project(t, t.TempDir(), "gone"))
+			api, web := r.status().Component("api").Local, r.status().Component("web").Local
+			if !portOpen(api) || !portOpen(web) {
+				t.Fatal("ready, but not listening")
 			}
-			r.cmd.Process.Signal(sig)
+			r.daemon.Process.Signal(sig)
 			<-r.done
-			if sig == syscall.SIGTERM {
-				if code := r.cmd.ProcessState.ExitCode(); code != 0 {
-					t.Fatalf("exit code %d after SIGTERM", code)
-				}
+			if code := r.daemon.ProcessState.ExitCode(); sig == syscall.SIGTERM && code != 0 {
+				t.Fatalf("exit code %d after SIGTERM", code)
 			}
 			// After SIGKILL only the shims' pipe watch can clean up.
-			deadline = time.Now().Add(5 * time.Second)
-			for (portOpen(apiPort) || portOpen(webPort)) && time.Now().Before(deadline) {
+			for deadline := time.Now().Add(5 * time.Second); (portOpen(api) || portOpen(web)) && time.Now().Before(deadline); {
 				time.Sleep(50 * time.Millisecond)
 			}
-			if portOpen(apiPort) || portOpen(webPort) {
+			if portOpen(api) || portOpen(web) {
 				t.Fatalf("a port is still held after %v", sig)
 			}
 		})
 	}
 }
 
+// Addresses are written down in configs, so the gateway's port is not
+// moved: up says who has it, and leaves them alone.
 func TestPortInUseFailsWithoutKilling(t *testing.T) {
-	const apiPort, webPort = 8515, 5515
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	root := project(t, apiPort, webPort)
-	cmd := exec.Command(flashpointBin, "--no-tui")
-	cmd.Dir = root
-	out, _ := cmd.CombinedOutput()
-	if code := cmd.ProcessState.ExitCode(); code != exitPort {
-		t.Fatalf("exit code %d, want %d\n%s", code, exitPort, out)
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	if exec.Command("docker", "info").Run() != nil {
+		t.Skip("no Docker engine")
 	}
-	if !strings.Contains(string(out), "already in use") {
-		t.Fatalf("output %s", out)
+	s := startDaemon(t, project(t, t.TempDir(), "clash"), "--port", port)
+	code, out := s.fp("up")
+	if code != exitPort || !strings.Contains(out, "needs port "+port) || !strings.Contains(out, "(pid "+strconv.Itoa(os.Getpid())+")") {
+		t.Fatalf("exit %d, want %d naming this process: %s", code, exitPort, out)
 	}
 	if c, err := net.Dial("tcp", ln.Addr().String()); err != nil {
 		t.Fatal("the holder was disturbed")
@@ -412,264 +451,387 @@ func TestPortInUseFailsWithoutKilling(t *testing.T) {
 }
 
 func TestOfflinePageExplainsAFailedBuild(t *testing.T) {
-	const apiPort, webPort = 8516, 5516
-	root := project(t, apiPort, webPort)
+	root := project(t, t.TempDir(), "broken")
 	edit(t, root, `const message =`, `const message`)
-	r := start(t, root)
-	r.wait(t, "api ▸ build failed")
-	body, err := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello")
+	r := startDaemon(t, root)
+	code, out := r.fp("up", "--wait")
+	if code != exitError || !strings.Contains(out, "api: build failed") || !strings.Contains(out, "main.go:") {
+		t.Fatalf("up --wait on a broken build: exit %d: %s", code, out)
+	}
+	r.wait("api ▸ build failed")
+	// The page is up a moment after the log says the build failed.
+	var body string
+	var err error
 	var se *statusError
-	if !errors.As(err, &se) || se.code != http.StatusServiceUnavailable {
+	for range 100 {
+		if body, err = get(r.api() + "/api/hello"); errors.As(err, &se) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if se == nil || se.code != http.StatusServiceUnavailable {
 		t.Fatalf("err %v, want a 503", err)
 	}
-	if !strings.Contains(body, "build failed") || !strings.Contains(body, "main.go:") {
+	if !strings.Contains(body, "failed") || !strings.Contains(body, "main.go:") {
 		t.Fatalf("body %q", body)
 	}
 	edit(t, root, `const message`, `const message =`)
-	r.wait(t, "api ▸ ready in")
-	if _, err := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"); err != nil {
+	r.wait("api ▸ ready in")
+	if _, err := get(r.api() + "/api/hello"); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func reloadCmd(t *testing.T, root string, args ...string) (int, string, string) {
-	t.Helper()
-	cmd := exec.Command(flashpointBin, append([]string{"reload"}, args...)...)
-	cmd.Dir = root
-	var stdout, stderr strings.Builder
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	cmd.Run()
-	return cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()
-}
-
-func TestSignalReloadWithWatchingOff(t *testing.T) {
-	const apiPort, webPort = 8517, 5517
-	root := project(t, apiPort, webPort)
-	r := start(t, root, "--watch=false")
-	r.wait(t, "api ▸ ready in")
-	url := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"
-
-	edit(t, root, `"Hello from Go"`, `"Hello by signal"`)
-	time.Sleep(600 * time.Millisecond)
-	if strings.Contains(r.output(), "changed") {
-		t.Fatal("rebuilt on a file change with watching off")
-	}
-	pid, err := os.ReadFile(filepath.Join(root, ".flashpoint", "pid"))
-	if err != nil || strings.TrimSpace(string(pid)) != strconv.Itoa(r.cmd.Process.Pid) {
-		t.Fatalf("pidfile %q, %v", pid, err)
-	}
-	r.cmd.Process.Signal(syscall.SIGUSR1)
-	r.wait(t, "api ▸ ready in")
-	if !strings.Contains(r.output(), "reload requested (signal)") {
-		t.Fatal("no reload reason in the log")
-	}
-	if body, _ := get(url); !strings.Contains(body, "Hello by signal") {
-		t.Fatalf("body %q", body)
-	}
-	r.cmd.Process.Signal(syscall.SIGTERM)
-	<-r.done
-	if _, err := os.Stat(filepath.Join(root, ".flashpoint", "pid")); !os.IsNotExist(err) {
-		t.Fatal("pidfile left behind")
-	}
-}
-
 func TestReloadWait(t *testing.T) {
-	const apiPort, webPort = 8518, 5518
-	root := project(t, apiPort, webPort)
-	if code, _, _ := reloadCmd(t, root, "--wait"); code != exitNotRunning {
-		t.Fatalf("exit %d with nothing running, want %d", code, exitNotRunning)
+	root := project(t, t.TempDir(), "manual")
+	// Nothing watched: only a reload rebuilds.
+	writeConfig(t, root, strings.Replace(apiConfig, "watch = [\"**/*.go\", \"go.mod\"]\n", "", 1)+webConfig())
+	r := startDaemon(t, root)
+	if code, out := r.fp("reload", "--wait"); code != exitNotRunning {
+		t.Fatalf("exit %d with nothing running, want %d: %s", code, exitNotRunning, out)
 	}
-	r := start(t, root, "--watch=false")
-	r.wait(t, "api ▸ ready in")
-
+	if code, out := r.fp("up", "--wait"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
 	edit(t, root, `"Hello from Go"`, `"Hello by cli"`)
-	code, stdout, stderr := reloadCmd(t, root, "--wait")
-	if code != 0 || !strings.HasPrefix(stdout, "ready in") {
-		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	time.Sleep(400 * time.Millisecond)
+	if strings.Contains(r.output(), "main.go changed") {
+		t.Fatal("rebuilt on a change to a file nobody watches")
 	}
-	if body, _ := get("http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"); !strings.Contains(body, "Hello by cli") {
+	web := func() string { return strings.Join(r.log("web"), "\n") }
+	before := web()
+	// Every component flashpoint rebuilds, which the web server is not.
+	code, out := r.fp("reload", "--wait")
+	if code != 0 || !strings.HasPrefix(out, "ready in") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if body, _ := get(r.api() + "/api/hello"); !strings.Contains(body, "Hello by cli") {
 		t.Fatalf("reload --wait returned before the new build served: %q", body)
 	}
 	if !strings.Contains(r.output(), "reload requested (cli)") {
 		t.Fatal("no reload reason in the log")
 	}
-
-	edit(t, root, `const message =`, `const message`)
-	code, _, stderr = reloadCmd(t, root, "--wait")
-	if code != exitError || !strings.Contains(stderr, "main.go:") || !strings.Contains(stderr, "build failed") {
-		t.Fatalf("exit %d, stderr %q", code, stderr)
+	if web() != before {
+		t.Fatal("reload restarted the web server too")
+	}
+	if code, out := r.fp("reload", "web", "--wait"); code != 0 || web() == before {
+		t.Fatalf("reload web: %d %s", code, out)
+	}
+	if code, out := r.fp("reload", "nope"); code != exitUsage || !strings.Contains(out, "the components are api, web") {
+		t.Fatalf("reload nope: %d %s", code, out)
 	}
 
-	// The same socket speaks plain HTTP.
-	d := getStatus(t, ctlClient(t, root))
-	if d.API.State != "build failed" || !d.API.Serving {
+	edit(t, root, `const message =`, `const message`)
+	if code, out = r.fp("reload", "--wait"); code != exitError || !strings.Contains(out, "main.go:") || !strings.Contains(out, "syntax error") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if d := r.status(); d.State != "build failed" || !d.Component("api").Serving {
 		t.Fatalf("status %+v", d)
+	}
+	code, out = r.fp("logs", "api", "--since-build")
+	if code != 0 || !strings.HasPrefix(out, "--- build #3 started") || !strings.Contains(out, "syntax error") || strings.Contains(out, "listening on") {
+		t.Fatalf("logs --since-build: %d %q", code, out)
 	}
 }
 
 func TestIdleOpensNoConnections(t *testing.T) {
-	const apiPort, webPort = 8519, 5519
-	root := project(t, apiPort, webPort)
-	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
-	ctl := ctlClient(t, root)
-	deadline := time.Now().Add(10 * time.Second)
-	for !portOpen(webPort) && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
+	r := start(t, project(t, t.TempDir(), "idle"))
 	time.Sleep(time.Second)
-	before := getStatus(t, ctl).ProbeDials
+	before := r.status().ProbeDials
 	time.Sleep(10 * time.Second)
-	after := getStatus(t, ctl).ProbeDials
-	t.Logf("flashpoint probe dials while idle for 10s: %d (total since start %d)", after-before, after)
-	if after != before {
+	if after := r.status().ProbeDials; after != before {
 		t.Fatalf("flashpoint opened %d connections while idle", after-before)
 	}
 }
 
-func TestLogDir(t *testing.T) {
-	const apiPort, webPort = 8510, 5510
-	root := project(t, apiPort, webPort)
-	r := start(t, root, "--log-dir", filepath.Join(root, ".flashpoint", "logs"), "--watch=false")
-	r.wait(t, "api ▸ ready in")
+// The latest build is what counts, whatever else happens.
+func TestEnvChangeKeepsAFailedBuildInSight(t *testing.T) {
+	root := project(t, t.TempDir(), "sight")
+	writeConfig(t, root, "env_files = [\".env\"]\n"+apiConfig)
+	r := start(t, root)
 	edit(t, root, `const message =`, `const message`)
-	if code, _, _ := reloadCmd(t, root, "--wait"); code != exitError {
-		t.Fatalf("reload exit %d", code)
-	}
-	logs := filepath.Join(root, ".flashpoint", "logs")
-	api, _ := os.ReadFile(filepath.Join(logs, "api.log"))
-	for _, want := range []string{"=== flashpoint session started", "--- build #1 started (start)", "--- build #1 ok in", "listening on", "--- build #2 started (cli)", "--- build #2 failed in", "syntax error"} {
-		if !strings.Contains(string(api), want) {
-			t.Errorf("api.log lacks %q:\n%s", want, api)
-		}
-	}
-	web, _ := os.ReadFile(filepath.Join(logs, "web.log"))
-	if !strings.Contains(string(web), "stub web ready") || strings.Contains(string(web), "listening on") {
-		t.Errorf("web.log:\n%s", web)
-	}
-	cmd := exec.Command(flashpointBin, "logs", "api", "--since-build")
-	cmd.Dir = root
-	out, err := cmd.Output()
-	if err != nil || !strings.HasPrefix(string(out), "--- build #2 started") || strings.Contains(string(out), "listening on") {
-		t.Fatalf("logs --since-build: %q, %v", out, err)
-	}
-	if d := getStatus(t, ctlClient(t, root)); d.Logs["api"] != filepath.Join(logs, "api.log") {
-		t.Fatalf("status logs %v", d.Logs)
+	r.wait("api ▸ build failed")
+	os.WriteFile(filepath.Join(root, ".env"), []byte("A=1\n"), 0o644)
+	r.wait("api ▸ build failed")
+	if d := r.status(); d.State != "build failed" || !strings.Contains(d.Component("api").Detail, "main.go:") {
+		t.Errorf("status %+v", d)
 	}
 }
 
-// writeConfig replaces the project's flashpoint.toml.
-func writeConfig(t *testing.T, root, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDeclaredAPIPort(t *testing.T) {
-	const apiPort, webPort = 8514, 5514
-	root := project(t, apiPort, webPort)
-	// No api.port in the file: the server listens where its own env says,
-	// and flashpoint is told with --api-port.
-	writeConfig(t, root, "[api]\nenv = { PORT = \"8514\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
-	r := start(t, root, "--api-port", "8514")
-	r.wait(t, "api ▸ ready in")
-	if body, err := get("http://127.0.0.1:8514/api/hello"); err != nil || !strings.Contains(body, "Hello") {
-		t.Fatalf("body %q, %v", body, err)
-	}
-	if !strings.Contains(r.output(), "api http://localhost:8514 · web http://localhost:5514") {
-		t.Fatal("startup line lacks the declared ports")
+func TestDeafComponentIsNotReadyAfterTheSameBuild(t *testing.T) {
+	root := project(t, t.TempDir(), "still-deaf")
+	os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { time.Sleep(time.Hour) }\n"), 0o644)
+	writeConfig(t, root, apiConfig+"ready_timeout = \"1s\"\n")
+	r := startDaemon(t, root)
+	r.fp("up", "--wait")
+	if code, out := r.fp("reload", "--wait"); code != exitError || !strings.Contains(out, "not listening on $PORT") {
+		t.Errorf("reload of a server that never listened: %d %s", code, out)
 	}
 }
 
 func TestNotListeningHint(t *testing.T) {
-	const apiPort, webPort = 8514, 5514
-	root := project(t, apiPort, webPort)
-	// The server listens on 8512, but flashpoint was told 8514.
-	writeConfig(t, root, "[api]\nport = 8514\nready_timeout = \"1s\"\nenv = { PORT = \"8512\" }\n\n[web]\nport = 5514\ncommand = \"exec "+stubWebBin+" 5514\"\n")
-	r := start(t, root)
-	deadline := time.Now().Add(20 * time.Second)
-	for !strings.Contains(r.output(), "API not listening on :8514 (check --api-port)") {
-		if time.Now().After(deadline) {
-			t.Fatal("no not-listening hint")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if d := getStatus(t, ctlClient(t, root)); d.API.State != "offline" {
-		t.Fatalf("status %+v", d)
+	root := project(t, t.TempDir(), "deaf")
+	writeConfig(t, root, "[api]\nrun = \"sleep 60\"\nready_timeout = \"1s\"\n")
+	r := startDaemon(t, root)
+	code, out := r.fp("up", "--wait")
+	if code != exitError || !strings.Contains(out, "not listening on $PORT") || !strings.Contains(out, "address = false") {
+		t.Fatalf("exit %d: %s", code, out)
 	}
 }
 
 func TestUnknownCommandStartsNothing(t *testing.T) {
-	const apiPort, webPort = 8514, 5514
-	root := project(t, apiPort, webPort)
-	cmd := exec.Command(flashpointBin, "--no-tui", "relaod")
-	cmd.Dir = root
-	out, _ := cmd.CombinedOutput()
-	if code := cmd.ProcessState.ExitCode(); code != exitUsage {
-		t.Fatalf("exit %d, want %d\n%s", code, exitUsage, out)
+	root := project(t, t.TempDir(), "typo")
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	code, out := fp(t, state, root, "relaod")
+	if code != exitUsage || !strings.Contains(out, `unknown command "relaod" (did you mean reload?)`) {
+		t.Fatalf("exit %d: %s", code, out)
 	}
-	if !strings.Contains(string(out), `unknown command "relaod" (did you mean reload?)`) {
-		t.Fatalf("output %s", out)
-	}
-	if strings.Contains(string(out), "api http://") || portOpen(webPort) || portOpen(apiPort) {
-		t.Fatal("a stack started")
+	if code, _ := fp(t, state, root, "ls"); code != exitNotRunning {
+		t.Fatal("a daemon started")
 	}
 }
 
 func TestStatusCommand(t *testing.T) {
-	const apiPort, webPort = 8514, 5514
-	root := project(t, apiPort, webPort)
-	run := func(args ...string) (int, string) {
-		cmd := exec.Command(flashpointBin, append([]string{"status"}, args...)...)
-		cmd.Dir = root
-		out, _ := cmd.CombinedOutput()
-		return cmd.ProcessState.ExitCode(), string(out)
-	}
-	if code, out := run(); code != exitNotRunning {
+	r := startDaemon(t, project(t, t.TempDir(), "asked"))
+	if code, out := r.fp("status"); code != exitNotRunning {
 		t.Fatalf("exit %d with nothing running, want %d: %s", code, exitNotRunning, out)
 	}
-	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
-	code, out := run()
-	if code != 0 || !strings.Contains(out, "api  ready") || !strings.Contains(out, "http://localhost:8514") {
+	if code, out := r.fp("up", "--wait"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	code, out := r.fp("status")
+	if code != 0 || !strings.Contains(out, "api  ready") || !strings.Contains(out, "web  ready") || !strings.Contains(out, r.api()) {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	code, out = run("--json")
-	var d statusDoc
-	if code != 0 || json.Unmarshal([]byte(out), &d) != nil || d.API.State != "ready" {
+	if code, out = r.fp("status", "--json"); code != 0 || !strings.Contains(out, `"state": "ready"`) {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 }
 
 func TestEnvFileChangeRestartsWithoutBuilding(t *testing.T) {
-	const apiPort, webPort = 8520, 5520
-	root := project(t, apiPort, webPort)
+	root := project(t, t.TempDir(), "envy")
 	edit(t, root, `"message": message,`, `"message": os.Getenv("GREETING"),`)
 	edit(t, root, `const message = "Hello from Go"`, ``)
-	writeConfig(t, root, "[api]\nport = 8520\nenv_file = [\".env\"]\nenv = { PORT = \"8520\" }\n\n[web]\nport = 5520\ncommand = \"exec "+stubWebBin+" 5520\"\n\n[watch]\ndebounce = \"50ms\"\n")
+	writeConfig(t, root, "env_files = [\".env\"]\n\n[env]\nGREETING = \"default\"\n\n"+apiConfig+webConfig())
 	envPath := filepath.Join(root, ".env")
 	os.WriteFile(envPath, []byte("GREETING=first\n"), 0o644)
 	r := start(t, root)
-	r.wait(t, "api ▸ ready in")
-	url := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/api/hello"
-	if body, _ := get(url); !strings.Contains(body, "first") {
+	if body, _ := get(r.api() + "/api/hello"); !strings.Contains(body, "first") {
 		t.Fatalf("body %q", body)
 	}
-
 	os.WriteFile(envPath, []byte("# a comment\nGREETING=first\n"), 0o644)
-	r.wait(t, "api ▸ .env changed; no variable changed")
-
+	r.wait("api ▸ .env changed; no variable changed")
 	os.WriteFile(envPath, []byte("GREETING=second\n"), 0o644)
-	r.wait(t, "api ▸ ready in")
-	if body, _ := get(url); !strings.Contains(body, "second") {
+	r.wait("api ▸ ready in")
+	if body, _ := get(r.api() + "/api/hello"); !strings.Contains(body, "second") {
 		t.Fatalf("body %q", body)
 	}
 	out := r.output()
-	if !strings.Contains(out, ".env changed (GREETING); restarting") || !strings.Contains(out, "(restart only)") {
+	if !strings.Contains(out, "api ▸ .env changed (GREETING); restarting") || !strings.Contains(out, "(restart only)") {
 		t.Fatal("no env restart in the log")
 	}
-	if strings.Count(out, "; building") > 0 {
+	// Every component gets the env files: the web server too.
+	for i := 0; i < 100 && !strings.Contains(out, "web ▸ .env changed (GREETING)"); i++ {
+		time.Sleep(20 * time.Millisecond)
+		out = r.output()
+	}
+	if !strings.Contains(out, "web ▸ .env changed (GREETING); restarting") {
+		t.Fatal("the web server did not get the new environment")
+	}
+	if strings.Contains(out, "; building") {
 		t.Fatal("an env change rebuilt the server")
 	}
+}
+
+func TestNoConfigFails(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/x\n\ngo 1.26.0\n"), 0o644)
+	if code, out := fp(t, t.TempDir(), root, "up"); code != exitError || !strings.Contains(out, "no flashpoint.toml in") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+}
+
+// A component can be anything: here a script flashpoint restarts, a worker
+// that listens on nothing, and a build with nothing to run.
+func TestComponentsOfEveryKind(t *testing.T) {
+	root := project(t, t.TempDir(), "kinds")
+	writeConfig(t, root, `
+[api]
+run = "exec `+stubWebBin+` $PORT"
+watch = ["app/*.txt"]
+
+[worker]
+run = "echo working on $WORKTREE; exec sleep 600"
+address = false
+
+[gen]
+build = "cat app/in.txt > app/out.gen"
+watch = ["app/in.txt"]
+`)
+	os.MkdirAll(filepath.Join(root, "app"), 0o755)
+	in := filepath.Join(root, "app", "in.txt")
+	os.WriteFile(in, []byte("v1"), 0o644)
+	r := start(t, root)
+	d := r.status()
+	if d.State != "ready" || d.Component("worker").URL != "" || d.Component("gen").URL != "" || d.Component("api").URL == "" {
+		t.Fatalf("status %+v", d)
+	}
+	if got := r.log("worker"); !strings.Contains(strings.Join(got, "\n"), "working on kinds") {
+		t.Fatalf("worker's log %q", got)
+	}
+	os.WriteFile(in, []byte("v2"), 0o644)
+	r.wait("api ▸ ready in")
+	out := r.output()
+	if !strings.Contains(out, "api ▸ app/in.txt changed; restarting") || !strings.Contains(out, "(restart only)") {
+		t.Fatalf("no restart-only cycle:\n%s", out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if b, _ := os.ReadFile(filepath.Join(root, "app", "out.gen")); string(b) == "v2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gen did not run again")
+		}
+	}
+	if strings.Contains(out, "worker ▸ app/in.txt") {
+		t.Fatal("a change the worker does not watch restarted it")
+	}
+}
+
+// What a component needs may not answer the moment its container runs, so
+// one that exits while the stack starts is started again.
+func TestEarlyExitIsRetried(t *testing.T) {
+	root := project(t, t.TempDir(), "impatient")
+	// api exits before it listens, worker after it has been ready; each does
+	// so twice.
+	count := func(name string) string {
+		return "echo x >> " + name + ".starts; if [ $(wc -l < " + name + ".starts) -lt 3 ]; then "
+	}
+	writeConfig(t, root, `
+[api]
+run = "`+count("api")+`echo no database; exit 7; fi; exec `+stubWebBin+` $PORT"
+
+[worker]
+run = "`+count("worker")+`sleep 1; exit 8; fi; exec sleep 600"
+address = false
+`)
+	starts := func(name string) int {
+		b, _ := os.ReadFile(filepath.Join(root, name+".starts"))
+		return strings.Count(string(b), "x")
+	}
+	r := startDaemon(t, root)
+	if code, out := r.fp("up", "--wait"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	if log := r.output(); !strings.Contains(log, "api ▸ exited with code 7 while the stack was starting; trying again in 1s (1 of 3)") || !strings.Contains(log, "in 2s (2 of 3)") || starts("api") != 3 {
+		t.Fatalf("%d starts of api:\n%s", starts("api"), log)
+	}
+	for deadline := time.Now().Add(20 * time.Second); starts("worker") < 3 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(1500 * time.Millisecond) // it now stays up
+	if d := r.status(); d.State != "ready" || starts("worker") != 3 {
+		t.Fatalf("%d starts of worker: %+v", starts("worker"), d)
+	}
+}
+
+// One that never starts is given up on, and says so; a reload during the
+// retries does not wait for them.
+func TestEarlyExitIsGivenUpOn(t *testing.T) {
+	root := project(t, t.TempDir(), "hopeless")
+	writeConfig(t, root, "[api]\nrun = \"echo x >> starts; test -f ok || exit 7; exec "+stubWebBin+" $PORT\"\n")
+	r := startDaemon(t, root)
+	if code, out := r.fp("up", "--wait"); code != exitError || !strings.Contains(out, "api: crashed: exited with code 7, after 3 retries") {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "starts")); strings.Count(string(b), "x") != 4 {
+		t.Fatalf("starts: %q", b)
+	}
+	if code, out := r.fp("reload", "api"); code != 0 {
+		t.Fatalf("reload: %d %s", code, out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(r.status().Component("api").Detail, "retry 3 of 3") && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	os.WriteFile(filepath.Join(root, "ok"), nil, 0o644)
+	t0 := time.Now()
+	if code, out := r.fp("reload", "api", "--wait"); code != 0 {
+		t.Fatalf("reload once it can start: %d %s", code, out)
+	}
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Errorf("the reload took %v", took)
+	}
+}
+
+// A launcher no build writes says nothing of whether the build changed
+// anything.
+func TestBuildBehindALauncherRestarts(t *testing.T) {
+	root := project(t, t.TempDir(), "launched")
+	os.WriteFile(filepath.Join(root, "start.sh"), []byte("#!/bin/sh\nexec bin/api\n"), 0o755)
+	writeConfig(t, root, strings.Replace(apiConfig, `run = "bin/api"`, `run = "./start.sh"`, 1))
+	r := start(t, root)
+	edit(t, root, `"Hello from Go"`, `"Hello again"`)
+	r.wait("api ▸ ready in")
+	if body, _ := get(r.api() + "/api/hello"); !strings.Contains(body, "Hello again") {
+		t.Fatalf("the old build still answers: %q", body)
+	}
+}
+
+// down does not wait for a build to finish, and takes all of it along.
+func TestDownStopsARunningBuild(t *testing.T) {
+	root := project(t, t.TempDir(), "slow")
+	writeConfig(t, root, "[api]\nbuild = \"echo building; sleep 300; true\"\nrun = \"true\"\n")
+	r := startDaemon(t, root)
+	if code, out := r.fp("up"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); r.status().State != "building" && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	t0 := time.Now()
+	// Flags may follow the name.
+	if code, out := r.fp("down", "slow", "--purge"); code != 0 || !strings.Contains(out, "containers and volumes removed") {
+		t.Fatalf("down: %d %s", code, out)
+	}
+	if took := time.Since(t0); took > 10*time.Second {
+		t.Fatalf("down took %v", took)
+	}
+}
+
+func TestLogsFollowAComponent(t *testing.T) {
+	r := start(t, project(t, t.TempDir(), "followed"))
+	cmd := exec.Command(flashpointBin, "logs", "api", "-f")
+	cmd.Dir, cmd.Env = r.root, append(os.Environ(), "FLASHPOINT_STATE_DIR="+r.state)
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	lines := make(chan string, 100)
+	go func() {
+		for sc := bufio.NewScanner(out); sc.Scan(); {
+			lines <- sc.Text()
+		}
+	}()
+	expect := func(want string) {
+		t.Helper()
+		for timeout := time.After(20 * time.Second); ; {
+			select {
+			case l := <-lines:
+				if strings.Contains(l, want) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no %q", want)
+			}
+		}
+	}
+	expect("--- build #1 ok")
+	// Asked for by name, it restarts though nothing changed.
+	if code, out := r.fp("reload", "api", "--wait"); code != 0 || !strings.HasPrefix(out, "ready in") {
+		t.Fatalf("reload api: %d %s", code, out)
+	}
+	expect("--- build #2 started")
+	expect("listening on")
 }

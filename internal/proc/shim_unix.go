@@ -62,14 +62,30 @@ func RunShim(args []string) int {
 }
 
 func stopGroup(pgid int, sig syscall.Signal, grace time.Duration, exited <-chan error) error {
+	deadline := time.Now().Add(grace)
 	syscall.Kill(-pgid, sig)
 	select {
 	case err := <-exited:
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				// A shell that ran several commands dies of the signal at once,
+				// while the server it had started still drains.
+				waitGroup(pgid, deadline)
+			}
+		}
 		return err
 	case <-time.After(grace):
 		fmt.Fprintf(os.Stderr, "flashpoint: still running %s after %v; killing\n", grace, sig)
 		syscall.Kill(-pgid, syscall.SIGKILL)
 		return <-exited
+	}
+}
+
+// waitGroup waits until nothing runs in the group, or until deadline.
+func waitGroup(pgid int, deadline time.Time) {
+	for time.Now().Before(deadline) && syscall.Kill(-pgid, 0) == nil {
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

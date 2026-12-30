@@ -1,9 +1,9 @@
 package logfile
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,55 +100,89 @@ func TestWriteFailureWarnsOnceAndDoesNotBlock(t *testing.T) {
 }
 
 func TestSinkRoutesStripsAndMarks(t *testing.T) {
-	dir := t.TempDir()
-	paths := map[string]string{}
-	for _, s := range Streams {
-		paths[s] = filepath.Join(dir, s+".log")
-	}
-	var warns []error
-	s, err := New(Options{Paths: paths, Timestamps: true}, func(e error) { warns = append(warns, e) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Date(2026, 10, 2, 15, 4, 5, 0, time.UTC)
+	s := New([]string{"api", "web"})
 	for _, l := range []event.Line{
-		{Time: now, Source: event.API, Kind: event.Marker, Text: "--- build #1 started (start)"},
-		{Time: now, Source: event.API, Kind: event.Output, Text: "\x1b[32mlistening\x1b[0m"},
-		{Time: now, Source: event.API, Kind: event.Info, Text: "ready in 1.2s"},
-		{Time: now, Source: event.API, Kind: event.Marker, Text: "--- build #1 ok in 1.2s"},
-		{Time: now, Source: event.Web, Kind: event.Output, Text: "VITE ready"},
-		{Time: now, Source: event.API, Kind: event.Marker, Text: "--- build #2 started (main.go)"},
-		{Time: now, Source: event.API, Kind: event.Diagnostic, Text: "./main.go:1:1: oops"},
+		{Source: "api", Kind: event.Marker, Text: "--- build #1 started (start)"},
+		{Source: "api", Kind: event.Output, Text: "\x1b[32mlistening\x1b[0m"},
+		{Source: "api", Kind: event.Info, Text: "ready in 1.2s"},
+		{Source: "api", Kind: event.Marker, Text: "--- build #1 ok in 1.2s"},
+		{Source: "web", Kind: event.Output, Text: "VITE ready"},
+		{Source: event.System, Kind: event.Output, Text: "compose │ up"},
+		{Source: "api", Kind: event.Marker, Text: "--- build #2 started (main.go)"},
+		{Source: "api", Kind: event.Diagnostic, Text: "./main.go:1:1: oops"},
+		{Source: "stranger", Kind: event.Output, Text: "from nowhere"},
 	} {
 		s.Line(l)
 	}
-	tail, _ := s.Tail(API, 0, true)
-	s.Close()
+	for name, want := range map[string][]string{
+		"api": {"--- build #1 started (start)", "listening", "--- build #1 ok in 1.2s", "--- build #2 started (main.go)", "./main.go:1:1: oops"},
+		"web": {"VITE ready"},
+		"flashpoint": {"api │ --- build #1 started (start)", "api ▸ ready in 1.2s", "api │ --- build #1 ok in 1.2s", "flashpoint │ compose │ up",
+			"api │ --- build #2 started (main.go)", "api │ ./main.go:1:1: oops"},
+	} {
+		if got, _ := s.Tail(name, 0, false); !slices.Equal(got, want) {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, want)
+		}
+	}
+	if all, _ := s.Tail(All, 0, false); !slices.Contains(all, "api │ listening") || !slices.Contains(all, "web │ VITE ready") {
+		t.Errorf("all: %q", all)
+	}
+	if got, _ := s.Tail("api", 0, true); len(got) != 2 {
+		t.Errorf("since build: %q", got)
+	}
+	// A build that changed nothing leaves the lines before it to read.
+	s.Line(event.Line{Source: "api", Kind: event.Marker, Text: "--- build #3 started (cli)"})
+	s.Line(event.Line{Source: "api", Kind: event.Marker, Text: "--- build #3 ok in 1s, no change"})
+	if got, _ := s.Tail("api", 0, true); len(got) != 4 || got[0] != "--- build #2 started (main.go)" {
+		t.Errorf("since build, after one with no change: %q", got)
+	}
+	if _, ok := s.Tail("nope", 0, false); ok {
+		t.Error("found a log that is not there")
+	}
+}
 
-	api := read(t, paths[API])
-	if !strings.Contains(api, "2026-10-02T15:04:05.000Z listening\n") || strings.Contains(api, "\x1b") {
-		t.Errorf("api.log:\n%s", api)
+func TestOpenPrivateIsOwnerOnly(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	path := filepath.Join(dir, "http.jsonl")
+	l, err := OpenPrivate(path, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(api, "VITE") || strings.Contains(api, "ready in 1.2s") {
-		t.Errorf("api.log has other streams:\n%s", api)
+	l.Close()
+	for p, want := range map[string]os.FileMode{path: 0o600, dir: 0o700} {
+		if st, err := os.Stat(p); err != nil || st.Mode().Perm() != want {
+			t.Errorf("%s: %v, want %v", p, st.Mode().Perm(), want)
+		}
 	}
-	if !strings.Contains(api, "--- build #1 ok in 1.2s") || !strings.Contains(api, "./main.go:1:1: oops") {
-		t.Errorf("api.log lacks markers or errors:\n%s", api)
+	// An existing, too-open file is tightened.
+	os.Chmod(path, 0o644)
+	l, err = OpenPrivate(path, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if web := read(t, paths[Web]); !strings.HasSuffix(web, " VITE ready\n") || strings.Contains(web, "listening") {
-		t.Errorf("web.log:\n%s", web)
+	l.Close()
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Errorf("reopened: %v", st.Mode().Perm())
 	}
-	fp := read(t, paths[Flashpoint])
-	if !strings.Contains(fp, "api ▸ ready in 1.2s") || !strings.Contains(fp, "--- build #2 started") || strings.Contains(fp, "listening") {
-		t.Errorf("flashpoint.log:\n%s", fp)
+}
+
+func TestFollow(t *testing.T) {
+	s := New([]string{"api", "web"})
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "before"})
+	lines, more, stop := s.Follow("api", 0, false)
+	if !slices.Equal(lines, []string{"before"}) {
+		t.Errorf("tail %q", lines)
 	}
-	if all := read(t, paths[All]); !strings.Contains(all, "api │ listening") || !strings.Contains(all, "web │ VITE ready") {
-		t.Errorf("all.log:\n%s", all)
+	s.Line(event.Line{Source: "web", Kind: event.Output, Text: "someone else's"})
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "after"})
+	if got := <-more; got != "after" {
+		t.Errorf("got %q", got)
 	}
-	if len(tail) != 2 || !strings.HasPrefix(tail[0], "--- build #2 started") {
-		t.Errorf("since build: %q", tail)
-	}
-	if len(warns) > 0 {
-		t.Errorf("warnings: %v", errors.Join(warns...))
+	stop()
+	s.Line(event.Line{Source: "api", Kind: event.Output, Text: "too late"})
+	select {
+	case l := <-more:
+		t.Errorf("got %q after stop", l)
+	default:
 	}
 }
