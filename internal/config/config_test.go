@@ -337,3 +337,22 @@ func TestWithPort(t *testing.T) {
 		}
 	}
 }
+
+// Compose files are layered in the order written, so it must be kept.
+func TestComposeFiles(t *testing.T) {
+	root := project(t)
+	f, err := Parse([]byte("compose = [\"z.yaml\", \"deploy/a.yaml\"]\n[api]\nrun = \"x\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "z.yaml"), "")
+	write(t, filepath.Join(root, "deploy/a.yaml"), "")
+	allocate, _ := allocator()
+	p, err := Resolve(root, f, allocate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Join(root, "z.yaml"), filepath.Join(root, "deploy/a.yaml")}; !slices.Equal(p.Compose.Files, want) {
+		t.Errorf("files %q, want %q", p.Compose.Files, want)
+	}
+}

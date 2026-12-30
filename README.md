@@ -61,7 +61,7 @@ The names work on macOS and Linux with nothing to set up. Behind them is one [Tr
 `flashpoint.toml` is the whole story: flashpoint detects nothing.
 
 ```toml
-compose   = "docker-compose.yaml"           # or a list
+compose   = "docker-compose.yaml"           # or several: ["docker-compose.yaml", "deploy/dev.yaml"]
 env_files = [".env", ".env.local", ".env.worktree"]
 
 [env]                                       # for every component and the containers
@@ -127,6 +127,16 @@ Every table is a component, except `[env]`, `[test]` and `[queues]`. Its name is
 
 - **replaces the published ports** with free ones,
 - **removes `container_name`**, and renames volumes and networks whose `name` is fixed, which worktrees would otherwise share. `external: true` ones are shared on purpose and stay as they are.
+
+**Several files are layered,** as with `docker compose -f a -f b`: each adds services or changes those of the files before it.
+
+```toml
+compose = ["docker-compose.yaml", "deploy/dev.yaml"]
+```
+
+- Only the files you list are read, so name `docker-compose.override.yaml` too if you have one.
+- Relative paths inside them all start from the first file's directory, which is compose's rule.
+- A file that isn't there is an error, unlike a missing env file.
 
 A service with `network_mode: host` can't be kept apart, so flashpoint refuses it. Plain `docker compose up` still works as the file says.
 
