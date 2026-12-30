@@ -387,8 +387,15 @@ func TestRemovedWorktreeLosesItsStack(t *testing.T) {
 	if !strings.Contains(gone.Reason, "worktree was removed") {
 		t.Fatalf("gone event %+v", gone)
 	}
-	if list, _ := h.c.List(); len(list) != 0 {
-		t.Fatalf("still registered: %+v", list)
+	// It is listed as stopping until its containers have gone too.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		list, _ := h.c.List()
+		if len(list) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still registered: %+v", list)
+		}
 	}
 	if c, err := net.DialTimeout("tcp", port(in), 200*time.Millisecond); err == nil {
 		c.Close()
@@ -711,5 +718,143 @@ func TestKeptWorktreesPortsAreTheirs(t *testing.T) {
 	}
 	if p, _ := d.allocate("beta", "api.port", d.kept[0].Ports); p != 43500 {
 		t.Errorf("beta got %d", p)
+	}
+}
+
+// slowStop makes the project's server take a while to stop.
+func slowStop(t *testing.T, root string) {
+	t.Helper()
+	b, _ := os.ReadFile(filepath.Join(root, "main.go"))
+	s := strings.Replace(string(b), "<-ctx.Done(); srv", "<-ctx.Done(); time.Sleep(1500 * time.Millisecond); srv", 1)
+	s = strings.Replace(s, "srv.ListenAndServe()\n", "srv.ListenAndServe()\n\ttime.Sleep(100 * time.Millisecond)\n", 1)
+	s = strings.Replace(s, "\t\"syscall\"\n", "\t\"syscall\"\n\t\"time\"\n", 1)
+	os.WriteFile(filepath.Join(root, "main.go"), []byte(s), 0o644)
+}
+
+// An up while the same worktree is being taken down comes after that: what
+// stops the old stack must not reach the new one. Nobody else waits.
+func TestUpDuringDown(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root, other := project(t, src, "slow"), project(t, src, "other")
+	slowStop(t, root)
+	h := startDaemon(t, state)
+	if _, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "old")}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitReady("slow")
+	downed := make(chan error, 1)
+	go func() { downed <- h.c.Down("slow", false) }()
+	for {
+		if list, _ := h.c.List(); len(list) == 1 && list[0].Status.State == "stopping" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t0 := time.Now()
+	if in, err := h.c.Up(UpRequest{Root: other, Env: env(t, other, "x")}); err != nil || in.Name != "other" {
+		t.Fatalf("another worktree: %+v %v", in, err)
+	}
+	if took := time.Since(t0); took > time.Second {
+		t.Errorf("another worktree waited %v", took)
+	}
+	in, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "new")})
+	if err != nil || in.Name != "slow" {
+		t.Fatalf("up during down: %+v %v", in, err)
+	}
+	if err := <-downed; err != nil {
+		t.Fatal(err)
+	}
+	if g := greeting(t, port(h.waitReady("slow"))); g != "new" {
+		t.Fatalf("says %q", g)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if list, _ := h.c.List(); len(list) != 2 || list[1].Status.State != "ready" {
+		t.Fatalf("list %+v", list)
+	}
+}
+
+// Taken down while the daemon brings worktrees back, one stays down.
+func TestDownDuringRestore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds Go servers")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	h := startDaemon(t, state)
+	for _, n := range []string{"alpha", "beta"} {
+		root := project(t, src, n)
+		if _, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.stop()
+	h = startDaemon(t, state)
+	if err := h.c.Down("beta", false); err != nil {
+		t.Fatal(err)
+	}
+	h.waitReady("alpha")
+	if list, _ := h.c.List(); len(list) != 1 || list[0].Name != "alpha" {
+		t.Fatalf("list %+v", list)
+	}
+}
+
+// Another shell's environment restarts a stack only when asked with up, and
+// says for which variables.
+func TestAttachLeavesAStackAlone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Go server")
+	}
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root := project(t, src, "seen")
+	h := startDaemon(t, state)
+	mine := env(t, root, "hi")
+	if _, err := h.c.Up(UpRequest{Root: root, Env: mine}); err != nil {
+		t.Fatal(err)
+	}
+	pid := h.waitReady("seen").Status.Component("api").Since
+	theirs := append(slices.Clone(mine), "NODE_OPTIONS=--trace-warnings")
+	if in, err := h.c.Up(UpRequest{Root: root, Env: theirs, Attach: true, Wait: true}); err != nil || len(in.Changed) != 0 || !in.Status.Component("api").Since.Equal(pid) {
+		t.Fatalf("attach: %+v %v", in, err)
+	}
+	if in, err := h.c.Up(UpRequest{Root: root, Env: theirs}); err != nil || !slices.Equal(in.Changed, []string{"NODE_OPTIONS"}) {
+		t.Fatalf("up: %+v %v", in, err)
+	}
+	h.waitReady("seen")
+}
+
+// While compose is slow to say what one worktree's files hold, everything
+// else goes on.
+func TestSlowComposeHoldsNobodyUp(t *testing.T) {
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nsleep 1.5; exit 1\n"), 0o755)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("FLASHPOINT_CACHE_DIR", t.TempDir())
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root := project(t, src, "composed")
+	os.WriteFile(filepath.Join(root, "c.yaml"), []byte("services: {}\n"), 0o644)
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("compose = \"c.yaml\"\n[api]\nrun = \"sleep 9\"\naddress = false\n"), 0o644)
+	h := startDaemon(t, state)
+	failed := make(chan error, 1)
+	go func() { _, err := h.c.Up(UpRequest{Root: root, Env: env(t, root, "x")}); failed <- err }()
+	for t0 := time.Now(); time.Since(t0) < time.Second; time.Sleep(50 * time.Millisecond) {
+		asked := time.Now()
+		if _, err := h.c.List(); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(asked); took > 500*time.Millisecond {
+			t.Fatalf("a listing took %v", took)
+		}
+	}
+	if err := <-failed; err == nil {
+		t.Fatal("came up without compose")
 	}
 }

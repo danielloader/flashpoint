@@ -390,8 +390,10 @@ func (g *gateway) routes() obj {
 	middlewares := obj{
 		"version": obj{"headers": obj{"customRequestHeaders": obj{versionHeader: strconv.FormatInt(gen, 10)}}},
 		// Between one build of a component and the next nothing listens for a
-		// moment; try again rather than fail the request.
-		"restart": obj{"retry": obj{"attempts": 40, "initialInterval": "100ms"}},
+		// moment; try again rather than fail the request. Traefik waits up to
+		// twice the interval between two tries, so this is some 20 seconds: the
+		// default stop_timeout, and a slow start.
+		"restart": obj{"retry": obj{"attempts": 150, "initialInterval": "100ms"}},
 		// Traefik's other word for its peer (see compose).
 		"direct": obj{"headers": obj{"customRequestHeaders": obj{"X-Real-Ip": ""}}},
 	}

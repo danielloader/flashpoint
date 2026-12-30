@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -138,6 +139,13 @@ func resolveComponent(c Component, dir string, allocate func(string) (int, error
 		ReadyTimeout: or(c.ReadyTimeout.Duration, 60*time.Second),
 		StopTimeout:  or(c.StopTimeout.Duration, 10*time.Second),
 	}
+	var err error
+	if p.Watch, err = patterns("watch", p.Watch); err != nil {
+		return p, err
+	}
+	if p.Exclude, err = patterns("exclude", p.Exclude); err != nil {
+		return p, err
+	}
 	if p.Build == "" && p.Run == "" {
 		return p, errors.New("needs build or run, or both")
 	}
@@ -155,7 +163,6 @@ func resolveComponent(c Component, dir string, allocate func(string) (int, error
 	if sig == "" {
 		sig = def
 	}
-	var err error
 	if p.StopSignal, err = ParseSignal(sig); err != nil {
 		return p, err
 	}
@@ -165,6 +172,22 @@ func resolveComponent(c Component, dir string, allocate func(string) (int, error
 		}
 	}
 	return p, nil
+}
+
+// patterns checks a key's globs, and writes them as changed files are
+// named: ./src/** is src/**.
+func patterns(key string, globs []string) ([]string, error) {
+	out := make([]string, len(globs))
+	for i, g := range globs {
+		out[i] = path.Clean(g)
+		if path.IsAbs(g) || out[i] == ".." || strings.HasPrefix(out[i], "../") {
+			return nil, fmt.Errorf("%s %q is outside the project; patterns are from its root", key, g)
+		}
+		if _, err := path.Match(out[i], ""); g == "" || err != nil {
+			return nil, fmt.Errorf("%s %q is not a valid pattern", key, g)
+		}
+	}
+	return out, nil
 }
 
 // ParseSignal accepts "SIGINT", "INT" or "int".

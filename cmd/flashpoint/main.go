@@ -95,9 +95,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitUsage, errors.New(msg))
 	}
 	if !tui.Supported(os.Stdin, os.Stdout) {
-		return up([]string{"-C", *dir, "--wait"}, stdout, stderr)
+		return bring([]string{"-C", *dir, "--wait"}, true, stdout, stderr)
 	}
-	if code := up([]string{"-C", *dir}, stdout, stderr); code != exitOK {
+	if code := bring([]string{"-C", *dir}, true, stdout, stderr); code != exitOK {
 		return code
 	}
 	c, _, code := connect(stderr)

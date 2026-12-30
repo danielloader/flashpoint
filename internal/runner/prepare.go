@@ -124,7 +124,7 @@ func (s *services) model(ctx context.Context) (*composeModel, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", append(s.args(), "config", "--format", "json")...)
-	cmd.Dir, cmd.Env = s.root, s.env
+	cmd.Dir, cmd.Env = s.root, s.environ()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

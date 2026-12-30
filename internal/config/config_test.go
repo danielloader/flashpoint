@@ -283,13 +283,25 @@ func TestPasses(t *testing.T) {
 	}
 }
 
-func TestSameEnv(t *testing.T) {
-	a := []string{"PATH=/bin", "TERM=xterm-256color", "SSH_AUTH_SOCK=/a", "HOME=/h"}
-	if !SameEnv(a, []string{"HOME=/h", "PATH=/bin", "TERM=tmux", "XDG_SESSION_ID=4"}) {
-		t.Error("another terminal is another environment")
+func TestEnvDiff(t *testing.T) {
+	a := []string{"PATH=/bin", "TERM=xterm-256color", "SSH_AUTH_SOCK=/a", "HOME=/h", "TMPDIR=/t", "GOFLAGS=-v"}
+	if d := EnvDiff(a, []string{"HOME=/h", "PATH=/bin", "TERM=tmux", "XDG_SESSION_ID=4", "GOFLAGS=-v", "TMPDIR=/sandbox"}); len(d) != 0 {
+		t.Errorf("another terminal is another environment: %q", d)
 	}
-	if SameEnv(a, []string{"HOME=/h", "PATH=/opt/bin:/bin"}) {
-		t.Error("another PATH is the same environment")
+	if d := EnvDiff(a, []string{"HOME=/h", "PATH=/opt/bin:/bin", "NODE_ENV=x"}); !slices.Equal(d, []string{"GOFLAGS", "NODE_ENV", "PATH"}) {
+		t.Errorf("differs in %q", d)
+	}
+}
+
+func TestPatterns(t *testing.T) {
+	got, err := patterns("watch", []string{"./cmd/**/*.go", "./go.mod", "a//b/*.[ch]"})
+	if err != nil || !slices.Equal(got, []string{"cmd/**/*.go", "go.mod", "a/b/*.[ch]"}) {
+		t.Errorf("%q %v", got, err)
+	}
+	for _, bad := range []string{"src/[a", "../shared/**", "/etc/*", ""} {
+		if _, err := patterns("watch", []string{bad}); err == nil || !strings.Contains(err.Error(), "watch") {
+			t.Errorf("%q: %v", bad, err)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -247,5 +248,13 @@ func TestDashListAndGoneWorktrees(t *testing.T) {
 	d.Update(dashListMsg{asked: time.Now(), list: []daemon.Info{{Name: "fix-cart"}}})
 	if len(d.names) != 1 {
 		t.Errorf("still there: %q", d.names)
+	}
+}
+
+func TestDashKeepsAskingAfterAFailure(t *testing.T) {
+	d, _, _ := testDash()
+	_, cmd := d.Update(dashListMsg{err: errors.New("too many open files")})
+	if cmd == nil || len(d.names) != 3 || !strings.Contains(dashScreen(d), "too many open files") {
+		t.Fatalf("asks again: %v, %d worktrees\n%s", cmd != nil, len(d.names), dashScreen(d))
 	}
 }

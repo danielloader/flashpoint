@@ -51,7 +51,7 @@ The names work on macOS and Linux with nothing to set up. Behind them is one [Tr
 - **Listen on `127.0.0.1`.** On macOS a container can't reach `::1`, where Vite listens by default. flashpoint says so when it finds one.
 - **Postgres needs TLS** to say which host it wants: use `sslmode=require` (the certificate is Traefik's own). The page and `flashpoint status` give the whole connection string, with the login from the compose file. That is a local database's password, but anyone who can use this machine can read it there. MySQL, Redis and others can't say, so they have a `localhost` port each, which `flashpoint status` shows.
 - **Cookies** are kept per hostname, so signing in to one worktree doesn't sign you out of another.
-- **Requests wait out a restart.** While nothing listens, the gateway tries again until the new build answers. One that reaches the old build at the instant it stops can still get a 502, which is rare outside a load test.
+- **Requests wait out a restart.** While nothing listens, the gateway tries again, for about 20 seconds, until the new build answers. One that reaches the old build at the instant it stops can still get a 502, which is rare outside a load test.
 - **Git:** work counts as pushed once any remote has it. A project with no remote shows "committed" instead.
 - **Pull requests** come from `gh`, if it is installed and signed in; without it there are none. GitHub is asked at most once a minute for each worktree, or after a commit or push, and only while something shows them.
 - **`--port 0` runs without the gateway,** where Docker isn't available: everything is on its own `localhost` port, with no hostnames and no HTTP capture.
@@ -104,8 +104,8 @@ Every table is a component, except `[env]` and `[test]`. Its name is its hostnam
 | Key | |
 |---|---|
 | `build`, `run` | shell commands. `run` must stay in the foreground |
-| `watch` | globs from the project root: `*` matches within a path segment, `**` any number of them |
-| `exclude` | globs that don't count. `**/*_test.go` and `**/testdata/**` never do, nor `node_modules` and directories starting with `.` |
+| `watch` | globs from the project root: `*` matches within a path segment, `**` any number of them. Not above the root |
+| `exclude` | globs that don't count. `**/*_test.go` and `**/testdata/**` never do, nor `node_modules`, `vendor` and directories starting with `.`, unless a `watch` names one. Exclude a large directory as `assets/**`: it is then not watched at all, which saves many file descriptors on macOS |
 | `dir` | where the commands run; default the project root |
 | `env` | variables for this component |
 | `address` | `false` for one that listens on nothing |
@@ -159,16 +159,16 @@ The same worktree gets the same environment from any terminal. Later ones win:
 | `PORT` | where this component should listen |
 | `FLASHPOINT_ADDR_<NAME>` | the `localhost:<port>` of each component and service, for a program that can't find the names |
 
-Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from the others.
+Values in `flashpoint.toml` expand `$VAR`, `${VAR}` and `${VAR:-default}` from the others, those beside them included.
 
-**Changing an env file restarts** the components it matters to, without a rebuild. The log names the variables that changed, never their values. Containers read the files when they start, so a change reaches them at the next `up`.
+**Changing an env file restarts** the components it matters to, without a rebuild. The log names the variables that changed, never their values. Containers read the files when they start, so a change reaches them at the next `flashpoint up`, which starts those it matters to again.
 
 ## Commands
 
 | | |
 |---|---|
-| `flashpoint` | `up`, then the dashboard on this worktree |
-| `flashpoint up [--name n] [--wait]` | run this worktree. `--wait` exits 0 once every component is ready, and 1 with the reason if one fails |
+| `flashpoint` | `up`, then the dashboard on this worktree. A stack that runs is left as it is |
+| `flashpoint up [--name n] [--wait]` | run this worktree. `--wait` exits 0 once every component and container is ready, and 1 with the reason if one fails. If this shell's `PATH` or the like differs from the one the stack was started from, it restarts it, and says so |
 | `flashpoint down [name...] [--all] [--purge]` | stop it. `--purge` also removes its containers and volumes |
 | `flashpoint suspend [name...] [--all]` | stop it until the next `up`, which resumes it as it was ([below](#suspending-a-worktree)) |
 | `flashpoint reload [component...] [--wait]` | rebuild now. Those you name always restart; without a name, every one flashpoint rebuilds does if its build changed something. With `--wait`, a failure prints the compiler errors and exits 1 |

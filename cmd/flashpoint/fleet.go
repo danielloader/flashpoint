@@ -103,7 +103,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		// Return once it has stopped every stack, so a daemon started next
 		// does not find them still held.
-		if !daemon.WaitExit(pid, 2*time.Minute) {
+		if !daemon.WaitExit(pid, daemon.LockWait) {
 			return fail(stderr, exitTimeout, fmt.Errorf("the daemon (pid %d) is still stopping", pid))
 		}
 		fmt.Fprintln(stdout, "daemon stopped")
@@ -128,7 +128,7 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	// Several agents may start the first daemon at once. The lock is held
 	// until this process ends, so only one gets past here.
-	unlock, err := daemon.LockState(state, 2*time.Minute)
+	unlock, err := daemon.LockState(state, daemon.LockWait)
 	if err != nil {
 		return fail(stderr, exitError, err)
 	}
@@ -157,7 +157,11 @@ func daemonCmd(args []string, stdout, stderr io.Writer) int {
 
 // up registers this worktree with the daemon, starting the daemon if need
 // be, and starts its stack.
-func up(args []string, stdout, stderr io.Writer) int {
+func up(args []string, stdout, stderr io.Writer) int { return bring(args, false, stdout, stderr) }
+
+// bring is up; with attach, a stack that runs stays as it is, even if this
+// shell's environment differs from the one it was started from.
+func bring(args []string, attach bool, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("flashpoint up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("C", ".", "the project")
@@ -190,7 +194,27 @@ func up(args []string, stdout, stderr io.Writer) int {
 	warnStale(c, stderr)
 	// Only what tools need passes from this shell (PATH, Go's and Node's
 	// settings); the stack's values come from its env files and config.
-	in, err := c.Up(daemon.UpRequest{Root: root, Name: *name, Env: config.Passthrough(os.Environ())})
+	type answer struct {
+		in  daemon.Info
+		err error
+	}
+	answered := make(chan answer, 1)
+	began := time.Now()
+	go func() {
+		in, err := c.Up(daemon.UpRequest{Root: root, Name: *name, Env: config.Passthrough(os.Environ()), Attach: attach, Wait: *wait})
+		answered <- answer{in, err}
+	}()
+	var limit <-chan time.Time
+	if *wait {
+		limit = time.After(*timeout)
+	}
+	var in daemon.Info
+	select {
+	case a := <-answered:
+		in, err = a.in, a.err
+	case <-limit:
+		return fail(stderr, exitTimeout, fmt.Errorf("the containers did not start within %s; flashpoint logs flashpoint says what they wait for", *timeout))
+	}
 	var ae *daemon.APIError
 	switch {
 	case errors.As(err, &ae) && ae.Code == "port":
@@ -199,6 +223,9 @@ func up(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, exitUsage, err)
 	case err != nil:
 		return fail(stderr, exitError, err)
+	}
+	if len(in.Changed) > 0 {
+		fmt.Fprintf(stderr, "%s ▸ restarting it all: this shell's %s differ from what it ran with\n", in.Name, strings.Join(in.Changed, ", "))
 	}
 	fmt.Fprintf(stdout, "%s ▸ %s\n", in.Name, orElse(in.URL, "up"))
 	for _, c := range in.Status.Components {
@@ -209,12 +236,12 @@ func up(args []string, stdout, stderr io.Writer) int {
 	if !*wait {
 		return exitOK
 	}
-	for deadline := time.Now().Add(*timeout); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := began.Add(*timeout); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		in, err := c.Get(in.Name)
 		if err != nil {
 			return fail(stderr, exitError, err)
 		}
-		if in.Status.State == "ready" {
+		if in.Status.State == "ready" && !slices.ContainsFunc(in.Status.Services, func(s event.Service) bool { return s.State != "ready" }) {
 			fmt.Fprintf(stdout, "%s ▸ ready\n", in.Name)
 			return exitOK
 		}
@@ -616,7 +643,7 @@ func testCmd(args []string, stdout, stderr io.Writer) int {
 		k, v, _ := strings.Cut(kv, "=")
 		vars[k] = v
 	}
-	env = append(env, runner.ExpandEnv(extra, func(k string) string { return vars[k] })...)
+	env = append(env, runner.ExpandEnv(extra, nil, func(k string) string { return vars[k] })...)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

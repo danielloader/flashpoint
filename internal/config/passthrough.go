@@ -3,6 +3,7 @@ package config
 import (
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/danielloader/flashpoint/internal/secret"
@@ -27,7 +28,7 @@ var (
 	goNames = regexp.MustCompile(`^GO(PATH|ROOT|BIN|ENV|FLAGS|WORK|OS|ARCH|(AMD|ARM|MIPS|PPC|RISCV)[0-9A-Z]*|386|WASM|PROXY|PRIVATE|NOPROXY|NOSUMDB|SUMDB|INSECURE|VCS|AUTH|MODCACHE|CACHE|CACHEPROG|TMPDIR|TOOLCHAIN|TOOLDIR|TELEMETRY|EXPERIMENT|DEBUG|FIPS140|MAXPROCS|MEMLIMIT|GC|TRACEBACK|RACE|COVERDIR|111MODULE)$`)
 	// session variables say which terminal or login this is, not what the
 	// stack should be.
-	session = regexp.MustCompile(`^(TERM|COLORTERM|SSH_AUTH_SOCK|XDG_(SESSION|SEAT|VTNR|CURRENT_DESKTOP|MENU).*)$`)
+	session = regexp.MustCompile(`^(TERM|COLORTERM|SHELL|TMPDIR|TMP|TEMP|SSH_AUTH_SOCK|XDG_(SESSION|SEAT|VTNR|RUNTIME|CURRENT_DESKTOP|MENU).*)$`)
 )
 
 // Passes reports whether the shell variable name reaches a stack.
@@ -62,9 +63,10 @@ func Passthrough(env []string) []string {
 	return out
 }
 
-// SameEnv reports whether two environments would make the same stack:
-// whatever their order, and whichever terminal each is from.
-func SameEnv(a, b []string) bool {
+// EnvDiff names the variables that would make another stack of one in
+// environment b than of one in a: whatever their order, and whichever
+// terminal each is from.
+func EnvDiff(a, b []string) []string {
 	set := func(env []string) map[string]string {
 		m := map[string]string{}
 		for _, kv := range env {
@@ -74,5 +76,15 @@ func SameEnv(a, b []string) bool {
 		}
 		return m
 	}
-	return maps.Equal(set(a), set(b))
+	ma, mb := set(a), set(b)
+	var out []string
+	for k, v := range mb {
+		if old, ok := ma[k]; !ok || old != v {
+			out = append(out, k)
+		}
+		delete(ma, k)
+	}
+	out = append(out, slices.Collect(maps.Keys(ma))...)
+	slices.Sort(out)
+	return out
 }

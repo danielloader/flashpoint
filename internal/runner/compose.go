@@ -28,8 +28,12 @@ type services struct {
 	plan    *config.ComposePlan // nil for no stack
 	project string
 	root    string
-	env     []string
 	log     *logger
+	// readEnv reads the environment afresh, env files included; nil for one
+	// that does not change.
+	readEnv func() ([]string, error)
+	envMu   sync.Mutex
+	env     []string // what compose last had
 	// attach, when set, is called once the stack is up, or at once without
 	// one, and waits until the gateway has the worktree's routes.
 	attach func(context.Context) error
@@ -40,6 +44,49 @@ type services struct {
 	failed time.Time // when Up last failed, with err
 	err    error
 	built  atomic.Int64 // when the last build started, in Unix nanoseconds
+}
+
+func (s *services) environ() []string {
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+	return s.env
+}
+
+// refreshEnv reads the environment again and names the variables that
+// changed. While an env file does not parse, the environment stays.
+func (s *services) refreshEnv() []string {
+	if s.readEnv == nil {
+		return nil
+	}
+	env, err := s.readEnv()
+	if err != nil {
+		s.log.errorf(event.System, "%v; the containers keep the previous environment", err)
+		return nil
+	}
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+	changed := envDiff(s.env, env)
+	s.env = env
+	return changed
+}
+
+// Revive is Up for a stack that ran: it starts what has stopped, and gives
+// the containers what has changed in the env files since they started.
+func (s *services) Revive(ctx context.Context) error {
+	if s.plan == nil {
+		return s.Up(ctx, time.Now())
+	}
+	// Docker's word, and at once: what it has just announced may still be on
+	// its way to watch. The answer is not older than what was done either.
+	s.refresh(ctx)
+	defer s.refresh(ctx)
+	s.mu.Lock()
+	if changed := s.refreshEnv(); len(changed) > 0 && s.up {
+		s.log.infof(event.System, "environment changed (%s); updating the containers", strings.Join(changed, ", "))
+		s.up = false
+	}
+	s.mu.Unlock()
+	return s.Up(ctx, time.Now())
 }
 
 // Project is a worktree's compose project. It is never what compose itself
@@ -109,7 +156,7 @@ func (s *services) output(ctx context.Context, args []string, w io.Writer) error
 	}
 	defer os.RemoveAll(dir)
 	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Dir, cmd.Env = dir, withoutCompose(s.env)
+	cmd.Dir, cmd.Env = dir, withoutCompose(s.environ())
 	cmd.Stdout, cmd.Stderr = w, w
 	return cmd.Run()
 }
@@ -161,6 +208,7 @@ func (s *services) running() bool {
 }
 
 func (s *services) start(ctx context.Context) error {
+	s.refreshEnv()
 	if s.plan != nil {
 		s.log.infof(event.System, "compose: starting project %s", s.project)
 		t0 := time.Now()
@@ -252,9 +300,6 @@ func (s *services) Purge() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.up = false
-	if s.plan == nil {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	s.log.infof(event.System, "compose: removing project %s and its volumes", s.project)
@@ -285,7 +330,7 @@ func (s *services) run(ctx context.Context, args []string, byName bool) error {
 		err = s.output(ctx, args, pw)
 	} else {
 		cmd := exec.CommandContext(ctx, "docker", args...)
-		cmd.Dir, cmd.Env = s.root, s.env
+		cmd.Dir, cmd.Env = s.root, s.environ()
 		cmd.Stdout, cmd.Stderr = pw, pw
 		err = cmd.Run()
 	}
@@ -313,7 +358,7 @@ func (s *services) watch(ctx context.Context) {
 	}
 	for ctx.Err() == nil {
 		// Under the shim, as a component is, so it never outlives us.
-		p, err := proc.Start(proc.Spec{Path: "docker", Args: args, Dir: s.root, Env: withoutCompose(s.env),
+		p, err := proc.Start(proc.Spec{Path: "docker", Args: args, Dir: s.root, Env: withoutCompose(s.environ()),
 			StopSignal: syscall.SIGTERM, Grace: time.Second, Line: func(string) { nudge() }})
 		if err != nil {
 			return // no docker; Up has said so

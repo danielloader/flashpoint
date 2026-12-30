@@ -44,6 +44,7 @@ type (
 		asked time.Time
 		list  []daemon.Info
 		tests daemon.TestQueue
+		err   error
 	}
 	dashClosedMsg struct{}
 	dashFlashMsg  string
@@ -171,7 +172,7 @@ func (d *dashModel) list() tea.Cmd {
 		asked := time.Now()
 		l, err := d.client.ListUsage()
 		if err != nil {
-			return dashFlashMsg(err.Error())
+			return dashListMsg{err: err}
 		}
 		q, _ := d.client.Tests()
 		return dashListMsg{asked: asked, list: l, tests: q}
@@ -197,6 +198,11 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dashListTick:
 		return d, d.list()
 	case dashListMsg:
+		again := tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashListTick{} })
+		if msg.err != nil {
+			d.flash = msg.err.Error()
+			return d, again
+		}
 		listed := map[string]bool{}
 		for _, in := range msg.list {
 			listed[in.Name] = true
@@ -212,7 +218,7 @@ func (d *dashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		d.tests = msg.tests
-		return d, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return dashListTick{} })
+		return d, again
 	case dashEventsMsg:
 		d.apply(msg)
 		if d.recheck {

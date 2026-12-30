@@ -15,9 +15,11 @@ import (
 
 // Options configure a Watcher.
 type Options struct {
-	Root     string
-	Include  []string // globs relative to Root whose changes count
-	Exclude  []string // globs never to count, even when Include matches
+	Root    string
+	Include []string // globs relative to Root whose changes count
+	Exclude []string // globs never to count, even when Include matches
+	// Skip reports a directory, relative to Root, that nobody wants watched.
+	Skip     func(dir string) bool
 	Debounce time.Duration
 	OnError  func(error)
 }
@@ -84,7 +86,7 @@ func (w *Watcher) addTree(start, pattern string) {
 		if p != start && skipDir(d.Name()) {
 			return filepath.SkipDir
 		}
-		if m := rel(w.opts.Root, p); p != w.opts.Root && w.excluded(m+"/") {
+		if p != w.opts.Root && w.skips(rel(w.opts.Root, p)) {
 			return filepath.SkipDir
 		}
 		w.add(p)
@@ -117,6 +119,9 @@ func (w *Watcher) created(dir string) {
 		return
 	}
 	r := rel(w.opts.Root, dir)
+	if w.skips(r) {
+		return
+	}
 	for _, pattern := range w.opts.Include {
 		b := base(pattern)
 		switch {
@@ -135,7 +140,7 @@ func (w *Watcher) inside(dir string) {
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
-		case d.IsDir() && skipDir(d.Name()):
+		case d.IsDir() && (skipDir(d.Name()) || w.skips(rel(w.opts.Root, p))):
 			return filepath.SkipDir
 		case !d.IsDir() && Relevant(w.opts, p):
 			w.events <- rel(w.opts.Root, p)
@@ -144,8 +149,9 @@ func (w *Watcher) inside(dir string) {
 	})
 }
 
+// skipDir reports a name that no pattern looks into, unless it says so.
 func skipDir(name string) bool {
-	return name == "node_modules" || strings.HasPrefix(name, ".")
+	return name == "node_modules" || name == "vendor" || strings.HasPrefix(name, ".")
 }
 
 func rel(root, p string) string {
@@ -156,17 +162,15 @@ func rel(root, p string) string {
 	return filepath.ToSlash(r)
 }
 
-// excluded reports whether an Exclude pattern matches name; a name ending in
-// "/" is a directory, excluded when a "dir/**" pattern covers it.
-func (w *Watcher) excluded(name string) bool {
-	for _, p := range w.opts.Exclude {
-		if strings.HasSuffix(name, "/") {
-			if strings.HasSuffix(p, "/**") && Match(strings.TrimSuffix(p, "/**"), strings.TrimSuffix(name, "/")) {
-				return true
-			}
-			continue
-		}
-		if Match(p, name) {
+// skips reports whether nothing in dir, relative to the root, can matter.
+func (w *Watcher) skips(dir string) bool {
+	return Excludes(w.opts.Exclude, dir) || w.opts.Skip != nil && w.opts.Skip(dir)
+}
+
+// Excludes reports whether a "dir/**" pattern covers all of dir.
+func Excludes(patterns []string, dir string) bool {
+	for _, p := range patterns {
+		if d, ok := strings.CutSuffix(p, "/**"); ok && (Match(d, dir) || Match(p, dir)) {
 			return true
 		}
 	}

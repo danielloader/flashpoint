@@ -36,7 +36,7 @@ dark.addEventListener("change", theme)
 </div>
 <small class="text-body-secondary text-break">{{.Root}}</small>
 </div>
-{{if $.Token}}{{if eq .Status.State "suspended"}}<button class="btn btn-sm btn-primary" data-do="resume" data-name="{{.Name}}" aria-label="Resume {{.Name}}">Resume</button>{{else if not .Problem}}<button class="btn btn-sm btn-outline-secondary text-body" data-do="suspend" data-name="{{.Name}}" aria-label="Suspend {{.Name}}" title="Stop its processes and containers; its data is kept">Suspend</button>{{end}}{{end}}
+{{if $.Token}}{{if eq .Status.State "suspended"}}<button class="btn btn-sm btn-primary" data-do="resume" data-name="{{.Name}}" aria-label="Resume {{.Name}}">Resume</button>{{else if .Status.Components}}<button class="btn btn-sm btn-outline-secondary text-body" data-do="suspend" data-name="{{.Name}}" aria-label="Suspend {{.Name}}" title="Stop its processes and containers; its data is kept">Suspend</button>{{end}}{{end}}
 </div>
 {{if eq .Status.State "suspended"}}<div class="card-body"><span class="text-nowrap">{{template "dot" "secondary"}}suspended</span> <small class="text-body-secondary">{{if $.Token}}Resume, or {{end}}<code>flashpoint up</code> in it, starts it again with its data</small></div>{{end}}
 {{if .Problem}}<div class="card-body text-danger-emphasis bg-danger-subtle">Registered, but not running: {{.Problem}}</div>{{end}}
@@ -61,10 +61,14 @@ dark.addEventListener("change", theme)
 let busy = 0
 async function refresh() {
   try {
-    const page = new DOMParser().parseFromString(await (await fetch(location.href)).text(), "text/html")
+    const r = await fetch(location.href)
+    const main = new DOMParser().parseFromString(await r.text(), "text/html").querySelector("main[data-token]")
     if (busy) return
+    // Not flashpoint's page: what was missing here has come up, or for a
+    // moment there is no daemon.
+    if (!main) return r.ok ? location.reload() : undefined
     const at = document.activeElement?.dataset?.name
-    document.querySelector("main").replaceWith(page.querySelector("main"))
+    document.querySelector("main").replaceWith(main)
     if (at) document.querySelector('button[data-name="' + at + '"]')?.focus()
   } catch {}
 }

@@ -83,13 +83,21 @@ func Ensure(stateDir, exe string) (*Client, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	go cmd.Wait()
-	deadline := time.Now().Add(5 * time.Second)
+	ended := make(chan struct{})
+	go func() { cmd.Wait(); close(ended) }()
+	// It first waits for a daemon that is still stopping its stacks. If it
+	// ends itself, another may have been quicker.
+	deadline := time.Now().Add(LockWait + 5*time.Second)
 	for time.Now().Before(deadline) {
 		if c, err := Connect(stateDir); err == nil {
 			return c, nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ended:
+			ended = nil
+			deadline = time.Now().Add(time.Second)
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	return nil, fmt.Errorf("the daemon did not start; see %s", filepath.Join(stateDir, "daemon.log"))
 }
@@ -242,6 +250,9 @@ func (c *Client) events(ctx context.Context, q url.Values, follow bool) (<-chan 
 }
 
 func pidPath(stateDir string) string { return filepath.Join(stateDir, "daemon.pid") }
+
+// LockWait is how long a new daemon waits for the one before it to stop.
+const LockWait = 2 * time.Minute
 
 // LockState makes this process the only daemon for stateDir until it ends or
 // calls unlock. If a daemon already answers it fails; if one holds the lock

@@ -84,11 +84,14 @@ func (q *queue) push(t trigger) {
 	}
 }
 
-// pending reports whether something waits to be taken.
-func (q *queue) pending() bool {
+// peek is what take would return, left where it is.
+func (q *queue) peek() (trigger, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.t != nil
+	if q.t == nil {
+		return trigger{}, false
+	}
+	return *q.t, true
 }
 
 func (q *queue) take() (trigger, bool) {
@@ -195,7 +198,7 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 			}
 			a.serving.Store(false)
 			a.set(func(s *event.Component) { s.Pid = 0 })
-			if q.pending() {
+			if a.pending() {
 				continue // it is about to be started again anyway
 			}
 			// One that listens, or has no port, before it connects to what it
@@ -204,7 +207,7 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 				a.restart(ctx, time.Now(), 0)
 				continue
 			}
-			if ctx.Err() != nil || q.pending() {
+			if ctx.Err() != nil || a.pending() {
 				continue
 			}
 			code := p.ExitCode()
@@ -229,6 +232,13 @@ func (a *component) loop(ctx context.Context, q *queue, rescan func()) {
 // out of --since-build.
 func (a *component) covers(t trigger) bool {
 	return len(t.files) > 0 && len(t.reasons) == 0 && !t.force && t.saved.Before(a.read)
+}
+
+// pending reports whether something waits that will start it again, which a
+// save that the last build covers does not.
+func (a *component) pending() bool {
+	t, ok := a.queue.peek()
+	return ok && !a.covers(t)
 }
 
 func (a *component) cycle(ctx context.Context, t trigger) Result {
@@ -453,7 +463,7 @@ func (a *component) retry(ctx context.Context) bool {
 		s.State, s.Serving, s.Detail = event.Starting, false, fmt.Sprintf("%s; retry %d of %d", why, a.retries, maxRetries)
 	})
 	for deadline := time.Now().Add(wait); time.Now().Before(deadline); {
-		if a.queue.pending() {
+		if a.pending() {
 			return false // a change, or a reload: that starts it
 		}
 		select {

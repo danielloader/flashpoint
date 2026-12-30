@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -52,7 +53,7 @@ func TestComposeLifecycle(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(`services:
   svc:
     image: busybox:1.37
-    command: ["sh", "-c", "mkdir -p /www && echo hello-from-svc > /www/index.html && exec httpd -f -p 80 -h /www"]
+    command: ["sh", "-c", "mkdir -p /www && echo hello-from-svc ${WHO:-nobody} > /www/index.html && exec httpd -f -p 80 -h /www"]
     ports: ["127.0.0.1:8080:80"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost/"]
@@ -63,7 +64,7 @@ func TestComposeLifecycle(t *testing.T) {
     image: busybox:1.37
     command: ["true"]
 `), 0o644)
-	writeConfig(t, root, "compose = \"compose.yaml\"\n\n"+apiConfig+webConfig())
+	writeConfig(t, root, "compose = \"compose.yaml\"\nenv_files = [\".env.local\"]\n\n"+apiConfig+webConfig())
 
 	url := ""
 	up := func() {
@@ -124,9 +125,49 @@ func TestComposeLifecycle(t *testing.T) {
 	}
 	up()
 
-	// --purge removes them, and from a suspended worktree.
+	// up --wait has started what stopped behind flashpoint's back, and given
+	// the containers what changed in the env files.
+	exec.Command("docker", "stop", "-t", "0", stack+"-svc-1").Run()
+	up()
+	os.WriteFile(filepath.Join(root, ".env.local"), []byte("WHO=somebody\n"), 0o644)
+	up()
+	if body, err := get(url); err != nil || !strings.Contains(body, "somebody") {
+		t.Fatalf("svc after an env file changed: %q %v", body, err)
+	}
+
+	// A daemon that is killed leaves the containers. The next stops them,
+	// even if it cannot bring the worktree back.
+	conf, _ := os.ReadFile(filepath.Join(root, "flashpoint.toml"))
+	syscall.Kill(daemon.Pid(state), syscall.SIGKILL)
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[api]\nrnu = 1\n"), 0o644)
+	other := project(t, src, "other")
+	for i := 0; ; i++ { // starts the daemon
+		if code, out := fp(t, state, other, "up"); code == 0 {
+			break
+		} else if i > 5 {
+			t.Fatalf("up: %d %s", code, out)
+		}
+	}
+	if code, out := fp(t, state, src, "suspend", name); code != 0 {
+		t.Fatalf("suspend of one that does not run: %d %s", code, out)
+	}
+	if got := containers(t, stack); sorted(got) != "migrate exited, svc exited" {
+		t.Fatalf("after the daemon was killed, and suspend: %q", got)
+	}
+	if code, out := fp(t, state, src, "down", "other"); code != 0 {
+		t.Fatalf("down: %d %s", code, out)
+	}
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), conf, 0o644)
+	up()
+
+	// --purge removes them, from a suspended worktree, and when the config no
+	// longer names them.
 	if code, out := fp(t, state, root, "suspend", "--all"); code != 0 {
 		t.Fatalf("suspend --all: %d %s", code, out)
+	}
+	writeConfig(t, root, apiConfig)
+	if code, out := fp(t, state, root, "up", "--wait"); code != 0 {
+		t.Fatalf("up without compose: %d %s", code, out)
 	}
 	if code, out := fp(t, state, root, "down", "--purge"); code != 0 || !strings.Contains(out, "containers and volumes removed") {
 		t.Fatalf("down --purge: %d %s", code, out)

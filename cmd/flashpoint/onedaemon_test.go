@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/danielloader/flashpoint/internal/daemon"
 )
 
 // Several agents may start the first daemon at once: one must win, and the
@@ -61,5 +63,21 @@ func TestOnlyOneDaemonStarts(t *testing.T) {
 			c.Process.Signal(syscall.SIGTERM)
 		}
 		wg.Wait()
+	}
+}
+
+// An up while the last daemon still stops its stacks waits for it.
+func TestUpWaitsForTheLastDaemonToStop(t *testing.T) {
+	state, _ := filepath.EvalSymlinks(t.TempDir())
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	root := project(t, src, "next")
+	t.Cleanup(func() { fp(t, state, src, "daemon", "stop") })
+	unlock, err := daemon.LockState(state, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(7*time.Second, unlock)
+	if code, out := fp(t, state, root, "up"); code != 0 {
+		t.Fatalf("up: %d %s", code, out)
 	}
 }

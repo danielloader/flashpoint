@@ -42,7 +42,7 @@ type Options struct {
 	// flashpoint rebuilds.
 	Reload <-chan []string
 	// Revive starts any containers that have stopped.
-	Revive <-chan struct{}
+	Revive <-chan chan<- error
 	// OnStart is called once the ports are free and the control socket is
 	// open, so a caller can tell a worktree that started from one that
 	// failed to (Run returns early with the error).
@@ -109,6 +109,10 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 
 	svc := newServices(plan, opts.Name, env.stack(), log)
 	svc.attach = opts.Attach
+	svc.readEnv = func() ([]string, error) {
+		e, err := readLayers(plan, opts)
+		return e.stack(), err
+	}
 	var dials dialCounter
 	comps := map[string]*component{}
 	queues := map[string]*queue{}
@@ -176,8 +180,8 @@ func Run(ctx context.Context, plan *config.Plan, sink event.Sink, opts Options) 
 				return
 			case names := <-opts.Reload:
 				reload(plan, queues, names, "dashboard", true, nil)
-			case <-opts.Revive:
-				go svc.Up(ctx, time.Now())
+			case done := <-opts.Revive:
+				go func() { done <- svc.Revive(ctx) }()
 			case r := <-ctlr.requests:
 				// Asked for by name, it restarts even if nothing changed.
 				reload(plan, queues, r.names, "cli", len(r.names) > 0, r.done)
@@ -237,6 +241,18 @@ func watchFiles(plan *config.Plan, log *logger) (*watch.Watcher, error) {
 		Exclude:  append([]string{".flashpoint/**"}, config.DefaultExclude...),
 		Debounce: debounce,
 		OnError:  func(err error) { log.errorf(event.System, "watch: %v", err) },
+		// Each directory watched costs descriptors, on macOS one for each of
+		// its files, so not those that every component excludes.
+		Skip: func(dir string) bool {
+			for _, c := range plan.Components {
+				if len(c.Watch) > 0 && !watch.Excludes(c.Exclude, dir) {
+					return false
+				}
+			}
+			return !slices.ContainsFunc(plan.EnvFiles, func(f string) bool {
+				return strings.HasPrefix(filepath.ToSlash(rel(plan.Root, f)), dir+"/")
+			})
+		},
 	}
 	for _, c := range plan.Components {
 		opts.Include = append(opts.Include, c.Watch...)
@@ -331,7 +347,7 @@ func readLayers(plan *config.Plan, opts Options) (layers, error) {
 	if e.files, err = envFiles(plan); err != nil {
 		return e, err
 	}
-	e.shared = expandEnv(plan.Env, lookup(e.shell, e.files, e.vars))
+	e.shared = expandAmong(plan.Env, envMap(join(e.files, e.vars)), lookup(e.shell))
 	return e, nil
 }
 
@@ -345,7 +361,7 @@ func (e layers) component(c config.ComponentPlan) []string {
 	if c.Port > 0 {
 		vars = append(vars, "PORT="+strconv.Itoa(c.Port))
 	}
-	own := expandEnv(c.Env, lookup(e.shell, e.shared, e.files, vars))
+	own := expandAmong(c.Env, envMap(join(e.files, vars)), lookup(e.shell, e.shared))
 	out := join(e.shell, e.shared, own, e.files, vars)
 	if !c.Rebuilt() {
 		// A dev server's stdout is a pipe; keep its colours.
@@ -408,22 +424,23 @@ func flashpointVars(plan *config.Plan, opts Options) []string {
 	return vars
 }
 
-// Purge removes the worktree's compose containers and volumes. Call it once
-// Run has returned.
-func Purge(plan *config.Plan, sink event.Sink, opts Options) error {
-	e, err := readLayers(plan, opts)
-	if err != nil {
-		// Purging needs no values; the files' error stays theirs.
-		e.files = nil
-	}
-	return newServices(plan, opts.Name, e.stack(), &logger{sink: sink}).Purge()
+// PurgeProject removes the worktree's compose containers and volumes. What
+// compose made for it is known by its name, whatever its config says now.
+func PurgeProject(worktree string, env []string, sink event.Sink) error {
+	return byName(worktree, env, sink).Purge()
 }
 
-// PurgeProject is Purge for a worktree whose config is gone: what compose
-// made for it is known by its name.
-func PurgeProject(worktree string, env []string, sink event.Sink) error {
-	s := &services{plan: &config.ComposePlan{}, project: Project(worktree), env: config.Passthrough(env), log: &logger{sink: sink}}
-	return s.Purge()
+// StopProject stops containers that compose may still run for a worktree
+// that has no stack here.
+func StopProject(worktree string, env []string, sink event.Sink) error {
+	s := byName(worktree, env, sink)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return s.run(ctx, []string{"compose", "-p", s.project, "stop"}, true)
+}
+
+func byName(worktree string, env []string, sink event.Sink) *services {
+	return &services{plan: &config.ComposePlan{}, project: Project(worktree), env: config.Passthrough(env), log: &logger{sink: sink}}
 }
 
 // multi sends events to several sinks.
@@ -469,25 +486,51 @@ func envDiff(a, b []string) []string {
 	return out
 }
 
-// ExpandEnv is expandEnv for callers outside the runner.
-func ExpandEnv(kvs []string, getenv func(string) string) []string { return expandEnv(kvs, getenv) }
+// ExpandEnv expands the variables in each KEY=value: from over first, then
+// from the entries themselves, then from under.
+func ExpandEnv(kvs []string, over map[string]string, under func(string) string) []string {
+	return expandAmong(kvs, over, under)
+}
 
-// expandEnv expands $VAR, ${VAR} and ${VAR:-default} in each KEY=value.
-func expandEnv(kvs []string, getenv func(string) string) []string {
+// expandAmong is ExpandEnv. An entry that refers to itself, as PATH may,
+// means the one under it.
+func expandAmong(kvs []string, over map[string]string, under func(string) string) []string {
+	raw := envMap(kvs)
+	busy := map[string]bool{}
+	var value func(name string) string
+	value = func(name string) string {
+		if v, ok := over[name]; ok {
+			return v
+		}
+		v, ok := raw[name]
+		if !ok || busy[name] {
+			return under(name)
+		}
+		busy[name] = true
+		defer delete(busy, name)
+		return expand(v, value)
+	}
 	out := make([]string, len(kvs))
 	for i, kv := range kvs {
 		k, v, _ := strings.Cut(kv, "=")
-		out[i] = k + "=" + os.Expand(v, func(name string) string {
-			if n, def, ok := strings.Cut(name, ":-"); ok {
-				if val := getenv(n); val != "" {
-					return val
-				}
-				return def
-			}
-			return getenv(name)
-		})
+		busy[k] = true
+		out[i] = k + "=" + expand(v, value)
+		delete(busy, k)
 	}
 	return out
+}
+
+// expand expands $VAR, ${VAR} and ${VAR:-default}.
+func expand(s string, getenv func(string) string) string {
+	return os.Expand(s, func(name string) string {
+		if n, def, ok := strings.Cut(name, ":-"); ok {
+			if val := getenv(n); val != "" {
+				return val
+			}
+			return def
+		}
+		return getenv(name)
+	})
 }
 
 // stateDir is a per-worktree directory for build output, outside the

@@ -212,3 +212,28 @@ func TestWatchedDirectoryComesBack(t *testing.T) {
 	write(t, filepath.Join(src, "a.py"), "3")
 	next("a save after it")
 }
+
+func TestExcludedDirectoriesAreNotWatched(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	for _, f := range []string{"main.go", "vendor/x/x.go", "assets/a/b/c.txt", "lib/lib.go"} {
+		write(t, filepath.Join(root, f), "x")
+	}
+	w, dirs, err := New(Options{Root: root, Include: []string{"**/*.go"}, Debounce: 30 * time.Millisecond,
+		Skip: func(dir string) bool { return Excludes([]string{"assets/**"}, dir) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if dirs != 2 {
+		t.Errorf("watching %d directories, want the root and lib", dirs)
+	}
+	// Named, vendor is watched after all.
+	v, dirs, err := New(Options{Root: root, Include: []string{"vendor/x/**"}, Debounce: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if dirs != 3 {
+		t.Errorf("watching %d directories, want the root, vendor and vendor/x", dirs)
+	}
+}

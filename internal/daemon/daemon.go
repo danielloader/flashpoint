@@ -139,9 +139,11 @@ type Daemon struct {
 type keptWorktree struct {
 	UpRequest
 	why string // it is not running; empty for a suspended one
-	// stopped closes once a suspended worktree's stack has stopped; nil if
-	// it was not running.
+	// stopped closes once nothing of its stack runs, for one that is being
+	// suspended or taken down; else nil. leaving is the latter: it is here so
+	// that nothing takes its name, or comes up in its place, before then.
 	stopped chan struct{}
+	leaving bool
 }
 
 // Suspended is why a worktree's events end when it is suspended.
@@ -156,9 +158,12 @@ type worktree struct {
 	rec     *capture.Recorder // nil without a gateway
 	lockDir string            // git's directory for the worktree, while flashpoint locks it
 	reload  chan []string
-	revive  chan struct{}
-	cancel  context.CancelFunc
-	done    chan struct{}
+	revive  chan chan<- error // starts containers that have stopped; answers if asked to
+	// registered closes once the worktree is in wts, and its routes served.
+	registered chan struct{}
+	containers bool // compose made some for it, by this config or an earlier one
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 // UpRequest is POST /worktrees.
@@ -177,6 +182,14 @@ type UpRequest struct {
 	// after a daemon restart, until it is brought up. The registry's alone:
 	// an up always runs the stack.
 	Suspended bool `json:"suspended,omitempty"`
+	// Containers is whether compose ever made any for it, also when its
+	// config no longer names a compose file.
+	Containers bool `json:"containers,omitempty"`
+
+	// Attach leaves a stack that runs as it is, whatever Env says; and Wait
+	// has the answer wait for containers that had stopped. Not kept.
+	Attach bool `json:"attach,omitempty"`
+	Wait   bool `json:"wait,omitempty"`
 }
 
 // Info describes one registered worktree.
@@ -193,6 +206,9 @@ type Info struct {
 	Pull *pull.Request `json:"pull,omitempty"`
 	// Problem is why a registered worktree's stack does not run.
 	Problem string `json:"problem,omitempty"`
+	// Changed names the variables that differed from those its stack ran
+	// with, for which an up has restarted it.
+	Changed []string `json:"changed,omitempty"`
 	// Usage is what each component and container uses, by name, when asked
 	// for.
 	Usage map[string]Usage `json:"usage,omitempty"`
@@ -257,6 +273,8 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	d.closing = true
 	d.mu.Unlock()
 	<-d.ready // one being brought back is now either up, or never will be
+	d.upping.Lock()
+	d.upping.Unlock() //nolint:staticcheck // likewise; the next find it closing
 	d.mu.Lock()
 	wts := make([]*worktree, 0, len(d.wts))
 	for _, w := range d.wts {
@@ -296,6 +314,9 @@ func (d *Daemon) restore(ctx context.Context) {
 		if real, err := filepath.EvalSymlinks(r.Root); err == nil {
 			recs[i].Root = real
 		}
+		if f, err := config.Load(r.Root); err != nil || len(f.Compose) > 0 {
+			recs[i].Containers = true
+		}
 		k := keptWorktree{UpRequest: recs[i]}
 		if !r.Suspended {
 			k.why = "it is being brought back"
@@ -315,6 +336,8 @@ func (d *Daemon) restore(ctx context.Context) {
 			continue
 		}
 		if r.Suspended {
+			// The daemon may have been killed while it stopped.
+			d.stopContainers(r)
 			continue
 		}
 		if _, err := d.up(r); err != nil {
@@ -345,7 +368,7 @@ func (d *Daemon) missing(name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, k := range d.kept {
-		if k.Name == name && k.Suspended {
+		if k.Name == name && k.Suspended && !k.leaving {
 			return fmt.Errorf("%s is suspended; flashpoint up resumes it", name)
 		}
 	}
@@ -404,11 +427,11 @@ func (d *Daemon) save() {
 
 // record is what brings the worktree back as it is.
 func (w *worktree) record() UpRequest {
-	return UpRequest{Root: w.Root, Name: w.Name, Env: w.Env, Ports: w.plan.PortKeys(), Lock: w.lockDir}
+	return UpRequest{Root: w.Root, Name: w.Name, Env: w.Env, Ports: w.plan.PortKeys(), Lock: w.lockDir, Containers: w.containers}
 }
 
 // UpError is a failure to bring a worktree up; Code is "config", "name",
-// "port" or "gateway".
+// "port", "gateway" or "containers".
 type UpError struct {
 	Code string
 	Err  error
@@ -480,18 +503,67 @@ func (d *Daemon) gatewayUp(ctx context.Context) {
 // up is Up once the daemon is ready. One runs at a time: a worktree being
 // restarted must not be started twice.
 func (d *Daemon) up(r UpRequest) (Info, error) {
+	attach, wait := r.Attach, r.Wait
+	r.Attach, r.Wait = false, false
+	if real, err := filepath.EvalSymlinks(r.Root); err == nil {
+		r.Root = real
+	}
+	// One that is being stopped comes up after that. The others need not
+	// wait for it.
 	d.upping.Lock()
-	defer d.upping.Unlock()
-	in, changed, err := d.register(r)
+	for ch := d.stoppingAt(r.Root); ch != nil; ch = d.stoppingAt(r.Root) {
+		d.upping.Unlock()
+		<-ch
+		d.upping.Lock()
+	}
+	in, runs, changed, err := d.register(r, attach)
+	d.upping.Unlock()
 	if changed {
 		d.save()
 	}
-	return in, err
+	if runs == nil {
+		return in, err
+	}
+	// It ran already; its containers may have stopped since.
+	done := make(chan error, 1)
+	select {
+	case runs.revive <- done:
+	case <-runs.done:
+		return in, nil
+	}
+	if wait {
+		select {
+		case err := <-done:
+			if err != nil {
+				return in, &UpError{"containers", err}
+			}
+		case <-runs.done:
+		}
+	}
+	return in, nil
 }
 
-// register does what up does but write the registry, which it says is
-// needed.
-func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
+// stoppingAt is closed once the stack at root has stopped; nil if none is
+// being stopped.
+func (d *Daemon) stoppingAt(root string) <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, k := range d.kept {
+		if k.Root != root || k.stopped == nil {
+			continue
+		}
+		select {
+		case <-k.stopped:
+		default:
+			return k.stopped
+		}
+	}
+	return nil
+}
+
+// register does what up does but write the registry, which changed says is
+// needed, and see to the containers of runs, a stack that is left as it is.
+func (d *Daemon) register(r UpRequest, attach bool) (in Info, runs *worktree, changed bool, err error) {
 	// Every address goes through the gateway: a stack without it would
 	// come up with nothing able to find anything.
 	d.gwMu.Lock()
@@ -500,57 +572,52 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 	if err != nil {
 		var pe *runner.PortError
 		if errors.As(err, &pe) {
-			return Info{}, changed, &UpError{"port", err}
+			return Info{}, nil, changed, &UpError{"port", err}
 		}
-		return Info{}, changed, &UpError{"gateway", fmt.Errorf("the gateway that gives every worktree its addresses did not start: %w\n  (flashpoint daemon --port 0 runs without one, on localhost ports only)", err)}
+		return Info{}, nil, changed, &UpError{"gateway", fmt.Errorf("the gateway that gives every worktree its addresses did not start: %w\n  (flashpoint daemon --port 0 runs without one, on localhost ports only)", err)}
 	}
 	// Only what passes to a stack is kept, so the registry holds no
 	// secret from an agent's shell (older clients sent everything).
 	r.Env = config.Passthrough(r.Env)
 	r.Suspended = false
-	if real, err := filepath.EvalSymlinks(r.Root); err == nil {
-		r.Root = real
-	}
 	root, err := config.FindRoot(r.Root)
 	if err != nil {
-		return Info{}, changed, &UpError{"config", err}
+		return Info{}, nil, changed, &UpError{"config", err}
 	}
 	if root != filepath.Clean(r.Root) {
-		return Info{}, changed, &UpError{"config", fmt.Errorf("%s has no %s of its own", r.Root, config.FileName)}
+		return Info{}, nil, changed, &UpError{"config", fmt.Errorf("%s has no %s of its own", r.Root, config.FileName)}
 	}
 	if r.Name != "" && nameFor(r.Name) != r.Name {
-		return Info{}, changed, &UpError{"name", fmt.Errorf("name %q must be lower-case letters, digits and dashes", r.Name)}
+		return Info{}, nil, changed, &UpError{"name", fmt.Errorf("name %q must be lower-case letters, digits and dashes", r.Name)}
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closing {
-		return Info{}, changed, &UpError{"gateway", errors.New("the daemon is stopping")}
+		return Info{}, nil, changed, &UpError{"gateway", errors.New("the daemon is stopping")}
 	}
 	if r.Name != "" {
 		if by := d.taken(r.Name, root); by != "" {
-			return Info{}, changed, &UpError{"name", fmt.Errorf("the name %s is taken by %s; pass another with --name", r.Name, by)}
+			return Info{}, nil, changed, &UpError{"name", fmt.Errorf("the name %s is taken by %s; pass another with --name", r.Name, by)}
 		}
 	}
 	var registered bool
+	var differs []string
 	for _, w := range d.wts {
 		if w.Root != root {
 			continue
 		}
-		if config.SameEnv(w.Env, r.Env) && (r.Name == "" || r.Name == w.Name) {
-			select {
-			case w.revive <- struct{}{}: // if its containers have stopped
-			default:
-			}
-			return d.describe(w), changed, nil
+		differs = config.EnvDiff(w.Env, r.Env)
+		if (attach || len(differs) == 0) && (r.Name == "" || r.Name == w.Name) {
+			return d.describe(w), w, changed, nil
 		}
 		if r.Name != "" && r.Name != w.Name {
-			return Info{}, changed, renamed(w.Name)
+			return Info{}, nil, changed, renamed(w.Name)
 		}
 		// Another environment: restart it, on the same ports. Not for a
 		// config that cannot replace what runs, though.
 		if err := check(root); err != nil {
-			return Info{}, changed, &UpError{"config", err}
+			return Info{}, nil, changed, &UpError{"config", err}
 		}
 		old := w.record()
 		if r.Ports == nil {
@@ -566,7 +633,7 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 		d.stop(w, "")
 		d.mu.Lock()
 		if d.closing {
-			return Info{}, changed, &UpError{"gateway", errors.New("the daemon is stopping")}
+			return Info{}, nil, changed, &UpError{"gateway", errors.New("the daemon is stopping")}
 		}
 		break
 	}
@@ -574,13 +641,13 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 	for _, k := range d.kept {
 		if k.Root == root {
 			if r.Name != "" && r.Name != k.Name {
-				return Info{}, changed, renamed(k.Name)
+				return Info{}, nil, changed, renamed(k.Name)
 			}
 			registered, r.Name = true, k.Name
 			if r.Ports == nil {
 				r.Ports = k.Ports
 			}
-			r.Lock = k.Lock
+			r.Lock, r.Containers = k.Lock, k.Containers
 		}
 	}
 	if r.Name == "" {
@@ -590,7 +657,11 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 			r.Name = base + "-" + strconv.Itoa(i)
 		}
 	}
+	// Compose is asked what its files say, which can take a while: nothing
+	// else waits for that. As upping is held, no other worktree comes or goes.
+	d.mu.Unlock()
 	w, err := d.start(r.Name, root, r.Env, r.Ports)
+	d.mu.Lock()
 	if err != nil {
 		d.releasePorts(r.Name)
 		if registered {
@@ -598,14 +669,17 @@ func (d *Daemon) register(r UpRequest) (in Info, changed bool, err error) {
 			d.keep(r, err)
 			changed = true
 		}
-		return Info{}, changed, err
+		return Info{}, nil, changed, err
 	}
+	w.containers = r.Containers || w.plan.Compose != nil
 	d.wts[r.Name] = w
+	close(w.registered)
 	d.kept = slices.DeleteFunc(d.kept, func(k keptWorktree) bool { return k.Root == root })
 	d.lock(w)
 	d.logf("up %s (%s)", r.Name, root)
-	changed = true
-	return d.describe(w), changed, nil
+	in, changed = d.describe(w), true
+	in.Changed = differs
+	return in, nil, changed, nil
 }
 
 // renamed refuses another name for a registered worktree, whose containers
@@ -630,7 +704,11 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	if err != nil {
 		return nil, &UpError{"config", err}
 	}
-	allocate := func(key string) (int, error) { return d.allocate(name, key, prefer) }
+	allocate := func(key string) (int, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.allocate(name, key, prefer)
+	}
 	plan, err := config.Resolve(root, f, allocate)
 	if err != nil {
 		return nil, &UpError{"config", err}
@@ -641,7 +719,7 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &worktree{Name: name, Root: root, Env: env, plan: plan, reload: make(chan []string, 4), revive: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
+	w := &worktree{Name: name, Root: root, Env: env, plan: plan, reload: make(chan []string, 4), revive: make(chan chan<- error, 4), registered: make(chan struct{}), cancel: cancel, done: make(chan struct{})}
 	started := make(chan struct{})
 	errc := make(chan error, 1)
 	opts.Reload, opts.Revive, opts.BuildGate = w.reload, w.revive, d.gate
@@ -661,10 +739,11 @@ func (d *Daemon) start(name, root string, env []string, prefer map[string]int) (
 			}
 		}
 		opts.Attach = func(ctx context.Context) error {
-			// Up holds mu until the worktree is registered, and only then
-			// are its routes served.
-			d.mu.Lock()
-			d.mu.Unlock() //nolint:staticcheck // waiting, not guarding
+			select {
+			case <-w.registered:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			return d.settle(ctx)
 		}
 	}
@@ -809,87 +888,119 @@ func (d *Daemon) stop(w *worktree, reason string) {
 
 // Down stops the named worktree's stack and unregisters it. With purge, its
 // compose containers and volumes go too.
-func (d *Daemon) Down(name string, purge bool) error { return d.down(name, purge, "") }
+func (d *Daemon) Down(name string, purge bool) error {
+	<-d.ready // or it would be brought back
+	return d.down(name, purge, "")
+}
 
 func (d *Daemon) down(name string, purge bool, reason string) error {
-	d.mu.Lock()
-	w := d.wts[name]
-	delete(d.wts, name)
-	var rec UpRequest
-	var kept keptWorktree
-	if w != nil {
-		rec = w.record()
-	} else if i := slices.IndexFunc(d.kept, func(k keptWorktree) bool { return k.Name == name }); i >= 0 {
-		kept = d.kept[i]
-		rec = kept.UpRequest
-		d.kept = slices.Delete(d.kept, i, i+1)
-	} else {
-		d.mu.Unlock()
-		return fmt.Errorf("no worktree named %s", name)
+	gone := fmt.Errorf("no worktree named %s", name)
+	w, was, k, ok := d.leave(name, func(k *keptWorktree) { k.leaving = true })
+	if !ok {
+		return gone
 	}
-	d.mu.Unlock()
+	if was.leaving {
+		was.wait()
+		return gone
+	}
 	if w != nil {
 		d.stop(w, reason)
 	} else {
-		kept.wait()
+		was.wait()
+		if !purge {
+			d.stopContainers(k.UpRequest)
+		}
 		d.hub.remove(name, reason)
 	}
-	d.unlock(name, rec.Lock)
+	d.unlock(name, k.Lock)
 	d.logf("down %s", name)
 	var err error
 	if purge {
-		if w != nil {
-			err = runner.Purge(w.plan, logSink{d}, runner.Options{Name: name, Env: w.Env, Gateway: d.gateway()})
-		} else if err = runner.PurgeProject(name, rec.Env, logSink{d}); errors.Is(err, exec.ErrNotFound) {
-			err = nil // no docker, so no containers
-		}
-		if err == nil {
+		switch err = runner.PurgeProject(name, k.Env, logSink{d}); {
+		case err == nil:
 			d.logf("purged %s", name)
-		} else {
-			// Its data is still there; down --purge can be tried again.
-			rec.Lock, rec.Suspended = "", false
-			d.mu.Lock()
-			d.keep(rec, fmt.Errorf("its containers and volumes could not be removed: %w", err))
-			d.mu.Unlock()
+		case errors.Is(err, exec.ErrNotFound), !k.Containers:
+			// Without docker, or a compose file, there were none to remove.
+			d.logf("%s: %v", name, err)
+			err = nil
 		}
 	}
+	d.mu.Lock()
+	d.kept = slices.DeleteFunc(d.kept, func(o keptWorktree) bool { return o.stopped == k.stopped })
+	if err != nil {
+		// Its data is still there; down --purge can be tried again.
+		rec := k.UpRequest
+		rec.Lock, rec.Suspended = "", false
+		d.keep(rec, fmt.Errorf("its containers and volumes could not be removed: %w", err))
+	}
+	d.mu.Unlock()
+	close(k.stopped)
 	d.save()
 	return err
 }
+
+// leave takes the named worktree out of those that run, or that do not, and
+// keeps it as set says until the caller, having stopped it, closes
+// k.stopped. was is what it was kept as before, if it did not run. Nothing
+// changes for one that is being taken down already.
+func (d *Daemon) leave(name string, set func(*keptWorktree)) (w *worktree, was, k keptWorktree, ok bool) {
+	d.upping.Lock() // not while it is coming up
+	defer d.upping.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	k.stopped = make(chan struct{})
+	if w = d.wts[name]; w != nil {
+		k.UpRequest = w.record()
+		set(&k)
+		delete(d.wts, name)
+		d.kept = append(d.kept, k)
+		return w, was, k, true
+	}
+	i := slices.IndexFunc(d.kept, func(k keptWorktree) bool { return k.Name == name })
+	if i < 0 {
+		return nil, was, k, false
+	}
+	if was = d.kept[i]; !was.leaving {
+		k.UpRequest = was.UpRequest
+		set(&k)
+		d.kept[i] = k
+	}
+	return nil, was, k, true
+}
+
+// stopContainers stops what compose may still run for a worktree whose
+// stack this daemon does not: one that was killed leaves its containers.
+func (d *Daemon) stopContainers(r UpRequest) {
+	if !r.Containers {
+		return
+	}
+	if err := runner.StopProject(r.Name, r.Env, logSink{d}); err != nil {
+		d.logf("%s: %v", r.Name, err)
+	}
+}
+
+// logSink writes a runner's lines to the daemon's log.
+type logSink struct{ d *Daemon }
+
+func (s logSink) Line(l event.Line)   { s.d.logf("%s", l.Text) }
+func (s logSink) Status(event.Status) {}
 
 // Suspend stops the named worktree's stack but keeps it registered: its
 // name, ports, data and git lock stay, and Up or Resume starts it again as
 // it was. It returns once the stack has stopped.
 func (d *Daemon) Suspend(name string) error {
 	<-d.ready
-	d.upping.Lock() // an up of it waits, as its ports are still in use
-	defer d.upping.Unlock()
-	d.mu.Lock()
-	if d.closing {
-		d.mu.Unlock()
-		return errors.New("the daemon is stopping")
+	w, was, k, ok := d.leave(name, func(k *keptWorktree) { k.Suspended = true })
+	if !ok || was.leaving {
+		return fmt.Errorf("no worktree named %s", name)
 	}
-	w := d.wts[name]
-	if w == nil {
-		// One that could not be started is not tried again either.
-		i := slices.IndexFunc(d.kept, func(k keptWorktree) bool { return k.Name == name })
-		if i >= 0 {
-			d.kept[i].Suspended, d.kept[i].why = true, ""
-		}
-		d.mu.Unlock()
-		if i < 0 {
-			return d.missing(name)
-		}
-		d.save()
-		return nil
-	}
-	k := keptWorktree{UpRequest: w.record(), stopped: make(chan struct{})}
-	k.Suspended = true
-	delete(d.wts, name)
-	d.kept = append(d.kept, k)
-	d.mu.Unlock()
 	d.save()
-	d.stop(w, Suspended)
+	if w != nil {
+		d.stop(w, Suspended)
+	} else if was.wait(); !was.Suspended {
+		// One that could not be started is not tried again either.
+		d.stopContainers(k.UpRequest)
+	}
 	close(k.stopped)
 	d.logf("suspended %s", name)
 	return nil
@@ -899,7 +1010,7 @@ func (d *Daemon) Suspend(name string) error {
 func (d *Daemon) Resume(name string) (Info, error) {
 	d.mu.Lock()
 	i := slices.IndexFunc(d.kept, func(k keptWorktree) bool { return k.Name == name })
-	if i < 0 {
+	if i < 0 || d.kept[i].leaving {
 		d.mu.Unlock()
 		return d.Info(name) // it runs, or there is none
 	}
@@ -907,12 +1018,6 @@ func (d *Daemon) Resume(name string) (Info, error) {
 	d.mu.Unlock()
 	return d.Up(r)
 }
-
-// logSink writes a runner's lines to the daemon's log.
-type logSink struct{ d *Daemon }
-
-func (s logSink) Line(l event.Line)   { s.d.logf("%s", l.Text) }
-func (s logSink) Status(event.Status) {}
 
 // Info describes the named worktree.
 func (d *Daemon) Info(name string) (Info, error) {
@@ -945,7 +1050,10 @@ func (d *Daemon) List() []Info {
 	}
 	for _, k := range d.kept {
 		in := Info{Name: k.Name, Root: k.Root, Status: runner.StatusDoc{State: "not running"}, Problem: k.why}
-		if k.Suspended {
+		switch {
+		case k.leaving:
+			in.Status.State, in.Problem = "stopping", ""
+		case k.Suspended:
 			in.Status.State = "suspended"
 		}
 		out = append(out, in)
@@ -995,7 +1103,7 @@ func (d *Daemon) handler(stop func()) http.Handler {
 		switch {
 		case errors.As(err, &ue) && (ue.Code == "port" || ue.Code == "name"):
 			fail(w, http.StatusConflict, ue.Code, err)
-		case errors.As(err, &ue) && ue.Code == "gateway":
+		case errors.As(err, &ue) && (ue.Code == "gateway" || ue.Code == "containers"):
 			fail(w, http.StatusServiceUnavailable, ue.Code, err)
 		case errors.As(err, &ue):
 			fail(w, http.StatusUnprocessableEntity, "config", err)
@@ -1148,7 +1256,9 @@ func (d *Daemon) watchGone(ctx context.Context) {
 			roots[name] = w.Root
 		}
 		for _, k := range d.kept {
-			roots[k.Name] = k.Root
+			if !k.leaving {
+				roots[k.Name] = k.Root
+			}
 		}
 		d.mu.Unlock()
 		for name := range missed {
