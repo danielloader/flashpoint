@@ -46,6 +46,7 @@ func TestMain(m *testing.M) {
 	// fight a real daemon for its port.
 	os.Setenv("FLASHPOINT_PORT", "0")
 	os.Unsetenv(slotsHeld) // these may run under flashpoint test themselves
+	os.Unsetenv(inTest)
 	// One that does has its own, never the one of a real daemon here.
 	os.Setenv("FLASHPOINT_GATEWAY_PROJECT", "fp-e2e-"+strconv.Itoa(os.Getpid()))
 	// Nor do they take the ports of its worktrees. Parts of these tests can

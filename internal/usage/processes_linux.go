@@ -8,15 +8,30 @@ import (
 	"time"
 )
 
+// booted is when the machine started, in seconds since 1970. It moves when
+// the clock is set, and testcontainers goes by what it is now.
+func booted() int64 {
+	b, _ := os.ReadFile("/proc/stat")
+	for l := range strings.Lines(string(b)) {
+		if t, ok := strings.CutPrefix(l, "btime "); ok {
+			n, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+			return n
+		}
+	}
+	return 0
+}
+
 func processes() []process {
 	dirs, _ := filepath.Glob("/proc/[0-9]*")
 	var out []process
+	boot := booted()
 	for _, d := range dirs {
 		pid, _ := strconv.Atoi(filepath.Base(d))
 		if f := stat(pid); f != nil {
 			parent, _ := strconv.Atoi(f[1])
 			group, _ := strconv.Atoi(f[2])
-			out = append(out, process{pid, parent, group})
+			ticks, _ := strconv.ParseInt(f[19], 10, 64) // since boot, 100 a second
+			out = append(out, process{pid, parent, group, boot*1000 + ticks*10})
 		}
 	}
 	return out
@@ -30,7 +45,7 @@ func stat(pid int) []string {
 		return nil
 	}
 	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
-	if len(f) < 15 {
+	if len(f) < 20 {
 		return nil
 	}
 	return f

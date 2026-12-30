@@ -4,6 +4,8 @@ package usage
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -30,6 +32,9 @@ type Target struct {
 	SpentDisk uint64
 	// Busy is whether many processes come and go.
 	Busy bool
+	// Tests has the containers count that its processes start with
+	// testcontainers.
+	Tests bool
 }
 
 // Sample is one measurement.
@@ -47,9 +52,20 @@ type reading struct {
 	mem uint64
 	// disk is bytes read and written, by the same.
 	disk map[string]uint64
+	// born is when each container was made.
+	born map[string]time.Time
 }
 
 type key struct{ worktree, name string }
+
+// readings are those of one moment. Of the unsure, something could not be
+// read that may have used much, so that nothing can be said of them now.
+type readings struct {
+	of     map[key]reading
+	unsure map[key]bool
+}
+
+func newReadings() readings { return readings{map[key]reading{}, map[key]bool{}} }
 
 // Sampler measures targets while it is watched.
 type Sampler struct {
@@ -109,20 +125,32 @@ func (s *Sampler) Series(worktree, name string) []Sample {
 
 func (s *Sampler) sample() {
 	targets := s.targets()
-	now := map[key]reading{}
+	now := newReadings()
 	s.procs.read(targets, now)
 	ctx, cancel := context.WithTimeout(context.Background(), Every)
 	defer cancel()
-	s.docker.read(ctx, targets, now)
+	engine := s.docker.read(ctx, targets, s.procs.sessions, now)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k, r := range now {
-		if was, ok := s.last[k]; ok && r.at.After(was.at) {
+	for k, was := range s.last {
+		if !engine && len(was.born) > 0 {
+			now.unsure[k] = true
+		}
+	}
+	for k := range now.unsure {
+		// The next reading is compared with the last good one, if that is
+		// not long ago.
+		if was, ok := s.last[k]; ok && time.Since(was.at) < 3*Every {
+			now.of[k] = was
+		}
+	}
+	for k, r := range now.of {
+		if was, ok := s.last[k]; ok && !now.unsure[k] && r.at.After(was.at) {
 			s.series[k] = append(s.series[k], rate(was, r))
 		}
 	}
-	s.last = now
+	s.last = now.of
 	for k, l := range s.series {
 		for len(l) > 0 && time.Since(l[0].At) > Window {
 			l = l[1:]
@@ -134,15 +162,21 @@ func (s *Sampler) sample() {
 }
 
 // rate is the use from one reading to the next. What is new since then has
-// used all of its own in between.
+// used all of its own in between; what is only new to us, nobody knows.
 func rate(was, now reading) Sample {
+	isNew := func(id string) bool {
+		born, known := now.born[id]
+		return !known || !born.Before(was.at)
+	}
 	var cpu time.Duration
 	for id, t := range now.cpu {
-		cpu += max(0, t-was.cpu[id])
+		if before, seen := was.cpu[id]; seen || isNew(id) {
+			cpu += max(0, t-before)
+		}
 	}
 	var disk uint64
 	for id, n := range now.disk {
-		if before := was.disk[id]; n > before {
+		if before, seen := was.disk[id]; n > before && (seen || isNew(id)) {
 			disk += n - before
 		}
 	}
@@ -150,8 +184,18 @@ func rate(was, now reading) Sample {
 	return Sample{At: now.at, CPU: 100 * cpu.Seconds() / secs, Mem: now.mem, Disk: float64(disk) / secs}
 }
 
-// process is one process and where it belongs.
-type process struct{ pid, parent, group int }
+// process is one process, where it belongs, and when it started, in
+// milliseconds since 1970.
+type process struct {
+	pid, parent, group int
+	started            int64
+}
+
+// session is what testcontainers for Go labels the containers with that the
+// children of a process start: go test's, say, for the packages it runs.
+func (p process) session() string {
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "testcontainers-go:%d:%d", p.pid, p.started)))
+}
 
 // under is the processes that descend from pid, which is not itself one of
 // them, and any other in the same group as one of its children: npm's

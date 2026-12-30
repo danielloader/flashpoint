@@ -21,28 +21,46 @@ type processReader struct {
 	// (forgetsDisk), seen is the last word of each, and disk the sum.
 	seen map[key]map[int]uint64
 	disk map[key]uint64
+	// sessions is whose containers those of a testcontainers session are.
+	// Those of a run inside another run's are both's.
+	sessions map[string][]key
 }
 
-func (r *processReader) read(targets []Target, now map[key]reading) {
+func (r *processReader) read(targets []Target, now readings) {
 	if !slices.ContainsFunc(targets, func(t Target) bool { return len(t.Pids) > 0 }) {
 		return
 	}
 	all := processes()
+	byPid := make(map[int]process, len(all))
+	for _, p := range all {
+		byPid[p.pid] = p
+	}
+	r.forget(targets)
 	for _, t := range targets {
 		if t.Project != "" || len(t.Pids) == 0 && t.Spent == 0 {
 			continue
 		}
 		cpu, disk, mem := t.Spent, t.SpentDisk, uint64(0)
+		k := key{t.Worktree, t.Name}
 		pids := map[int]uint64{}
-		there := t.Spent > 0
 		for _, shim := range t.Pids {
 			// The shim itself has what those that have ended used.
-			if c, ok := used(shim); ok {
-				there = true
-				cpu += c.cpu + c.reaped
-				disk += c.disk
+			c, ok := used(shim)
+			if !ok {
+				// It has just ended, and is not in Spent yet.
+				now.unsure[k] = true
+				break
 			}
-			for _, pid := range under(shim, all) {
+			cpu += c.cpu + c.reaped
+			disk += c.disk
+			tree := under(shim, all)
+			if t.Tests {
+				// The shim too: its child may be the tests themselves.
+				for _, pid := range append(tree, shim) {
+					r.owns(byPid[pid].session(), k)
+				}
+			}
+			for _, pid := range tree {
 				if c, ok := used(pid); ok {
 					cpu += c.cpu + c.reaped
 					mem += c.mem
@@ -51,14 +69,34 @@ func (r *processReader) read(targets []Target, now map[key]reading) {
 				}
 			}
 		}
-		if !there {
+		if now.unsure[k] {
 			continue
 		}
-		k := key{t.Worktree, t.Name}
 		if forgetsDisk {
 			disk = r.add(k, pids)
 		}
-		now[k] = reading{at: time.Now(), cpu: map[string]time.Duration{"": cpu}, mem: mem, disk: map[string]uint64{"": disk}}
+		now.of[k] = reading{at: time.Now(), cpu: map[string]time.Duration{"": cpu}, mem: mem, disk: map[string]uint64{"": disk}}
+	}
+}
+
+// forget drops the sessions of runs that are over.
+func (r *processReader) forget(targets []Target) {
+	if r.sessions == nil {
+		r.sessions = map[string][]key{}
+	}
+	for id, keys := range r.sessions {
+		keys = slices.DeleteFunc(keys, func(k key) bool {
+			return !slices.ContainsFunc(targets, func(t Target) bool { return t.Tests && k == key{t.Worktree, t.Name} })
+		})
+		if r.sessions[id] = keys; len(keys) == 0 {
+			delete(r.sessions, id)
+		}
+	}
+}
+
+func (r *processReader) owns(session string, k key) {
+	if !slices.Contains(r.sessions[session], k) {
+		r.sessions[session] = append(r.sessions[session], k)
 	}
 }
 
@@ -81,6 +119,6 @@ func (r *processReader) add(k key, pids map[int]uint64) uint64 {
 func (r *processReader) scan(targets []Target) {
 	targets = slices.DeleteFunc(targets, func(t Target) bool { return !t.Busy })
 	if forgetsDisk && len(targets) > 0 {
-		r.read(targets, map[key]reading{})
+		r.read(targets, newReadings())
 	}
 }

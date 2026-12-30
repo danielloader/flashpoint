@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -354,7 +355,7 @@ func TestTargets(t *testing.T) {
 	})
 	l := d.queues.join(LeaseRequest{Key: TestKey, Worktree: "a"}, 99)
 	defer d.queues.leave(l)
-	want := []usage.Target{{Worktree: "a", Name: queueRow(TestKey), Pids: []int{99}, Busy: true},
+	want := []usage.Target{{Worktree: "a", Name: "[1]", Pids: []int{99}, Busy: true, Tests: true},
 		{Worktree: "a", Name: "api", Pids: []int{7, 8}, Spent: time.Second, Busy: true}, {Worktree: "a", Name: "s3", Project: "fp-a"}}
 	if got := d.targets(); len(got) != 4 || !reflect.DeepEqual(got[:3], want) {
 		t.Errorf("targets %+v", got)
@@ -408,6 +409,13 @@ func TestPageShowsSlots(t *testing.T) {
 	if got := lines(long); strings.Count(got, "available") != 6 || !strings.HasSuffix(got, "3 more available, 2 more waiting") {
 		t.Errorf("a long one: %q", got)
 	}
+	// A run inside another's is measured, but not added up twice.
+	inner := g.d.queues.join(LeaseRequest{Key: "inner", Worktree: "demo", Nested: true}, 5)
+	defer g.d.queues.leave(inner)
+	if q := g.d.queues.snapshot(); !slices.ContainsFunc(q, func(q Queue) bool { return q.Key == "inner" && q.Running[0].nested }) {
+		t.Errorf("not nested: %+v", q)
+	}
+	g.d.queues.leave(inner)
 	home := ask(g, "GET", "localhost", "/", "").Body.String()
 	if strings.Count(home, "<table") != 4 || !strings.Contains(home, "1 of 1 used") || !strings.Contains(home, "2 waiting") || strings.Contains(home, "card-footer") {
 		t.Errorf("every worktree's page:\n%s", home)
@@ -441,7 +449,7 @@ func TestDemoPage(t *testing.T) {
 			last := l[len(l)-1]
 			return Usage{CPU: last.CPU, Mem: last.Mem, Disk: last.Disk, samples: l}
 		}
-		return Info{Usage: map[string]Usage{"api": use(3, 48, 210, 38), "web": use(1, 145, 25, 2), "dex": use(0.2, 14, 0, 0), "postgres": use(4, 80, 12, 6), queueRow(TestKey): use(160, 620, 90, 14)},
+		return Info{Usage: map[string]Usage{"api": use(3, 48, 210, 38), "web": use(1, 145, 25, 2), "dex": use(0.2, 14, 0, 0), "postgres": use(4, 80, 12, 6), "[1]": use(160, 620, 90, 14)},
 			Name: name, Root: "/src/shop.wt/" + name, URL: "http://" + name + ".localhost", Git: &git, Pull: pr,
 			Status: runner.StatusDoc{
 				Components: []runner.ComponentStatus{
@@ -465,12 +473,12 @@ func TestDemoPage(t *testing.T) {
 	}
 	rows[1].Queues = []QueueRun{{Key: "e2e", State: "done", Since: time.Now().Add(-6 * time.Minute), Times: "waited 310ms · ran 52.4s", tone: "success"},
 		{Key: TestKey, State: "running", Since: time.Now().Add(-48 * time.Second), Times: "waited 1m12s", tone: "primary"}}
-	delete(rows[0].Usage, queueRow(TestKey))
-	delete(rows[2].Usage, queueRow(TestKey))
+	suite, browser := rows[1].Usage["[1]"], rows[2].Usage["[1]"]
+	delete(rows[0].Usage, "[1]")
 	if err := indexPage.Execute(&page, obj{"Token": "x", "Style": stylePath, "Queues": []QueueRow{
 		{Queue: Queue{Key: DefaultKey, Max: 2}, Free: 2},
-		{Queue: Queue{Key: "e2e", Max: 1, Running: []Holder{{Worktree: "spike-search", Since: time.Now().Add(-21 * time.Second)}}, Waiting: []Holder{{Worktree: "feat-auth", Since: time.Now().Add(-14 * time.Second)}, {Worktree: "fix-cart", Since: time.Now().Add(-3 * time.Second)}}}, Used: 1},
-		{Queue: Queue{Key: TestKey, Max: 2, Running: []Holder{{Worktree: "fix-cart", Since: time.Now().Add(-48 * time.Second), WaitedMs: 72000}}}, Used: 1, Free: 1},
+		{Queue: Queue{Key: "e2e", Max: 1, Running: []Holder{{Worktree: "spike-search", Since: time.Now().Add(-21 * time.Second)}}, Waiting: []Holder{{Worktree: "feat-auth", Since: time.Now().Add(-14 * time.Second)}, {Worktree: "fix-cart", Since: time.Now().Add(-3 * time.Second)}}}, Used: 1, usage: map[uint64]Usage{0: browser}},
+		{Queue: Queue{Key: TestKey, Max: 2, Running: []Holder{{Worktree: "fix-cart", Since: time.Now().Add(-48 * time.Second), WaitedMs: 72000}}}, Used: 1, Free: 1, usage: map[uint64]Usage{0: suite}},
 	}, "Build": BuildInfo{Version: "0.6.0"}, "Rows": rows}); err != nil {
 		t.Fatal(err)
 	}

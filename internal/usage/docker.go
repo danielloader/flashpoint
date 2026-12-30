@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -107,8 +106,10 @@ func (s stats) mem() uint64 {
 	return s.Memory.Usage
 }
 
-// read reads the targets that are compose services into now.
-func (d *docker) read(ctx context.Context, targets []Target, now map[key]reading) {
+// read reads the targets that are compose services into now, and adds the
+// containers of testcontainers sessions to what started them. It reports
+// whether the engine answered.
+func (d *docker) read(ctx context.Context, targets []Target, sessions map[string][]key, now readings) bool {
 	type service struct{ project, name string }
 	want := map[service]key{}
 	for _, t := range targets {
@@ -116,42 +117,58 @@ func (d *docker) read(ctx context.Context, targets []Target, now map[key]reading
 			want[service{t.Project, t.Name}] = key{t.Worktree, t.Name}
 		}
 	}
-	if len(want) == 0 || d.connect(ctx) != nil {
-		return
+	if len(want)+len(sessions) == 0 {
+		return true
+	}
+	if d.connect(ctx) != nil {
+		return false
 	}
 	var running []struct {
-		ID     string `json:"Id"`
-		Labels map[string]string
+		ID      string `json:"Id"`
+		Created int64  // in seconds since 1970
+		Labels  map[string]string
 	}
-	if err := d.get(ctx, "/containers/json?filters="+url.QueryEscape(`{"label":["com.docker.compose.project"]}`), &running); err != nil {
+	if err := d.get(ctx, "/containers/json", &running); err != nil {
 		if ctx.Err() == nil {
 			d.client = nil // Docker stopped, or moved; look again in a while
 		}
-		return
+		return false
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, c := range running {
-		k, ok := want[service{c.Labels["com.docker.compose.project"], c.Labels["com.docker.compose.service"]}]
-		if !ok {
+		whose := sessions[c.Labels["org.testcontainers.sessionId"]]
+		if k, ok := want[service{c.Labels["com.docker.compose.project"], c.Labels["com.docker.compose.service"]}]; ok {
+			whose = []key{k}
+		}
+		if len(whose) == 0 {
 			continue
 		}
 		wg.Go(func() {
 			var s stats
-			if d.get(ctx, "/containers/"+c.ID+"/stats?stream=false&one-shot=true", &s) != nil || s.Read.IsZero() {
-				return
-			}
+			err := d.get(ctx, "/containers/"+c.ID+"/stats?stream=false&one-shot=true", &s)
 			mu.Lock()
 			defer mu.Unlock()
-			r := now[k]
-			if r.cpu == nil {
-				r = reading{at: s.Read, cpu: map[string]time.Duration{}, disk: map[string]uint64{}}
+			for _, k := range whose {
+				if err != nil || s.Read.IsZero() {
+					now.unsure[k] = true
+					continue
+				}
+				r := now.of[k]
+				if r.cpu == nil {
+					r = reading{at: s.Read, cpu: map[string]time.Duration{}, disk: map[string]uint64{}}
+				}
+				if r.born == nil {
+					r.born = map[string]time.Time{}
+				}
+				r.cpu[c.ID] = time.Duration(s.CPU.Usage.Total)
+				r.mem += s.mem()
+				r.disk[c.ID] = s.disk()
+				r.born[c.ID] = time.Unix(c.Created, 0)
+				now.of[k] = r
 			}
-			r.cpu[c.ID] = time.Duration(s.CPU.Usage.Total)
-			r.mem += s.mem()
-			r.disk[c.ID] = s.disk()
-			now[k] = r
 		})
 	}
 	wg.Wait()
+	return true
 }

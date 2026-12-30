@@ -149,6 +149,52 @@ func TestTestCommandInsideATestSlot(t *testing.T) {
 	}
 }
 
+// flashpoint test in a slot that flashpoint queue test holds runs [test] in
+// that slot: it is not [test] calling itself.
+func TestTestCommandInsideAQueuedCommand(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	state := startDaemon(t, src).state
+	root := project(t, src, "wrapped")
+	os.WriteFile(filepath.Join(root, "flashpoint.toml"), []byte("[test]\nbuild = \"echo prepared\"\nrun = \"echo tested; exit 4\"\n"), 0o644)
+	code, out := fp(t, state, root, "queue", "test", "--", "sh", "-c", flashpointBin+" test")
+	if code != 4 || !strings.Contains(out, "prepared") || !strings.Contains(out, "tested") || strings.Count(out, "slot granted") != 1 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// The slot of a run that is told to stop is free once it has, not before.
+func TestSlotIsHeldUntilTheRunHasGone(t *testing.T) {
+	src, _ := filepath.EvalSymlinks(t.TempDir())
+	state := startDaemon(t, src).state
+	dir := t.TempDir()
+	cmd := exec.Command(flashpointBin, "queue", "test", "--", "sh", "-c", "trap 'sleep 1.5; exit 9' TERM; touch up; while :; do sleep 0.05; done")
+	cmd.Dir, cmd.Env = dir, append(os.Environ(), "FLASHPOINT_STATE_DIR="+state)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "up")); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("it did not start")
+		}
+	}
+	t0 := time.Now()
+	cmd.Process.Signal(syscall.SIGTERM)
+	if code, out := fp(t, state, dir, "queue", "test", "--", "true"); code != 0 {
+		t.Fatalf("the next: %d %s", code, out)
+	}
+	if took := time.Since(t0); took < 1300*time.Millisecond {
+		t.Errorf("the next started %v after the first was told to stop", took)
+	}
+	cmd.Wait()
+	_, out := fp(t, state, dir, "queue", "--json")
+	var list daemon.QueueList
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list.Recent) != 2 || list.Recent[0].Exit == nil || *list.Recent[0].Exit != 9 {
+		t.Errorf("recorded: %v %s", err, out)
+	}
+}
+
 // Told to stop, the tests stop, not just their shell.
 func TestTestCommandStopsAllOfIt(t *testing.T) {
 	src, _ := filepath.EvalSymlinks(t.TempDir())

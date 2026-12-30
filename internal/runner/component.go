@@ -132,6 +132,7 @@ type component struct {
 	rec     *capture.Recorder // the HTTP capture, or nil
 	ipv4    bool              // the gateway reaches it on 127.0.0.1 only
 	exited  chan *proc.Proc
+	ends    sync.WaitGroup // until each that ran has been counted
 	tail    *tail
 	dials   *dialCounter
 	builds  int
@@ -665,9 +666,11 @@ func (a *component) startChild() error {
 	}
 	a.p, a.sum, a.begun = p, a.made, time.Now()
 	a.runs(p)
+	a.ends.Add(1)
 	go func() {
 		<-p.Done()
 		a.ended(p)
+		a.ends.Done()
 		a.exited <- p
 	}()
 	return nil
@@ -693,6 +696,8 @@ func (a *component) stopChild() {
 	if a.p.Running() {
 		a.p.Stop()
 	}
+	// Its last word, or that could come once the worktree is gone.
+	a.ends.Wait()
 }
 
 // notListening is the hint for a component that never accepts on its port.

@@ -1,4 +1,5 @@
-{{define "use"}}<div class="col-12 col-md-6 col-lg-4 col-xl-3"><div class="row g-3 fs-7 text-nowrap text-body-secondary"><div class="col-4">{{.CPUChart}}CPU <span class="text-body">{{.CPUText}}</span></div><div class="col-4">{{.MemChart}}Mem <span class="text-body">{{.MemText}}</span></div><div class="col-4">{{.DiskChart}}Disk <span class="text-body">{{.DiskText}}</span></div></div></div>{{end -}}
+{{define "charts"}}<div class="row g-3 fs-7 text-nowrap text-body-secondary"><div class="col-4">{{.CPUChart}}CPU <span class="text-body">{{.CPUText}}</span></div><div class="col-4">{{.MemChart}}Mem <span class="text-body">{{.MemText}}</span></div><div class="col-4">{{.DiskChart}}Disk <span class="text-body">{{.DiskText}}</span></div></div>{{end -}}
+{{define "use"}}<div class="col-12 col-md-6 col-lg-4 col-xl-3">{{template "charts" .}}</div>{{end -}}
 {{define "dot"}}<span class="d-inline-block rounded-circle p-1 me-2 bg-{{.}}"></span>{{end -}}
 <!doctype html>
 <html lang="en">
@@ -29,11 +30,12 @@ dark.addEventListener("change", theme)
 <small class="ms-auto text-nowrap">{{.Used}} of {{.Max}} used</small><small class="text-nowrap">{{len .Waiting}} waiting</small></div>
 <table class="table table-sm small mb-0"><caption class="visually-hidden">Slots of the queue {{.Key}}, and who waits for one</caption>
 <thead class="visually-hidden"><tr><th scope="col">Slot</th><th scope="col">State</th><th scope="col">Worktree</th><th scope="col">Waited before</th></tr></thead>
-<tbody>{{range .Lines}}<tr><td class="ps-3 text-body-secondary">{{.Place}}</td>
-<td class="text-nowrap">{{template "dot" .Tone}}{{.State}}{{with .Time}} <span class="fs-8 text-body-secondary ms-1">{{.}}</span>{{end}}</td>
-<td class="text-break">{{.Worktree}}</td>
-<td class="pe-3 text-end text-nowrap fs-7 text-body-secondary">{{with .Waited}}waited {{.}}{{end}}</td></tr>
-{{end}}{{with .More}}<tr><td></td><td class="text-body-secondary" colspan="3">{{.}}</td></tr>{{end}}</tbody></table>
+<tbody>{{range .Lines}}{{$line := ""}}{{if .Usage}}{{$line = " border-bottom-0"}}{{end}}<tr><td class="ps-3 text-body-secondary{{$line}}">{{.Place}}</td>
+<td class="text-nowrap{{$line}}">{{template "dot" .Tone}}{{.State}}{{with .Time}} <span class="fs-8 text-body-secondary ms-1">{{.}}</span>{{end}}</td>
+<td class="text-break{{$line}}">{{.Worktree}}</td>
+<td class="pe-3 text-end text-nowrap fs-7 text-body-secondary{{$line}}">{{with .Waited}}waited {{.}}{{end}}</td></tr>
+{{with .Usage}}<tr><td class="px-3 pt-0 pb-2" colspan="4">{{template "charts" .}}</td></tr>
+{{end}}{{end}}{{with .More}}<tr><td></td><td class="text-body-secondary" colspan="3">{{.}}</td></tr>{{end}}</tbody></table>
 </section></div>
 {{end}}</div>{{end}}
 {{range $row := .Rows}}<section class="card mb-4 shadow-sm">

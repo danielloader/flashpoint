@@ -16,7 +16,7 @@ func processes() []process {
 	}
 	out := make([]process, len(all))
 	for i, p := range all {
-		out[i] = process{int(p.Proc.P_pid), int(p.Eproc.Ppid), int(p.Eproc.Pgid)}
+		out[i] = process{int(p.Proc.P_pid), int(p.Eproc.Ppid), int(p.Eproc.Pgid), p.Proc.P_starttime.Sec*1000 + int64(p.Proc.P_starttime.Usec)/1000}
 	}
 	return out
 }

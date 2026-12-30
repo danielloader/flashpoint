@@ -200,7 +200,7 @@ The page draws the CPU, memory and disk that each component and container has us
 - **Only while someone looks:** flashpoint measures every 3 seconds while the page is in view or the dashboard is open, and stops 10 seconds later. So the charts start empty, and a gap is a time when nobody was looking.
 - **CPU** is a percentage of one core, so four busy cores are 400%. **Memory** is what Activity Monitor shows on macOS, and on Linux what a process doesn't share with others. A container's leaves out cached files, as `docker stats` does.
 - **Disk** is what is read from and written to it, not what comes from memory. On macOS, some of what very short processes write is missed, as a compiler's may be.
-- **Not counted:** containers that tests start themselves, as nothing says whose they are.
+- **Containers that tests start** with testcontainers for Go count as the queued run that started them. Those of its other languages, or started otherwise, do not: nothing says whose they are.
 - **Each chart has its own scale,** from zero to a little over its highest point. Hover over one for its peak.
 
 ## For agents and scripts
@@ -298,7 +298,7 @@ flashpoint queue                            # what runs, waits, and how long the
   ```
 - **The slot** belongs to the run's connection to the daemon. A run that is killed frees it at once, and Ctrl-C while waiting leaves the queue.
 - **The exit code** is the command's own.
-- **Seeing them:** `http://localhost` has a table for each queue: its slots, used and available, and who waits for one. A worktree's own page lists the queues it is in, and for an hour after, how each command ended. `ls` and the dashboard show what is in them too.
+- **Seeing them:** `http://localhost` has a table for each queue: its slots, with what each run uses, and who waits for one. A worktree's own page lists the queues it is in, and for an hour after, how each command ended. `ls` and the dashboard show what is in them too.
 - **How long it took:** each command's wait and its run are measured apart. `flashpoint queue` lists the last ones, with their exit codes, and `--json` the last 500. They are in `queue.jsonl` in the daemon's [state directory](#the-daemon), without the commands themselves.
 
 ## Worktrees and the daemon

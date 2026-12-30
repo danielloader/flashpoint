@@ -59,6 +59,9 @@ type LeaseRequest struct {
 	// command's own word, and Config by its project's; 0 for no word. The
 	// machine's limit comes between them.
 	Max, Config int
+	// Nested is whether it runs inside a run that has a slot in another
+	// queue, whose use has this one's in it.
+	Nested bool
 }
 
 type lease struct {
@@ -68,7 +71,6 @@ type lease struct {
 	pid     int // the client's, whose children are the run
 	queued  time.Time
 	started time.Time
-	granted chan struct{}
 }
 
 // Holder is one run in a queue.
@@ -79,8 +81,12 @@ type Holder struct {
 	// WaitedMs is how long it waited before it started.
 	WaitedMs int64 `json:"waitedMs,omitempty"`
 
-	pid int
+	pid    int
+	id     uint64
+	nested bool
 }
+
+func (h Holder) Waited() time.Duration { return time.Duration(h.WaitedMs) * time.Millisecond }
 
 // Run is a command that has ended.
 type Run struct {
@@ -162,7 +168,6 @@ func (q *queues) grant() {
 		running[l.Key]++
 		l.started = time.Now()
 		q.running = append(q.running, l)
-		close(l.granted)
 		return true
 	})
 }
@@ -173,7 +178,7 @@ func (q *queues) join(r LeaseRequest, pid int) *lease {
 	// The first that says anything.
 	r.Max = cmp.Or(max(r.Max, 0), q.limits[r.Key], max(r.Config, 0), maxOf(r.Key))
 	q.last++
-	l := &lease{LeaseRequest: r, id: q.last, pid: pid, queued: time.Now(), granted: make(chan struct{})}
+	l := &lease{LeaseRequest: r, id: q.last, pid: pid, queued: time.Now()}
 	q.waiting = append(q.waiting, l)
 	q.grant()
 	q.notify()
@@ -303,7 +308,8 @@ func (q *queues) snapshotLocked() []Queue {
 	}
 	for _, l := range q.running {
 		k := of(l)
-		k.Running = append(k.Running, Holder{Worktree: l.Worktree, Since: l.started, WaitedMs: l.started.Sub(l.queued).Milliseconds(), pid: l.pid})
+		k.Running = append(k.Running, Holder{Worktree: l.Worktree, Since: l.started, WaitedMs: l.started.Sub(l.queued).Milliseconds(),
+			pid: l.pid, id: l.id, nested: l.Nested})
 	}
 	for _, l := range q.waiting {
 		k := of(l)
@@ -320,13 +326,14 @@ func (q *queues) snapshotLocked() []Queue {
 // nothing moves, so it can say how long it has waited.
 const heartbeat = 15 * time.Second
 
-// serveLease is POST /queues/lease?key=k&max=n&config=n&wt=name&pid=n: it streams QueueUpdates while the
-// run waits, one "running" update once it has a slot, and then holds the
-// slot until the client closes the connection.
+// serveLease is POST /queues/lease, with a LeaseRequest and the client's pid
+// in its query: it streams QueueUpdates while the run waits, one "running"
+// update once it has a slot, and then holds the slot until the client closes
+// the connection.
 func (d *Daemon) serveLease(w http.ResponseWriter, r *http.Request) {
 	v := r.URL.Query()
 	number := func(key string) int { n, _ := strconv.Atoi(v.Get(key)); return n }
-	req := LeaseRequest{Key: v.Get("key"), Worktree: v.Get("wt"), Max: number("max"), Config: number("config")}
+	req := LeaseRequest{Key: v.Get("key"), Worktree: v.Get("wt"), Max: number("max"), Config: number("config"), Nested: v.Get("nested") != ""}
 	if !config.QueueKey.MatchString(req.Key) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "key", "error": fmt.Sprintf("a queue's keyword is lower-case letters, digits and dashes, not %q", req.Key)})
 		return
@@ -398,8 +405,11 @@ func (d *Daemon) queueEvent(wt, msg string) {
 // one "running" once a slot is this run's. The slot is held until ctx ends;
 // the channel closes if the daemon goes away.
 func (c *Client) Lease(ctx context.Context, r LeaseRequest) (<-chan QueueUpdate, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://flashpoint/queues/lease?"+url.Values{
-		"key": {r.Key}, "max": {strconv.Itoa(r.Max)}, "config": {strconv.Itoa(r.Config)}, "wt": {r.Worktree}, "pid": {strconv.Itoa(os.Getpid())}}.Encode(), nil)
+	v := url.Values{"key": {r.Key}, "wt": {r.Worktree}, "max": {strconv.Itoa(r.Max)}, "config": {strconv.Itoa(r.Config)}, "pid": {strconv.Itoa(os.Getpid())}}
+	if r.Nested {
+		v.Set("nested", "1")
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://flashpoint/queues/lease?"+v.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
